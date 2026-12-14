@@ -66,6 +66,18 @@
 - [M4B、章、Audacity](https://github.com/on22s/Side-Story/wiki/Rendering-and-Export-ja-JP)
 - [Designer、Dataset、Training、Preparer、Voice Lab、Reports](https://github.com/on22s/Side-Story/wiki/Optional-Voice-Tools-ja-JP)
 
+## 新機能
+
+前回の移植以降に追加されたユーザー向け機能です。
+
+- **括弧だけの段落：** 本を選んだ後、**Setup → Expert settings → Script strategy → Bracketed paragraphs** で括弧だけの独立した行（`[ ]`、`< >`、`《 》`、`【 】`）の扱いを選べます。既定は本ごとに保存される **Narration** で、**Speech**（Step 2 で話者を判定）または **System voice**（**Voices** タブの `SYSTEM` 音声を割り当て）に変更できます。文中や引用内の括弧は変わらず、HTML か本文か紛らわしい山括弧行は回復画面で選べます。
+- **Step 1 モデルによる SYSTEM ラベル：** **Setup → Expert settings → Script strategy → Bracketed paragraphs** の **Let the Step 1 model label any line SYSTEM** は、異世界作品や LitRPG のゲームウィンドウ、ステータス画面、アナウンスを括弧の有無にかかわらず `SYSTEM` 音声に割り当てる設定です。既定は無効で、声は **Voices** タブで設定します。有効にすると、**Quote marks only** を選ばない限りすべてのチャンクがモデルへ送られます。
+- **Reasoning effort の `off`：** **Setup → Provider request options → Reasoning effort** に、推論停止に `off` を求めるサーバー向けの `off` を追加しました。既定は引き続き **Server default** で、指定した値が拒否された場合はサーバーが対応するレベルを示して停止します。
+- **ローカル GPU ロック警告：** **Runs on this machine's GPU?** が `No` のまま Base URL がこのコンピューターを指している場合、**Setup** に警告を表示します。LLM がローカル GPU を共有する場合は `Auto` または `Yes` に切り替えて、音声生成と待機を揃えます。
+- **話者同一性の警告と別名の理由：** **Script** の Cast List と **Speaker-label suggestions** で、アクセント正規化後に同一になる話者名や別名を自動統合せず、確認用に表示します。自動検出された別名には、提案理由も本と一緒に保存・表示されます。
+- **設定変更による再開不可の案内と音声テイク保持：** Setup の変更により保存済みスクリプトの生成を再開できない場合、**Script** が変更された設定を一覧表示し、元に戻すかチェックポイントを保ったまま **Start over** するか選べます。スクリプトを再公開したとき、変更のない行の完成済み音声テイクはそのまま保持されます。
+- **クローン音声の注記と API 向け演技参照クリップ：** **Editor** と **Voices** に、クローン音声は行ごとの演技指示を無視する旨の注記を表示します。また API 経由では（Web UI の操作画面は未実装）、Voice Designer の声から作ったささやき・叫びなどの演技参照クリップを行ごとに割り当てられます。
+
 <details>
 <summary>詳しい機能</summary>
 

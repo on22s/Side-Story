@@ -64,6 +64,18 @@
 - [M4B、章节与 Audacity 导出](https://github.com/on22s/Side-Story/wiki/Rendering-and-Export-zh-CN)
 - [Designer、Dataset、Training、Preparer、Voice Lab 与 Reports](https://github.com/on22s/Side-Story/wiki/Optional-Voice-Tools-zh-CN)
 
+## 新增功能
+
+自上次移植以来新增的用户可见功能：
+
+- **仅含括号的段落**：选择书籍后，可在 **Setup → Expert settings → Script strategy → Bracketed paragraphs** 中为单独成段的括号行（`[ ]`、`< >`、`《 》`、`【 】`）选择处理方式。每种括号按书保存，默认为 **Narration**（旁白），也可改为 **Speech**（送往第 2 步识别说话人）或 **System voice**（在 **Voices** 中分配 `SYSTEM` 声音）。句子或引文内部的括号不受影响；遇到可能是 HTML 或游戏文本的尖括号行时，可在恢复界面选择按 HTML 或正文处理。
+- **第 1 步模型标注 SYSTEM 语音**：在 **Setup → Expert settings → Script strategy → Bracketed paragraphs** 中可开启 **Let the Step 1 model label any line SYSTEM**，适合包含游戏窗口、状态画面和系统公告的异世界或 LitRPG 书籍（无论是否带括号）。该选项默认关闭，在 **Voices** 中为 `SYSTEM` 选择声音；开启后，除非选择 **Quote marks only**，否则本书的所有分块都会发送给模型。
+- **Reasoning effort 的 `off` 选项**：**Setup → Provider request options → Reasoning effort** 在原有选项外新增了 `off`，供要求使用 `off` 关闭推理的服务器使用。默认仍为 **Server default**；若服务器拒绝所选级别，生成会停止并列出服务器支持的级别。
+- **本机 GPU 锁提示**：当 **Runs on this machine's GPU?** 保存为 `No`，但 Base URL 指向本机地址时，**Setup** 会显示警告。如果本地 LLM 与音频生成共用本机显卡，请改为 `Auto` 或 `Yes`，以便任务按顺序等待显卡。
+- **说话人身份警告与别名原因**：在 **Script** 的 Cast List 和 **Speaker-label suggestions** 中，重音折叠后指向同一身份的说话人或别名会被标出供人工确认，不再静默合并。自动发现的角色别名现在也会随书籍保存并显示建议原因。
+- **设置变更恢复说明与保留已完成音频**：如果因 Setup 设置改变导致保存的脚本任务无法续跑，**Script** 会列出变动的设置，方便恢复原值或点击 **Start over**（同时保留检查点）。重新发布脚本时，未改动行已生成的音频片段会直接保留。
+- **克隆声音指令提示与 API 演绎参考片段**：**Editor** 和 **Voices** 会提示克隆声音会忽略逐行演绎指令。通过 API（暂未提供 Web UI 控件），克隆声音还支持按行指定演绎参考片段，包括从 Voice Designer 声音生成的低语和喊叫片段。
+
 <details>
 <summary>更多功能</summary>
 
