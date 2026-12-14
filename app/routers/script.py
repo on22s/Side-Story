@@ -5,7 +5,7 @@ from review_report import save_review_report
 from book_state_transaction import (ensure_book_state, apply_book_input_selection,
                                      apply_book_state_locked, get_book_operation_token,
                                      book_operator_locked, cancel_book_worker_handoff_locked,
-                                     finish_book_worker_handoff, get_book_fault_response,
+                                     finish_book_worker_handoff,
                                      get_script_startup_cancel_locked, recover_book_state_locked,
                                      save_script_restart_launch, SCRIPT_LAST_ADMITTED_RUN_ID)
 
@@ -13,6 +13,7 @@ import asyncio
 import contextlib
 import errno
 import copy
+import dataclasses
 import difflib
 from functools import partial
 import hashlib
@@ -21,8 +22,8 @@ import io
 import logging
 import math
 import os
-import posixpath
 import re
+import shutil
 import stat
 import sys
 import tempfile
@@ -34,59 +35,71 @@ import uuid
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from html import unescape
-from html.parser import HTMLParser
 from pathlib import Path
 import xml.etree.ElementTree as ET
-from xml.parsers import expat
 from math import ceil
 from typing import Any, Dict, List, Literal, Optional
-from urllib.parse import unquote, urlsplit
+from xml.sax.saxutils import quoteattr
 
 from fastapi import APIRouter, BackgroundTasks, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
-from review_startup import ReviewStartupTrace, CURRENT as REVIEW_STARTUP, read_trace, get_failure_log_path
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from review_startup import (ReviewStartupTrace, CURRENT as REVIEW_STARTUP, read_trace, get_failure_log_path,
+                            record_failure, record_run_event, report_diagnostic_sink_failure)
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, create_model
 
-from speaker_identity import get_saveable_alias_graph
-from alias_registry_apply import alias_registry_admission
+from speaker_identity import get_normalized_speaker_label, get_saveable_alias_graph
+from speech_policy import SCENE_BREAK_MARKER, get_scene_break_text
+from alias_registry_apply import (alias_registry_admission, get_alias_reasons,
+                                  get_nickname_book_key, save_alias_reasons)
 from diagnostics import redact_text
 from llm_provider import (MANUAL_DATA_DIR_ENV, manual_llm_dir, is_manual_request_owner_alive,
                           get_effective_authorization, read_manual_pending_locked)
 from generation_checkpoint_deltas import load_generation_delta_checkpoint
 from generation_checkpoint_shards import (get_generation_checkpoint_artifacts,
                                            remove_generation_shard_checkpoint)
-from config_settings import load_app_config
-from generate_script import fix_mojibake
+from config_settings import load_app_config, get_llm_retry_delay_settings
+from generate_script import fix_mojibake, validate_generation_output_path
 from lmstudio_settings import (ensure_ideal_settings, get_active_llm_config,
                                 get_failover_llm_config, get_planned_request_context)
 from llm_provider import get_run_fingerprint_identity
 from narrator_prompt import get_valid_narrator_name, is_narrator_attested
+from bracket_roles import (BRACKET_ROLES, BRACKET_ROLES_KEY, BRACKET_SHAPES, MODEL_SYSTEM_KEY,
+                           get_book_bracket_roles, get_bracket_gate_rows,
+                           get_bracket_paragraphs, get_bracket_role_rows, get_bracket_roles,
+                           get_html_hint_prompt, get_model_system_prompt, get_model_system_rows,
+                           is_model_system_allowed, is_segment_type_allowed)
 from script_preflight import audit_unicode_text
 from source_normalization import normalize_known_source_corruptions
 from three_pass_generate import (_load_three_pass_checkpoint,
                                   build_attribute_request,
                                   build_instruct_request,
                                  build_three_pass_request_preflight,
-                                  get_three_pass_preflight_capacity,
+                                  get_three_pass_preflight_capacity, get_quote_coverage_refusal,
                                   get_three_pass_unchecked_count,
                                   get_context_rescue_settings,
                                   get_context_rescue_windows,
                                   get_deterministic_named_entry,
-                                  get_initial_three_pass_artifacts,
+                                  get_batch_config_digest, get_initial_three_pass_artifacts,
                                   get_three_pass_manifest_snapshot,
                                   get_attribution_prompt_params,
                                   get_native_three_pass_fingerprint,
                                   is_speaker_traits_prompt,
                                   get_receipt_checkpoint_fingerprint,
                                   get_named_from_answer,
+                                  get_source_cut_plan, get_interrupted_checkpoint_cut,
+                                  iter_chunk_quote_analyses, get_saved_plan_fields,
+                                  get_segment_auto_quote_policy, get_inert_parser_fields,
+                                  get_segment_chunk_digests,
                                   get_segment_chunk_records,
+                                  get_output_source_cut_plan, get_prepared_generation_text,
                                   get_prepared_source,
                                   is_checkpoint_bound_to_spec,
+                                  is_marks_split_unvouched,
                                   is_three_pass_context_required,
                                   is_valid_three_pass_segment_cursor,
                                   LARGE_CONTEXT_CHARS,
                                   validate_instruct_context_chars,
-                                  apply_segment_gate_controls,
+                                  apply_segment_gate_controls, get_auto_segment_prompt,
                                   default_instruct,
                                   get_directed_entry,
                                   read_source_text,
@@ -100,17 +113,49 @@ from merge_integrity import get_source_integrity, get_source_preparation
 from script_selection_binding import _read_selection_state, capture_generation_selection
 import run_spec_receipt
 import three_pass_run_spec
-from cast_list import get_cast_list_path, save_cast_list
+from cast_list import get_cast_list_path, get_cast_list_path_for_digest, save_cast_list
 from default_prompts import (load_segment_prompts, load_attribute_prompts,
                              load_instruct_prompts)
-from pass_quality import (index_head_check, split_outer_quote_regions, validate_attribution,
-                           validate_instruct, validate_segment_quality)
+from pass_quality import (analyze_outer_quote_regions, get_checkpoint_segment_cut, get_system_mask_views,
+                          get_system_quote_analysis,
+                          index_head_check,
+                          is_completed_prefix_matching as _completed_prefix_matches,
+                          validate_attribution,
+                          validate_instruct, validate_segment_quality)
 from speaker_identity import stabilize_speaker_identities
 from generate_script import LLMGenParams
-from utils import file_lock, is_path_inside
-from ruby_text import RUBY_FALLBACK_TAG, RUBY_READING_TAG, RUBY_TAG, RubyCollector
-from alexandria_alignment import validate_epub_archive
-from epub_package import get_epub_package
+from utils import file_lock, is_nonverbal_text, is_path_inside
+from ruby_text import RUBY_TAG, RubyCollector
+from alexandria_alignment import (
+    HTML_RCDATA_TAGS, get_epub_word_text,
+    HTML_SKIPPED_TAGS,
+    HTML_SKIP_OPEN_RE,
+    XHTML_HEAD_OPEN_RE,
+    needs_xhtml_projection,
+    get_tolerant_xhtml_markup,
+    HtmlFlowParser, HTML_BLOCKS, HTML_CONTAINERS, HTML_HEADINGS, HTML_VOID_TAGS,
+    get_xhtml_text_cut,
+    EPUB_CORRUPT_ARCHIVE_ERRORS, EPUB_XML_DECL_MAX_BYTES,
+    decode_epub_markup,
+    EpubMarkupRefusal,
+    get_epub_mixed_encoding_count,
+    get_epub_navigation_export_bytes,
+    get_epub_utf8_recovery,
+    validate_epub_manifest_ids,
+    html_hidden_handling_applies,
+    is_safe_epub_member_name,
+    is_well_formed_xml,
+    validate_epub_archive,
+)
+from epub_package import (EpubAmbiguousResourceError, UnsafeEpubMember, get_epub_navigation_omissions,
+                          EpubNavigationEvidence, _normalize_toc_label, _TITLE_PRESENT_RATIO,
+                          EpubMissingSpineResourceError, EpubResourceResolver,
+                          _prepare_navigation_import, get_declared_manifest_paths,
+                          get_epub_manifest, get_epub_package, get_epub_toc_entries,
+                          get_spine_index_by_key, get_spine_itemrefs,
+                          is_html_document, is_linear_spine_item,
+                          is_navigation_document, is_ncx_document,
+                          preflight_retained_members, validate_retained_member_name)
 from epub_publication import get_epub_publication_candidate, get_epub_publication_origin
 from epub_extraction_report import EpubExtractionReport
 from project_scope_files import capture_scope_file
@@ -184,7 +229,8 @@ from core import (
 from review_script import (get_review_batching, get_review_entry_windows,
                            get_validated_context_setting, CONTEXT_MODE_CHARS, CONTEXT_MODE_ENTRIES,
                            DEFAULT_CONTEXT_ENTRIES)
-from utils import atomic_json_write, backup_file_with_timestamp, safe_load_json, secure_filename
+from utils import atomic_json_write, safe_load_json, secure_filename
+from voice_storage import raise_book_fault as _raise_script_book_fault, translate_voice_storage_errors
 
 
 logger = logging.getLogger("AlexandriaUI")
@@ -452,41 +498,69 @@ def _write_batch_review_report(state: dict, names: List[str], bidirectional: boo
     return path
 
 
-# Characters that are invisible to a reader and fatal to everything that
-# matches text. index18 carries 318 zero-width joiners spliced between ellipsis
-# characters, and three books carry non-breaking spaces where a space belongs
-# (101, 39 and 19 of them). Any code that locates a line in its source - the
-# dialogue span map, the lexicon scan, chunk fingerprinting - fails on a
-# character it cannot see and cannot explain why.
-#
-# Deliberately NOT stripped: standalone numeric lines. They look like page
-# numbers and are chapter numbers here (1-8 in index18, 001-008 in
-# owarimonogatari3), so dropping them would delete the book's structure to
-# tidy its whitespace.
+# Normalize fixed spaces for text matching. alexandria_alignment.get_epub_word_text
+# removes zero-width characters for all three EPUB readers.
+# Keep standalone numeric lines because they can be chapter numbers.
 _INVISIBLE = str.maketrans({
-    "\u200b": "", "\u200c": "", "\u200d": "", "\ufeff": "",   # zero width
     "\u00a0": " ", "\u202f": " ", "\u2009": " ",              # fixed spaces
 })
 
 
 def normalize_extracted_text(text):
     """-> text with invisible characters removed and blank runs collapsed."""
-    text = text.translate(_INVISIBLE)
+    text = get_epub_word_text(text).translate(_INVISIBLE)
     # Three or more newlines carry no more meaning than two, and uneven runs
     # make paragraph counts depend on the publisher's spacer markup.
     return re.sub(r"\n{3,}", "\n\n", text)
 
 
-class _HTMLTextExtractor(HTMLParser):
-    """Strip HTML tags from EPUB content, preserving block-level structure."""
-    BLOCK_TAGS = frozenset({
-        'p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
-        'li', 'blockquote', 'br', 'hr', 'tr', 'td', 'th', 'section', 'article',
+def _get_anchor_id(tag, attrs):
+    """Return the anchor id an XHTML element contributes to navigation lookup.
+
+    MUST match the inline lookup in ``_HTMLTextExtractor.on_start``
+    exactly (``id``, then ``xml:id``, then ``name`` on ``<a>``), because the
+    extraction report compares this helper's XML-path results with that
+    extractor's ``anchor_counts``/``anchor_positions`` for
+    ``target_in_hidden_subtree``. Expat reports attribute names as written,
+    while HTMLParser lowercases them, so the attribute names are lowercased
+    here (``<p ID="x">`` contributes the same anchor as ``id="x"``).
+    """
+    attributes = {
+        str(name).lower(): value
+        for name, value in (attrs.items() if isinstance(attrs, dict) else attrs)
+    }
+    return (attributes.get('id') or attributes.get('xml:id')
+            or (attributes.get('name') if tag == 'a' else None))
+
+
+class _HTMLTextExtractor(HtmlFlowParser):
+    """Strip HTML tags from EPUB content, preserving block-level structure.
+
+    A real ``<hr/>`` scene break is written as ``speech_policy.SCENE_BREAK_MARKER``
+    in its own paragraph, which the speech pipeline turns into a pause and never
+    narrates. Decorative rules (leading, trailing, repeated, under a heading,
+    above or inside footnotes, or beside a printed scene-break ornament) stay as
+    the plain paragraph break main produced (#2328).
+    """
+    BLOCK_TAGS = HTML_BLOCKS | HTML_CONTAINERS | {'br', 'hr'}
+    SKIP_TAGS = HTML_SKIPPED_TAGS
+    HEADING_TAGS = HTML_HEADINGS
+    # EPUB footnote sections, matched on the semantics a publisher can state
+    # rather than on surrounding prose (see _is_footnote_container).
+    FOOTNOTE_EPUB_TYPES = frozenset({
+        'footnote', 'footnotes', 'endnote', 'endnotes',
+        'rearnote', 'rearnotes',
     })
-    SKIP_TAGS = frozenset({'style', 'script', 'title'})
+    FOOTNOTE_ROLES = frozenset({
+        'doc-footnote', 'doc-footnotes', 'doc-endnote', 'doc-endnotes',
+    })
+    FOOTNOTE_CLASS_TOKENS = frozenset({
+        'footnote', 'footnotes', 'endnote', 'endnotes',
+        'rearnote', 'rearnotes',
+    })
     # In text/html these are RCDATA: their content is literal text, so markup
     # that looks like a skipped element inside them is not an element at all.
-    RCDATA_TAGS = frozenset({'title', 'textarea'})
+    RCDATA_TAGS = HTML_RCDATA_TAGS
 
     # A paragraph ends with a BLANK LINE, not a single newline. `br` is a line
     # break inside one paragraph and stays single.
@@ -499,24 +573,15 @@ class _HTMLTextExtractor(HTMLParser):
     # the shape was gone, and it depended on the publisher: books that leave an
     # empty <p> between paragraphs looked fine, books that do not looked like
     # one enormous paragraph.
-    PARAGRAPH_TAGS = frozenset({
-        'p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
-        'li', 'blockquote', 'hr', 'tr', 'section', 'article',
-    })
+    PARAGRAPH_TAGS = BLOCK_TAGS - {'br', 'td', 'th'}
 
     def __init__(self, anchor_ids=None, *, html_rcdata=False):
-        super().__init__()
-        if html_rcdata:
-            # HTMLParser only treats <script>/<style> as raw text by default.
-            # In text/html, <title>/<textarea> are RCDATA too: adding them here
-            # makes the tokenizer keep their contents literal until the
-            # matching end tag, instead of opening skipped elements from
-            # markup-looking text. XHTML keeps the default element semantics;
-            # its structure is already owned by the XML pass above.
-            self.CDATA_CONTENT_ELEMENTS = (HTMLParser.CDATA_CONTENT_ELEMENTS
-                                           + tuple(sorted(self.RCDATA_TAGS)))
-        self.parts = []
+        super().__init__(html_rcdata=html_rcdata)
         self._pending_newline = 0
+        self._after_block = None
+        self._after_option = False
+        self._at_divider = False
+        self._page_stack = []
         # Skipped-element names are kept on a stack only so the EOF
         # diagnostic can name the pending element. End tags pop count-wise
         # (the original tolerant balancing): on the qualified raw/RCDATA
@@ -529,21 +594,70 @@ class _HTMLTextExtractor(HTMLParser):
         # Ruby is narrated by ruby_text's rule (a kana reading replaces its
         # base), the same rule the read-aloud mapper applies.
         self._ruby = None
-        self._ruby_fallback_depth = 0
+        # A rule is a candidate scene break until the block that follows it
+        # ends. The block's own words decide whether the rule is a scene break
+        # or decoration: a chapter heading's underline and a footnote
+        # separator carry no words, and a printed ornament that is already a
+        # scene-break rendering (a row of asterisks, bullets or box glyphs)
+        # carries the pause itself.
+        self._saw_text = False
+        self._heading_depth = 0
+        self._last_text_was_heading = False
+        self._footnote_stack = []
+        self._pending_scene_break = None
+        self._scene_break_text_seen = False
+        self._scene_break_word_seen = False
+        self._scene_break_following_text = ''
+        # Text in the current paragraph, so a rule can tell that the book
+        # printed its own ornament immediately before it.
+        self._paragraph_tail = ''
+        # Whether a kept marker already separates the text we have read: a run
+        # of silent ornament glyphs between two rules is one break, and giving
+        # it a pause on both sides would be the "second pause" of #2328.
+        self._post_marker_valid = False
+        self._post_marker_text = False
+        self._post_marker_word = False
 
-    def handle_starttag(self, tag, attrs):
+    def on_start(self, tag, attrs):
         tag = tag.lower()
-        if tag == RUBY_TAG and self._ruby is None and not self._skip_stack:
+        if self._xhtml and tag == 'body':
+            self._pending_newline = 2
+        if self._ruby is not None:
+            self._ruby.start_tag(tag)
+        elif tag == RUBY_TAG and not self._skip_stack:
             self._ruby = RubyCollector()
-        elif tag == RUBY_READING_TAG and self._ruby is not None:
-            self._ruby.start_reading()
-        elif tag == RUBY_FALLBACK_TAG and self._ruby is not None:
-            self._ruby_fallback_depth += 1
+        if tag in self.HEADING_TAGS:
+            self._heading_depth += 1
+        page = self._is_page_marker(attrs)
+        if tag not in HTML_VOID_TAGS and (page or self._page_stack):
+            self._page_stack.append(tag)
+        if self._is_explicit_divider(attrs):
+            self._at_divider = True
+            if not self._scene_break_text_seen:
+                self._drop_pending_scene_break()
+        if (tag in self.BLOCK_TAGS and tag not in ('hr', 'br')
+                and self._is_footnote_container(tag, attrs)):
+            self._footnote_stack.append(tag)
+            # A rule immediately above a footnote section separates notes from
+            # story; it is not a scene break, and narrating a pause there
+            # would also put silence between the text and its own notes.
+            if self._pending_scene_break is not None and not self._scene_break_text_seen:
+                self._drop_pending_scene_break()
         if tag in self.SKIP_TAGS:
             self._skip_stack.append(tag)
         elif tag in self.BLOCK_TAGS:
+            self._after_block = None
             self._pending_newline = max(
                 self._pending_newline, 2 if tag in self.PARAGRAPH_TAGS else 1)
+            if tag == 'hr' and not (page or self._page_stack or self._at_divider):
+                self._start_scene_break()
+            elif tag != 'br' and self._scene_break_text_seen:
+                # Soft line breaks keep the following paragraph open.
+                self._resolve_pending_scene_break()
+        elif tag == 'option' and self._after_option:
+            self._pending_newline = max(1, self._pending_newline)
+        if tag != 'optgroup':
+            self._after_option = False
         if not self._skip_stack and self._anchor_ids:
             attributes = dict(attrs)
             anchor_id = (attributes.get('id') or attributes.get('xml:id')
@@ -552,22 +666,196 @@ class _HTMLTextExtractor(HTMLParser):
                 self.anchor_counts[anchor_id] = self.anchor_counts.get(anchor_id, 0) + 1
                 self.parts.append(('anchor', anchor_id))
 
-    def handle_endtag(self, tag):
+    def on_end(self, tag):
         tag = tag.lower()
+        # Malformed XHTML can close a marker's container before the marker.
+        # A self-closing void tag has no corresponding entry to unwind.
+        if tag not in HTML_VOID_TAGS:
+            while self._page_stack:
+                if self._page_stack.pop() == tag:
+                    break
+        if tag == 'option':
+            self._after_option = True
+        if self._xhtml and tag == 'body':
+            self._pending_newline = 2
         if tag in self.SKIP_TAGS and self._skip_stack:
             self._skip_stack.pop()
-        if self._ruby is not None:
-            if tag == RUBY_READING_TAG:
-                self._ruby.end_reading()
-            elif tag == RUBY_FALLBACK_TAG and self._ruby_fallback_depth:
-                self._ruby_fallback_depth -= 1
-            elif tag == RUBY_TAG:
-                spoken, self._ruby, self._ruby_fallback_depth = self._ruby.get_spoken_text(), None, 0
-                if spoken:
-                    self._append_text(spoken)
+        if tag in self.HEADING_TAGS and self._heading_depth:
+            self._heading_depth -= 1
+        if self._footnote_stack:
+            if tag == self._footnote_stack[-1]:
+                self._footnote_stack.pop()
+            elif tag in self._footnote_stack:
+                # Tolerant balancing for a mismatched close, matching the
+                # extractor's existing no-name-mismatch policy.
+                self._footnote_stack.remove(tag)
+        if tag in self.BLOCK_TAGS and tag not in ('br', 'hr'):
+            self._after_block = tag
+            if self._scene_break_text_seen:
+                # The block that followed the rule has ended.
+                self._resolve_pending_scene_break()
+        if self._ruby is not None and self._ruby.end_tag(tag):
+            self._flush_ruby()
 
-    def handle_data(self, data):
-        if self._skip_stack or self._ruby_fallback_depth:
+    @staticmethod
+    def _is_explicit_divider(attrs):
+        # Like _is_footnote_container, both checks recognize only literal
+        # epub:type. HTMLParser cannot resolve another prefix for the OPS namespace.
+        return any(name == 'epub:type' and {'section-divider', 'backmatter', 'part',
+                                             'chapter', 'section'}.intersection((value or '').split())
+                   for name, value in attrs)
+
+    @staticmethod
+    def _is_page_marker(attrs):
+        # A page marker applies to its own rule or descendants, never a sibling.
+        return any((name == 'role' and 'doc-pagebreak' in (value or '').split())
+                   or (name == 'epub:type' and 'pagebreak' in (value or '').split())
+                   for name, value in attrs)
+
+    @classmethod
+    def _is_footnote_container(cls, tag, attrs):
+        """Whether this element opens a footnote/endnote section.
+
+        Judged on the semantics the markup states (``epub:type``, ``role``,
+        class tokens), not on the text, so real prose is never guessed at.
+        """
+        if not attrs:
+            return False
+        attributes = {str(name).lower(): value or '' for name, value in attrs}
+        for name, allowed in (('epub:type', cls.FOOTNOTE_EPUB_TYPES),
+                              ('role', cls.FOOTNOTE_ROLES)):
+            if set(attributes.get(name, '').split()) & allowed:
+                return True
+        return bool(set(attributes.get('class', '').split())
+                    & cls.FOOTNOTE_CLASS_TOKENS)
+
+    @staticmethod
+    def _is_scene_break_ornament(text):
+        """Whether the text is the book's own scene-break rendering.
+
+        The speech splitter folds ornaments to a pause marker even when
+        punctuation surrounds them. Require a marker and no words or numbers
+        so an ornament embedded in prose leaves the rule's pause intact.
+        """
+        folded = get_scene_break_text(text or '')
+        return SCENE_BREAK_MARKER in folded and is_nonverbal_text(folded)
+
+    @classmethod
+    def _has_trailing_scene_break_ornament(cls, text):
+        """Whether a paragraph ends with a printed ornament next to a rule.
+
+        A soft break can put prose and an ornament in one paragraph:
+
+            <p>Prose.<br/>* * *</p>
+
+        ``_is_scene_break_ornament`` sees the prose and says no, so a rule
+        beside that paragraph keeps its marker and the ornament adds a second
+        pause (#2521). The ornament line itself is still the printed divider;
+        the rule is redundant only when it follows that ornament without
+        intervening prose.
+        """
+        lines = [line for line in (text or '').splitlines() if line.strip()]
+        for line in reversed(lines):
+            if not is_nonverbal_text(line):
+                break
+            if cls._is_scene_break_ornament(line):
+                return True
+        return False
+
+    def _start_scene_break(self):
+        """Register an eligible <hr/> as a pending scene-break placeholder.
+
+        Decided when the rule itself is read (leading, heading, ornament and
+        already-separated text), and finished when the block after it ends
+        (printed scene-break ornament, trailing and repeated rules). The
+        placeholder is a tuple part so a later decision can remove it; anchors
+        already use that shape.
+        """
+        # A rule inside a footnote section or inside skipped markup never
+        # separates story scenes.
+        self._resolve_pending_scene_break()
+        if self._footnote_stack or self._skip_stack:
+            return
+        # A rule with nothing before it has no audio anchor to pause at.
+        if not self._saw_text or self._last_text_was_heading:
+            return
+        # The book printed its own scene-break rendering at the paragraph edge
+        # immediately above.
+        if self._has_trailing_scene_break_ornament(self._paragraph_tail):
+            return
+        # A kept marker already pauses before the silent ornament glyphs
+        # between it and this rule; a second pause there would read as a long
+        # stall around a divider the narrator never speaks.
+        if (self._post_marker_valid and self._post_marker_text
+                and not self._post_marker_word):
+            return
+        if (self.parts and isinstance(self.parts[-1], tuple)
+                and self.parts[-1][0] == 'scene-break'):
+            # Consecutive rules are one break.
+            return
+        self._pending_scene_break = len(self.parts)
+        self._scene_break_text_seen = False
+        self._scene_break_word_seen = False
+        self._scene_break_following_text = ''
+        self.parts.append(('scene-break',))
+
+    def _drop_pending_scene_break(self):
+        if self._pending_scene_break is None:
+            return
+        del self.parts[self._pending_scene_break]
+        self._pending_scene_break = None
+
+    def _keep_pending_scene_break(self):
+        self._pending_scene_break = None
+        # The text that has been read since the marker is the block that
+        # followed it; it decides whether a second rule right after silent
+        # glyphs would stack a second pause on the same divider.
+        self._post_marker_valid = True
+        self._post_marker_text = self._scene_break_text_seen
+        self._post_marker_word = self._scene_break_word_seen
+
+    def _resolve_pending_scene_break(self):
+        """Decide the pending marker from the block that followed the rule."""
+        if self._pending_scene_break is None:
+            return
+        if self._scene_break_word_seen:
+            # Keep the marker before prose, even when a leading ornament is
+            # folded into the following script entry. Speech preparation
+            # coalesces adjacent breaks at the previous speakable part.
+            self._keep_pending_scene_break()
+            return
+        if self._is_scene_break_ornament(self._scene_break_following_text):
+            # The following block is entirely a printed ornament.
+            self._drop_pending_scene_break()
+            return
+        if self._scene_break_text_seen:
+            # Glyphs such as "❦" and "—" need the rule's marker to pause
+            # when the surrounding paragraphs share one entry.
+            self._keep_pending_scene_break()
+            return
+        # Nothing followed the rule: a trailing rule is decoration.
+        self._drop_pending_scene_break()
+
+    def _flush_ruby(self):
+        """Emit the open ruby collector's text, if any."""
+        if self._ruby is None:
+            return
+        spoken, self._ruby = self._ruby.finish(), None
+        if spoken:
+            self._append_text(spoken)
+
+    def flush_unclosed_ruby(self):
+        """Emit an unterminated <ruby> collector's text at end of document.
+
+        HTMLParser never synthesizes the closing tag at EOF, so a <ruby> left
+        open dropped its base text even though a browser shows it (#2383).
+        This is deliberately not HTMLParser.close(): extraction keeps
+        feed-only semantics for every other incomplete EOF element.
+        """
+        self._flush_ruby()
+
+    def on_text(self, data):
+        if self._skip_stack:
             return
         if self.cdata_elem == 'textarea':
             # RCDATA decodes character references; HTMLParser suppresses its
@@ -581,10 +869,44 @@ class _HTMLTextExtractor(HTMLParser):
         self._append_text(data)
 
     def _append_text(self, data):
+        if self._after_block and data.strip():
+            data = data.lstrip(" ")
+            self._pending_newline = 2
         if self._pending_newline and self.parts:
-            self.parts.append('\n' * self._pending_newline)
+            newlines = '\n' * self._pending_newline
+            self.parts.append(newlines)
+            if self._pending_newline >= 2:
+                # A blank line is the paragraph boundary trailing text is
+                # measured against.
+                self._paragraph_tail = ''
+            else:
+                # A soft break is a line boundary, not a paragraph boundary.
+                # Keep it in the structural text so an ornament on its own
+                # line is still recognised beside a rule (#2521).
+                self._paragraph_tail = (self._paragraph_tail + newlines)[-400:]
+                if self._pending_scene_break is not None:
+                    self._scene_break_following_text = (
+                        self._scene_break_following_text + newlines)[-400:]
         self._pending_newline = 0
         self.parts.append(data)
+        if data.strip():
+            self._after_option = False
+            self._at_divider = False
+            self._after_block = None
+            self._saw_text = True
+            self._last_text_was_heading = self._heading_depth > 0
+            self._paragraph_tail = (self._paragraph_tail + data)[-400:]
+            word_seen = any(char.isalnum() for char in data)
+            if self._post_marker_valid:
+                self._post_marker_text = True
+                if word_seen:
+                    self._post_marker_word = True
+            if self._pending_scene_break is not None:
+                self._scene_break_text_seen = True
+                self._scene_break_following_text = (
+                    self._scene_break_following_text + data)[-400:]
+                if word_seen:
+                    self._scene_break_word_seen = True
 
     def _finalize_pending_rcdata(self):
         # html.parser buffers RCDATA that is still open at EOF and its close()
@@ -598,6 +920,17 @@ class _HTMLTextExtractor(HTMLParser):
             return
         pending = self.rawdata
         self.rawdata = ''
+        # Python 3.14 buffers short trailing feeds in _pending instead of rawdata.
+        # A chunked feed can leave the RCDATA suffix there, so include it too;
+        # on older versions there is no _pending and rawdata already has it all.
+        buffered = getattr(self, '_pending', None)
+        if buffered:
+            pending += ''.join(buffered)
+            self._pending = []
+            # close() also clears the buffered-length counter; leave the parser
+            # consistent if a caller feeds again after a text accessor.
+            if hasattr(self, '_pending_len'):
+                self._pending_len = 0
         if pending:
             self.handle_data(pending)
         self.cdata_elem = None
@@ -614,10 +947,34 @@ class _HTMLTextExtractor(HTMLParser):
                 f'unclosed <{self._skip_stack[-1]}> element: '
                 'skipped content would hide the rest of the resource')
 
+    def _render_parts(self):
+        """Return [(text, anchor_id_or_None)] for the parts stream.
+
+        Scene-break placeholders render as the canonical marker in their own
+        paragraph. A placeholder that was still undecided at end of document
+        is resolved first, so a trailing rule contributes nothing.
+        """
+        self._resolve_pending_scene_break()
+        rendered = []
+        for part in self.parts:
+            if isinstance(part, str):
+                rendered.append((part, None))
+            elif part[0] == 'anchor':
+                rendered.append(('', part[1]))
+            else:
+                # The paragraph break is part of the marker so a dropped
+                # placeholder leaves no stray blank line behind, and a
+                # navigation label inserted at the next anchor still lands
+                # on its own paragraph.
+                prefix = ('' if rendered and rendered[-1][0].endswith('\n\n')
+                          else '\n\n')
+                rendered.append((prefix + SCENE_BREAK_MARKER + '\n\n', None))
+        return rendered
+
     def get_text(self):
         self._finalize_pending_rcdata()
         self._ensure_skipped_elements_closed()
-        return ''.join(part for part in self.parts if isinstance(part, str))
+        return ''.join(text for text, _ in self._render_parts())
 
     def get_text_with_anchor_positions(self):
         """Return extracted text and character offsets for requested anchors."""
@@ -626,62 +983,128 @@ class _HTMLTextExtractor(HTMLParser):
         text_parts = []
         positions = {}
         length = 0
-        for part in self.parts:
-            if isinstance(part, tuple):
-                positions.setdefault(part[1], length)
-            else:
-                text_parts.append(part)
-                length += len(part)
+        for text, anchor_id in self._render_parts():
+            if anchor_id is not None:
+                positions.setdefault(anchor_id, length)
+            text_parts.append(text)
+            length += len(text)
         return ''.join(text_parts), positions
 
 
-# Conservative hint for the XML pass below, derived from the same
-# SKIP_TAGS set: a resource with no possible '<skip-name' opening (XML
-# name boundary, case-insensitive) cannot contain a real ignored element
-# or a metadata literal that could become a phantom ignored start, so it
-# needs neither the UTF-8 copy nor the Expat pass. False positives (e.g.
+# Conservative hint for the XML pass below (``HTML_SKIP_OPEN_RE``,
+# imported from alexandria_alignment and built from the same SKIP_TAGS set,
+# so the #2449 decision shares it): a resource with no possible '<skip-name'
+# opening (XML name boundary, case-insensitive) cannot contain a real ignored
+# element or a metadata literal that could become a phantom ignored start, so
+# it needs neither the UTF-8 copy nor the Expat pass. False positives (e.g.
 # a literal opening inside CDATA/PI/DTD text) simply take the XML path.
-_POTENTIAL_SKIP_OPEN_RE = re.compile(
-    r'<(?:' + '|'.join(sorted(_HTMLTextExtractor.SKIP_TAGS)) +
-    r')(?=[\t\n\r\f />]|$)', re.IGNORECASE | re.ASCII)
+# Conservative linear hint for possible HTML `hidden` markup. Any occurrence of
+# the exact bytes `hidden` engages the strict pass, which then decides with the
+# one attribute predicate. This covers a literal `hidden="..."` attribute and a
+# DTD internal-subset `<!ATTLIST ... hidden ...>` that defaults it onto every
+# element: Expat applies that default exactly as browsers do, so the walker -
+# not this hint - must make the hidden decision. False positives (prose,
+# `class="hidden"`, `aria-hidden`) simply take the XML path, whose output is
+# unchanged when nothing is hidden. A plain substring test is linear and has
+# none of the backtracking memory a start-tag regex needs on a huge tag.
+_HIDDEN_MARKUP_HINT = 'hidden'
+# Conservative linear hint for a possible XHTML ``head`` element (#2561,
+# ``XHTML_HEAD_OPEN_RE``, imported from alexandria_alignment): a start
+# tag named ``head``, optionally prefixed, never prose that merely contains
+# the word. It engages the well-formedness probe and the XML pass, which
+# decide by namespace and exact name. The prefix class excludes ``<``, so the
+# scans started at different ``<`` never overlap and the search is linear.
+# HTML void elements omit no text of their own, so a hidden void element is
+# not counted as an omitted element in the extraction report.
+_XML_VOID_TAGS = HTML_VOID_TAGS
 
 
-def _omit_xml_ignored_subtrees(html_content: str) -> str:
+def _omit_xml_ignored_subtrees(html_content: str, *, anchor_ids=None, stats=None,
+                              omit_hidden: bool = True, omit_head: bool = False,
+                              keep_subtree_at=None) -> str:
     """Omit true XML ignored subtrees, preserving everything outside them.
 
-    Well-formed XHTML can carry literal skipped-element markup inside CDATA
-    sections, comments and processing instructions (only the CDATA/comment
-    terminator ends those constructs). HTMLParser's raw-text scanning would
-    end the skipped element at the literal close and reinterpret a literal
-    open as a phantom element, falsely rejecting the book or silently
-    swallowing following chapters. Expat (stdlib, no fetch, no entity
-    expansion) locates the real ignored elements in a UTF-8 copy of the
-    already-decoded resource; the untouched outside slices - CRLF,
+    :func:`alexandria_alignment.get_xhtml_text_cut` shares the XML walk and
+    omission rules with ``load_epub``. Extraction also tracks anchors, reports
+    hidden content and names the resource on failure.
+
+    WHY THE WALK MATTERS. Well-formed XHTML can carry literal skipped-element
+    markup inside CDATA sections, comments and processing instructions (only
+    the CDATA/comment terminator ends those constructs). HTMLParser's raw-text
+    scanning would end the skipped element at the literal close and
+    reinterpret a literal open as a phantom element, falsely rejecting the
+    book or silently swallowing following chapters. Expat (stdlib, no fetch,
+    no entity expansion) locates the real ignored elements in a UTF-8 copy of
+    the already-decoded resource; the untouched outside slices - CRLF,
     whitespace, anchors and all - are fed to the HTML extractor instead.
-    Ignored means exactly the HTML extractor's exact lowercased SKIP_TAGS:
-    prefixed names such as <x:script> are ordinary elements and are never
-    omitted. Nonspoken PIs outside ignored elements are omitted likewise,
+    In XHTML body flow, the XML walk protects foreign names from HTML skips.
+    ``omit_hidden`` additionally omits subtrees whose attributes
+    match :func:`alexandria_alignment.is_html_hidden_attrs`; the shared
+    predicate :func:`html_hidden_handling_applies` answers it for the caller,
+    and it is True only for well-formed ``application/xhtml+xml`` resources.
+    ``omit_head`` omits every XHTML ``head`` the same way (#2561) and records
+    ``stats['head_body_start']`` and ``stats['head_text_line']``;
+    ``keep_subtree_at`` returns only the subtree starting at that offset (see
+    :func:`alexandria_alignment.cut_xml_subtrees`). A requested anchor that
+    either drops is kept as an empty ``<a>`` where the dropped region was, so
+    a TOC target there resolves at the cut point, as it did before #2561.
+    Nonspoken PIs outside ignored elements are omitted likewise,
     and a DOCTYPE whose internal subset or identifiers could carry literal
     skip markup makes the whole nonspoken prolog be omitted at the root
     element (its lexical start is not directly reported by Expat).
-    Resources with no possible skip opening at all skip the copy and the
-    XML pass entirely (see _POTENTIAL_SKIP_OPEN_RE).
-    Outside bytes accumulate in a single bytearray candidate (bounded by
-    the input size) rather than a per-element record list, and only
-    cursor/depth/omission-flag state is retained. Only ignored elements
-    are counted, so no per-tag retained records accumulate for ordinary
-    elements (transient name strings from the parser callbacks aside).
-    This helper is invoked only for application/xhtml+xml resources
-    (see extract_epub_text): if the resource is not XML well-formed, a
-    genuine ExpatError rejects actionably with the pending ignored
-    element named when one is open. Ordinary HTML media never reaches
-    this helper and keeps the legacy tolerant HTML path. No partial
-    transformed output is ever fed on XML failure.
+    Resources with no possible skip opening (or hidden markup, when hidden
+    handling applies) skip the copy and the XML pass entirely (see
+    HTML_SKIP_OPEN_RE and _HIDDEN_MARKUP_HINT).
+    This helper is invoked only for application/xhtml+xml resources (see
+    extract_epub_text): if the resource is not XML well-formed, a genuine
+    ExpatError rejects actionably with the pending ignored element named
+    when one is open. No partial transformed output is ever fed on XML
+    failure.
     """
-    if not _POTENTIAL_SKIP_OPEN_RE.search(html_content):
-        return html_content
+    has_hidden_attr = omit_hidden and _HIDDEN_MARKUP_HINT in html_content
+    if (not HTML_SKIP_OPEN_RE.search(html_content) and not has_hidden_attr
+            and not omit_head and not (needs_xhtml_projection(html_content)
+                                       and is_well_formed_xml(html_content))):
+        return get_tolerant_xhtml_markup(html_content)
+
+    def track_hidden(name, attrs, line, inside_ignored, in_hidden, hidden_start):
+        # Extraction's own extra work: anchors inside a hidden subtree and the
+        # hidden_content report. The shared walker owns the cut and the state.
+        if not in_hidden:
+            return
+        lower_name = name.lower()
+        if inside_ignored:
+            if anchor_ids:
+                anchor_id = _get_anchor_id(lower_name, attrs)
+                if anchor_id in anchor_ids:
+                    stats['hidden_anchors'].add(anchor_id)
+            return
+        # hidden_start: the outermost hidden element, the one that can omit
+        # text and is counted in the report.
+        if lower_name not in _XML_VOID_TAGS:
+            # A hidden void element (br/img/...) omits no text, so it is not
+            # an omitted element in the report.
+            stats['hidden_elements'] += 1
+            if stats['first_hidden_location'] is None:
+                stats['first_hidden_location'] = f'line {line}, <{lower_name}>'
+        anchor_id = _get_anchor_id(lower_name, attrs)
+        if anchor_ids and anchor_id in anchor_ids:
+            stats['hidden_anchors'].add(anchor_id)
+
+    def keep_anchor(name, attrs):
+        # The anchor the extractor would have recorded for this element.
+        anchor_id = _get_anchor_id(name.lower(), attrs)
+        if anchor_id in anchor_ids:
+            return f'<a id={quoteattr(anchor_id)}></a>'
+        return None
+
     try:
-        data = html_content.encode('utf-8')
+        cut = get_xhtml_text_cut(
+            html_content, omit_hidden=omit_hidden, omit_head=omit_head,
+            on_element=track_hidden if stats is not None else None,
+            keep_subtree_at=keep_subtree_at,
+            relocate_element=keep_anchor if anchor_ids else None,
+        )
     except UnicodeEncodeError as error:
         # A declared nonstandard codec can decode to lone surrogates
         # (e.g. unicode_escape with a literal \ud800), which cannot be
@@ -692,265 +1115,16 @@ def _omit_xml_ignored_subtrees(html_content: str) -> str:
         raise ValueError(
             'invalid Unicode: decoded resource cannot be encoded as UTF-8'
         ) from error
-    view = memoryview(data)
-    skip_tags = _HTMLTextExtractor.SKIP_TAGS
-
-    def is_skipped(name):
-        # Identical semantics to _HTMLTextExtractor.handle_starttag:
-        # exact lowercased tag names only. Prefixed names are ordinary.
-        return name.lower() in skip_tags
-
-    candidate = bytearray()
-    cursor = 0
-    ignored_depth = 0
-    omitted = False
-    seen_root = False
-    doctype_hazard = False
-    pending_ignored = None
-    parser = expat.ParserCreate(encoding='utf-8')
-    # DefaultHandler (not DefaultHandlerExpand) inhibits entity expansion
-    # and reporting in character content; attribute values still undergo
-    # Expat's standard entity normalization. No external entity/DTD
-    # handler is registered, so no external fetching occurs; Expat's
-    # default amplification protection is left at its default.
-    parser.DefaultHandler = lambda _data: None
-
-    def start_doctype(name, system_id, public_id, has_internal_subset):
-        nonlocal doctype_hazard
-        if has_internal_subset or _POTENTIAL_SKIP_OPEN_RE.search(
-                name or '') or _POTENTIAL_SKIP_OPEN_RE.search(
-                    system_id or '') or _POTENTIAL_SKIP_OPEN_RE.search(
-                        public_id or ''):
-            doctype_hazard = True
-
-    def processing_instruction(_target, _data):
-        nonlocal cursor, omitted
-        if ignored_depth:
-            return
-        start = parser.CurrentByteIndex
-        if start < 0:
-            raise ValueError(
-                'invalid XML: processing instruction position unavailable')
-        end = data.find(b'?>', start)
-        if end < 0:
-            raise ValueError(
-                'invalid XML: processing instruction terminator unavailable')
-        candidate.extend(view[cursor:start])
-        cursor = end + 2
-        omitted = True
-
-    def start_element(name, _attrs):
-        nonlocal ignored_depth, omitted, seen_root, cursor, pending_ignored
-        start = parser.CurrentByteIndex
-        if start < 0:
-            raise ValueError('invalid XML: element position unavailable')
-        if not seen_root:
-            seen_root = True
-            if doctype_hazard:
-                # Omit the whole nonspoken prolog (declaration, DOCTYPE,
-                # comments, PIs, whitespace): Expat does not report the
-                # DOCTYPE's lexical start, and any of it could carry the
-                # literal markup. Discard anything accumulated so far.
-                candidate.clear()
-                cursor = start
-                omitted = True
-        if is_skipped(name):
-            if ignored_depth == 0:
-                candidate.extend(view[cursor:start])
-                omitted = True
-                pending_ignored = name.lower()
-            ignored_depth += 1
-
-    def end_element(name):
-        nonlocal ignored_depth, cursor, pending_ignored
-        if not is_skipped(name):
-            return
-        if ignored_depth == 0:
-            return
-        ignored_depth -= 1
-        if ignored_depth:
-            return
-        pending_ignored = None
-        end = parser.CurrentByteIndex
-        if end < 0:
-            raise ValueError('invalid XML: end element position unavailable')
-        else:
-            # Paired vs self-closing is decided by the end tag's exact
-            # name at this index, not by a bare '</' test: a self-closing
-            # element's index points just past '/>', which may be exactly
-            # at a following *parent* end tag (e.g. <script/></div> or
-            # </textarea>) that must be retained. A paired end names this
-            # element; a self-closing element's following end names its
-            # parent. For an outermost removed element there can be no
-            # ignored ancestor it could be confused with. The XML name
-            # boundary after the name prevents prefix collisions.
-            closing = b'</' + name.encode('utf-8')
-            if data[end:end + len(closing)] == closing:
-                boundary = data[end + len(closing):end + len(closing) + 1]
-                if boundary in (b'>', b' ', b'\t', b'\r', b'\n', b''):
-                    close_end = data.find(b'>', end)
-                    if close_end < 0:
-                        raise ValueError(
-                            'invalid XML: end tag terminator unavailable')
-                    end = close_end + 1
-        # Otherwise self-closing: CurrentByteIndex is already just past '/>'.
-        cursor = end
-
-    parser.StartElementHandler = start_element
-    parser.EndElementHandler = end_element
-    parser.StartDoctypeDeclHandler = start_doctype
-    parser.ProcessingInstructionHandler = processing_instruction
-    try:
-        try:
-            parser.Parse(data, True)
-        except expat.ExpatError as error:
-            # This helper is only invoked for XHTML resources (see the
-            # caller): with possible ignored content present, a genuine
-            # XML error must reject actionably rather than fall back to
-            # the raw-HTML path, which can silently drop chapters. One
-            # static construction: the real Expat reason
-            # (expat.ErrorString - never body/attribute snippets) with the
-            # pending ignored element as context when one is open, plus
-            # parser location. Pending state alone does not prove an end
-            # tag is missing (e.g. a closed title with an undefined
-            # entity, or a closed script with raw ampersands).
-            reason = expat.ErrorString(error.code) or 'parse error'
-            location = (f'(line {parser.ErrorLineNumber}, '
-                        f'column {parser.ErrorColumnNumber})')
-            if pending_ignored is not None:
-                raise ValueError(
-                    f'invalid XML while <{pending_ignored}> element is '
-                    f'open: {reason} {location}') from error
-            raise ValueError(
-                f'invalid XML: {reason} {location}') from error
-    finally:
-        # Break the parser->handler->closure->parser cycle so completed
-        # chapter buffers release deterministically, success or failure.
-        parser.StartElementHandler = None
-        parser.EndElementHandler = None
-        parser.StartDoctypeDeclHandler = None
-        parser.ProcessingInstructionHandler = None
-        parser.DefaultHandler = None
-    if not omitted:
-        return html_content
-    candidate.extend(view[cursor:])
-    try:
-        return candidate.decode('utf-8')
     except UnicodeDecodeError as error:
         raise ValueError(
             'invalid Unicode: transformed resource cannot be decoded '
             'as UTF-8') from error
-
-
-def _resolve_epub_href(base_path, href):
-    """Resolve an internal EPUB href to a ZIP path and optional fragment."""
-    parsed = urlsplit(href)
-    if parsed.scheme or parsed.netloc or (not parsed.path and not parsed.fragment):
-        return None, None
-    decoded_path = unquote(parsed.path)
-    if not decoded_path:
-        path = base_path
-    elif decoded_path.startswith('/'):
-        path = posixpath.normpath(decoded_path.lstrip('/'))
-    else:
-        path = posixpath.normpath(posixpath.join(
-            posixpath.dirname(base_path), decoded_path))
-    return path, unquote(parsed.fragment) or None
-
-
-def _get_epub3_toc_entries(zf, manifest, *, report=None):
-    decisions = []
-    nav_items = [item for item in manifest.values()
-                 if 'nav' in item['properties'].split()]
-    for nav_item in nav_items:
-        try:
-            root = ET.fromstring(zf.read(nav_item['path']))
-        except (KeyError, ET.ParseError):
-            decisions.append((nav_item['path'], 'missing_or_malformed_navigation'))
-            continue
-        for nav in root.iter():
-            if nav.tag.rsplit('}', 1)[-1] != 'nav':
-                continue
-            nav_type = (nav.get('{http://www.idpf.org/2007/ops}type')
-                        or nav.get('epub:type') or nav.get('type') or '')
-            if 'toc' not in nav_type.split():
-                continue
-            entries = []
-            for link in nav.iter():
-                if link.tag.rsplit('}', 1)[-1] != 'a':
-                    continue
-                label = ' '.join(''.join(link.itertext()).split())
-                href = link.get('href')
-                path, fragment = _resolve_epub_href(nav_item['path'], href or '')
-                if label and path:
-                    entries.append((path, fragment, label))
-                elif report is not None:
-                    report.apply_row('navigation_link', resource=nav_item['path'], href=href, label=label,
-                                     reason='missing_href' if not href else 'empty_label' if not label else 'unsupported_target')
-            if entries:
-                return entries, decisions + [(nav_item['path'], 'selected_epub3_navigation')]
-        decisions.append((nav_item['path'], 'no_usable_toc_entries'))
-    return [], decisions
-
-
-def _get_epub2_toc_entries(zf, opf, opf_ns, manifest, *, report=None):
-    spine = opf.find(f'.//{opf_ns}spine')
-    toc_id = spine.get('toc') if spine is not None else None
-    ncx_item = manifest.get(toc_id) if toc_id else None
-    if ncx_item is None:
-        ncx_item = next((item for item in manifest.values()
-                         if item['media_type'] == 'application/x-dtbncx+xml'), None)
-    if ncx_item is None:
-        return [], [(None, 'no_epub2_navigation')]
-    try:
-        root = ET.fromstring(zf.read(ncx_item['path']))
-    except (KeyError, ET.ParseError):
-        return [], [(ncx_item['path'], 'missing_or_malformed_navigation')]
-    entries = []
-    for nav_point in root.iter():
-        if nav_point.tag.rsplit('}', 1)[-1] != 'navPoint':
-            continue
-        label = ''
-        href = None
-        for child in nav_point.iter():
-            local_name = child.tag.rsplit('}', 1)[-1]
-            if local_name == 'text' and not label:
-                label = ' '.join(''.join(child.itertext()).split())
-            elif local_name == 'content' and href is None:
-                href = child.get('src')
-        path, fragment = _resolve_epub_href(ncx_item['path'], href or '')
-        if label and path:
-            entries.append((path, fragment, label))
-        elif report is not None:
-            report.apply_row('navigation_link', resource=ncx_item['path'], href=href, label=label,
-                             reason='missing_href' if not href else 'empty_label' if not label else 'unsupported_target')
-    return entries, [(ncx_item['path'], 'selected_epub2_navigation' if entries else 'no_usable_toc_entries')]
-
-
-_TOC_QUOTES_RE = re.compile(r"[‘’“”\"'`]")
-_TOC_DASHES_RE = re.compile(r"[‐-―−-]")
-# A title is "already present" at 0.75 similarity to some nearby line.
-# MEASURED, not guessed. Across the six ReZero EPUBs, 89 TOC entries resolved
-# and the four that the exact test called missing were all already in the text,
-# differing only in punctuation or prefix; they score 0.759, 0.837, 0.983 and
-# 1.000 against the line already there. A genuinely absent title - the
-# image-heading case this whole feature exists for - has no such line to match
-# and scores far below that against ordinary prose.
-_TITLE_PRESENT_RATIO = 0.75
-
-
-def _normalize_toc_label(value):
-    """Fold the differences a book and its own TOC are allowed to have.
-
-    Curly versus straight quotes and the several Unicode dashes are the ones
-    that actually bite: a chapter titled `Arc 9, Chapter 47 - "Voice"` in the
-    NCX and `Arc 9, Chapter 47 - " "Voice" "` in the page is the same title,
-    and comparing them raw inserts a second copy for the narrator to read out.
-    """
-    folded = unicodedata.normalize("NFKC", value)
-    folded = _TOC_QUOTES_RE.sub("", folded)
-    folded = _TOC_DASHES_RE.sub("-", folded)
-    return " ".join(folded.split()).casefold()
+    if stats is not None:
+        stats['head_body_start'] = cut.head_body_start
+        stats['head_text_line'] = cut.dropped_text_line
+    if not cut.omitted:
+        return html_content
+    return cut.visible
 
 
 def _toc_title_already_present(label, window):
@@ -977,7 +1151,19 @@ def _toc_title_already_present(label, window):
     return False
 
 
-def _get_epub_toc_title_decisions(text, anchor_positions, toc_targets):
+def _block_starts_with_toc_label(block, label):
+    """Whether `block` opens with the whole `label`, as a heading or a heading
+    with a subtitle does. Prose that merely mentions the title does not, and
+    `Chapter 10` does not open with `Chapter 1`."""
+    normalized_block = _normalize_toc_label(block)
+    normalized_label = _normalize_toc_label(label)
+    if not normalized_label or not normalized_block.startswith(normalized_label):
+        return False
+    rest = normalized_block[len(normalized_label):]
+    return not rest or not rest[0].isalnum()
+
+
+def _get_epub_toc_title_decisions(text, anchor_positions, toc_targets, *, hidden_anchors=None):
     decisions = []
     seen = set()
     for fragment, label in toc_targets:
@@ -992,11 +1178,34 @@ def _get_epub_toc_title_decisions(text, anchor_positions, toc_targets):
         elif fragment in anchor_positions:
             position = anchor_positions[fragment]
         else:
+            reason = ('target_in_hidden_subtree'
+                      if hidden_anchors and fragment in hidden_anchors
+                      else 'unresolved_anchor')
             decisions.append({'fragment': fragment, 'label': label, 'position': None,
-                              'reason': 'unresolved_anchor'})
+                              'reason': reason})
             continue
-        reason = ('label_already_near_target' if _toc_title_already_present(label, text[position:position + 500])
-                  else 'insert_navigation_label')
+        present = _toc_title_already_present(label, text[position:position + 500])
+        if position and not present:
+            boundary = text.rfind('\n\n', 0, position)
+            start = boundary + 2 if boundary >= 0 else 0
+            if text.startswith('\n\n', position):
+                # A trailing heading anchor and the next block's anchor can
+                # share this offset. Only suppress a preceding block that
+                # opens with the title, such as the heading itself.
+                present = _block_starts_with_toc_label(text[start:position], label)
+                if not present:
+                    position += 2
+            else:
+                # Inline anchors use their paragraph start. An anchor after
+                # the final paragraph places the title before that paragraph.
+                position = start
+                present = _toc_title_already_present(label, text[position:position + 500])
+                if not present and start >= 2:
+                    # The heading just before this paragraph may already say it.
+                    previous = text.rfind('\n\n', 0, start - 2)
+                    present = _block_starts_with_toc_label(
+                        text[previous + 2 if previous >= 0 else 0:start - 2], label)
+        reason = 'label_already_near_target' if present else 'insert_navigation_label'
         decisions.append({'fragment': fragment, 'label': label, 'position': position, 'reason': reason})
     return decisions
 
@@ -1022,25 +1231,134 @@ def _insert_epub_toc_titles(text, anchor_positions, toc_targets, *, decisions=No
     return text
 
 
-def get_epub_xhtml_text(data: bytes) -> str:
-    """Decode XHTML using its Unicode byte order or XML encoding declaration."""
-    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
-        encoding = "utf-16"
-    elif data.startswith(b"<\0"):
-        encoding = "utf-16-le"
-    elif data.startswith(b"\0<"):
-        encoding = "utf-16-be"
-    else:
-        declaration = re.match(br"\s*<\?xml\b[^>]*\bencoding\s*=\s*['\"]([^'\"]+)['\"]", data[:256])
-        encoding = declaration.group(1).decode("ascii") if declaration else "utf-8-sig"
-    return data.decode(encoding, errors="replace")
+def get_epub_xhtml_text(data: bytes, *, resource=None) -> str:
+    """Decode XHTML using its Unicode byte order or XML encoding declaration.
+
+    ``resource`` names the archive member in the refusal raised when the
+    declaration is unreadable and the bytes are not valid UTF-8, so the
+    diagnostic identifies the one member that must be fixed.
+    """
+    return decode_epub_markup(data, resource=resource)
 
 
-def extract_epub_text(epub_path: str, *, archive_bytes: bytes | None = None, include_report=False):
+def _is_head_body_chapter(content, href, text):
+    """Whether only the body inside the XHTML head is the chapter (#2561).
+
+    Read-aloud's own decision (:func:`epub_readaloud.is_head_body_chapter`),
+    asked of the same decoded markup, so extraction and read-aloud choose the
+    same chapter text (Rule 15). Read-aloud refuses a document it cannot build
+    a tree for - an undefined entity such as ``&nbsp;`` under an external DTD,
+    which Expat's well-formedness probe accepts - or cannot segment, so there
+    is no decision to share. Extraction then keeps narrating the chapter with
+    the words test read-aloud applies: the head body is the chapter when the
+    rest of the extracted ``text`` says nothing.
+    """
+    from epub_readaloud import get_head_body_chapter_decision
+    return get_head_body_chapter_decision(content, href, get_fallback_text=lambda: text)
+
+
+def _get_new_xml_stats():
+    return {'hidden_elements': 0, 'first_hidden_location': None, 'hidden_anchors': set(),
+            'head_body_start': None, 'head_text_line': None, 'head_body_only': False}
+
+
+def get_epub_resource_text_with_anchors(html_bytes, href, media_type, anchor_ids):
+    """Extract a spine resource and retain the positions used for TOC insertions."""
+    # text/html RCDATA (<title>, <textarea>) keeps literal markup as
+    # text; XHTML stays on the strict XML path with element semantics.
+    def extract(content):
+        extractor = _HTMLTextExtractor(
+            anchor_ids,
+            html_rcdata=media_type != 'application/xhtml+xml')
+        extractor.feed(content)
+        # The text accessor validates skipped-element balance.
+        # close() is deliberately not called here: it would flush
+        # incomplete EOF markup (and decode buffered skipped
+        # content) into extraction, changing feed-only semantics.
+        # Ruby is the one collector that must still emit at EOF.
+        extractor.flush_unclosed_ruby()
+        text, positions = extractor.get_text_with_anchor_positions()
+        return text, positions, extractor.anchor_counts
+
+    xml_stats = _get_new_xml_stats()
+    html_content = get_epub_xhtml_text(html_bytes, resource=href)
+    # XHTML resources are XML: omit true ignored subtrees via
+    # the strict XML path (a malformed XHTML resource with a
+    # skip-tag opening rejects actionably, exactly as before this
+    # feature). Hidden omission is gated by the one shared
+    # predicate (Rule 15): well-formed application/xhtml+xml.
+    # The probe below uses the extraction pass's own Expat
+    # configuration (DefaultHandler, no entity expansion), so
+    # extraction and load_epub agree on "well-formed". Only a
+    # document the predicate accepts may let a hidden attribute
+    # engage the strict pass; a malformed one keeps origin/main's
+    # gate exactly (skip-tag openings only), so its output or
+    # refusal is byte-identical to origin/main and a hidden-only
+    # document is narrated, never newly refused. The tolerant HTML
+    # parser honors aria-hidden independently of the HTML hidden attribute.
+    # The XHTML head is omitted under the same predicate (#2561):
+    # read-aloud never maps it, because a reading system parses the
+    # document as XML and does not render it. text/html keeps
+    # narrating stray head flow, which an HTML parser renders.
+    # Rebind so the original string is released before the
+    # HTML parser accumulates its parts; html_bytes (used for
+    # report hashes) is unchanged by this.
+    source = None
+    omit_hidden = False
+    if media_type == 'application/xhtml+xml':
+        has_aria = HtmlFlowParser.needs_aria_projection(html_content)
+        has_hidden = _HIDDEN_MARKUP_HINT in html_content
+        has_head = bool(XHTML_HEAD_OPEN_RE.search(html_content))
+        xml_semantics = (has_hidden or has_head or has_aria) and html_hidden_handling_applies(
+            media_type, xml_well_formed=is_well_formed_xml(html_content))
+        apply_head = has_head and xml_semantics
+        omit_hidden = has_hidden and xml_semantics
+        cut_content = _omit_xml_ignored_subtrees(
+            html_content, anchor_ids=anchor_ids, stats=xml_stats,
+            omit_hidden=omit_hidden, omit_head=apply_head)
+        if xml_stats['head_body_start'] is not None:
+            # Kept only for the rare older-book fallback below.
+            source = html_content
+        html_content = cut_content
+        if not xml_semantics and has_aria:
+            html_content = HtmlFlowParser.get_visible_markup(html_content)
+    text, positions, anchor_counts = extract(html_content)
+    head_body_start = xml_stats.pop('head_body_start')
+    if head_body_start is not None and _is_head_body_chapter(source, href, text):
+        # Read-aloud's fallback (epub_readaloud.get_xhtml_segments): that body
+        # alone is the chapter. The second walk covers the whole document, so
+        # its hidden-content and dropped-text report replaces the first.
+        xml_stats = _get_new_xml_stats()
+        text, positions, anchor_counts = extract(_omit_xml_ignored_subtrees(
+            source, anchor_ids=anchor_ids, stats=xml_stats, omit_hidden=omit_hidden,
+            omit_head=True, keep_subtree_at=head_body_start))
+        del xml_stats['head_body_start']
+        xml_stats['head_body_only'] = True
+    return text, positions, anchor_counts, xml_stats
+
+
+def _apply_epub_encoding_warnings(report, data, visible, member, spine_index):
+    """Report only text kept in the script, under its own source encoding."""
+    for reason, count in (
+            ('literal_replacement_character', visible.count('\ufffd')),
+            ('ambiguous_mixed_encoding', get_epub_mixed_encoding_count(data, visible))):
+        if count:
+            report.apply_row('encoding_warning', resource=member, spine_index=spine_index,
+                             reason=reason, count=count)
+
+
+def extract_epub_text(epub_path: str, *, archive_bytes: bytes | None = None, include_report=False,
+                      include_navigation_only=False):
     """Extract plain text from an EPUB file, ordered by spine (reading order).
 
     Parses the EPUB ZIP structure directly using stdlib only:
     META-INF/container.xml -> .opf manifest+spine -> XHTML content files.
+
+    ``include_report`` returns ``(text, report)``. ``include_navigation_only``
+    returns ``(text, report_or_None, navigation_only)``. A captured upload with
+    an export warning includes its report even without opt-in. This lets one caller
+    (the upload route) act on the extractor's own spine classification without
+    a second pass over the same bytes.
     """
     if include_report and archive_bytes is None:
         with open(epub_path, 'rb') as source:
@@ -1056,43 +1374,140 @@ def extract_epub_text(epub_path: str, *, archive_bytes: bytes | None = None, inc
     with zipfile.ZipFile(source, 'r') as zf:
         # Share the package parser with bounded publication metadata review.
         if report is not None:
-            opf_path, opf, package_details = get_epub_package(zf, include_details=True)
+            opf_path, opf, package_details = get_epub_package(
+                zf, include_details=True, require_safe_names=True)
             report.apply_row('package', resource=opf_path, sha256=hashlib.sha256(zf.read(opf_path)).hexdigest(),
                              digest_scope='original_archive_member_bytes', **package_details)
         else:
-            opf_path, opf = get_epub_package(zf)
+            opf_path, opf = get_epub_package(zf, require_safe_names=True)
         # Detect OPF namespace (varies between EPUB 2 and 3)
         opf_ns = opf.tag.split('}')[0] + '}' if '}' in opf.tag else ''
 
-        # Build manifest, resolving hrefs relative to the OPF file.
-        manifest = {}
-        for item in opf.findall(f'.//{opf_ns}item'):
-            item_id = item.get('id')
-            href = item.get('href')
-            if item_id and href:
-                path, _ = _resolve_epub_href(opf_path, href)
-                if path:
-                    manifest[item_id] = {
-                        'path': path,
-                        'media_type': item.get('media-type', ''),
-                        'properties': item.get('properties', ''),
-                    }
+        # Build manifest from the package's direct manifest children. EbookLib
+        # reads the same set, so an OPF-namespaced element elsewhere (metadata,
+        # for example) cannot supply a spine item or navigation properties.
+        manifest_element = opf.find(f'{opf_ns}manifest')
+        manifest_items = (manifest_element.findall(f'{opf_ns}item')
+                          if manifest_element is not None else ())
+        validate_epub_manifest_ids(item.get('id') for item in manifest_items)
+        manifest, manifest_item_ids = get_epub_manifest(opf_path, manifest_items)
 
-        # Get spine order
-        spine_ids = []
-        for itemref in opf.findall(f'.//{opf_ns}itemref'):
+        # Get spine order. Keep each itemref beside its idref: the ``linear``
+        # attribute is read from the same element read-aloud reads.
+        spine_items = []
+        for itemref in get_spine_itemrefs(opf, opf_ns):
             idref = itemref.get('idref')
             if idref:
-                spine_ids.append(idref)
+                spine_items.append((idref, itemref))
+        spine_ids = [item_id for item_id, _itemref in spine_items]
+
+        resolver = EpubResourceResolver(
+            zf.namelist(),
+            declared_paths=get_declared_manifest_paths(manifest),
+            package_path=opf_path)
+        if report is not None:
+            # Identical duplicate member names are not an ambiguity: zipfile
+            # reads the last copy (main's behaviour). Name them once.
+            for name, count in resolver.duplicate_members:
+                report.apply_row('duplicate_archive_member', member=name,
+                                 count=count)
+        spine_index_by_key = get_spine_index_by_key(
+            manifest[item_id]['path'] if item_id in manifest else None
+            for item_id in spine_ids)
 
         # 3. Read EPUB3 navigation, falling back to EPUB2 NCX.
-        toc_entries, navigation = _get_epub3_toc_entries(zf, manifest, report=report)
-        if not toc_entries:
-            toc_entries, fallback = _get_epub2_toc_entries(zf, opf, opf_ns, manifest, report=report)
-            navigation += [(None, 'epub3_unavailable_or_empty_try_epub2')] + fallback
+        from epub_readaloud import (MissingNavTarget, get_readaloud_navigation_points, get_readaloud_toc_status,
+                                    validate_readaloud_link, validate_readaloud_spine,
+                                    validate_retained_nav_count)
+        omitted = get_epub_navigation_omissions(zf, opf, opf_ns, manifest, resolver)
+        toc_manifest = {key: item for key, item in manifest.items() if key not in omitted}
+        omitted_names = set(omitted.values())
+        archive_paths = set(zf.namelist()) - omitted_names
+        # Keep the first publication problem outside the report's row budget.
+        blocker = None
+        try:
+            preflight_retained_members(zf.infolist(), omitted_nav=omitted_names)
+            validate_retained_nav_count([item for item in manifest_items
+                                         if item.get('id') not in omitted
+                                         and is_navigation_document(item.get('properties'))])
+            validate_readaloud_spine([key for key in spine_ids if key not in omitted])
+        except ValueError as error:
+            blocker = error
+
+        missing_target = None
+
+        def check_link(path, href, *, ncx=False):
+            nonlocal blocker, missing_target
+            if blocker is None:
+                try:
+                    validate_readaloud_link(path, href, archive_paths, resolver=resolver)
+                except MissingNavTarget as error:
+                    if ncx:
+                        blocker = error
+                    elif missing_target is None:
+                        missing_target = href[:480]
+                except ValueError as error:
+                    blocker = error
+
+        tocs = []
+        encoding_notices = []
+        evidence = EpubNavigationEvidence(zf.read, resolver, toc_manifest, opf.find(opf_ns + 'spine'),
+                                          on_warning=encoding_notices.append)
+        toc_entries, navigation = get_epub_toc_entries(
+            zf, opf, opf_ns, toc_manifest, resolver=resolver, report=report, evidence=evidence,
+            spine_index_by_key=spine_index_by_key, on_link=check_link, on_toc=tocs.append)
+        used_ncx = navigation[-1][1] == 'selected_epub2_navigation'
+        replacement = None
+        if blocker is None and (report is not None or include_navigation_only):
+            try:
+                _, replacement = get_readaloud_navigation_points(
+                    zf, toc_manifest, opf_path, opf.find(opf_ns + 'spine'),
+                    toc_status=get_readaloud_toc_status(tocs, navigation),
+                    ncx_selected=used_ncx, omitted=omitted_names, resolver=resolver,
+                    prepare_navigation=partial(get_epub_navigation_export_bytes, evidence=evidence))
+            except ValueError as error:
+                blocker = error
+        skipped = []
+        for key, member in omitted.items():
+            if is_ncx_document(manifest[key]['media_type']):
+                reason = 'unusable_ncx_skipped' if is_safe_epub_member_name(member) else 'unsafe_ncx_skipped'
+            else:
+                reason = 'unsafe_navigation_replaced_by_ncx' if used_ncx else 'unsafe_navigation_skipped'
+            skipped.append((member, reason))
+        navigation = skipped + navigation
+        navigation_head = None
+        if report is not None or (include_navigation_only and blocker is None):
+            # Export also keeps NCX files that supplied no titles. Check
+            # their retained bytes even when the upload omits the report.
+            reported = {resource for resource, _ in navigation}
+            checked = {resource for resource, reason in navigation if reason == 'selected_epub2_navigation'}
+            for item in toc_manifest.values():
+                if not is_ncx_document(item['media_type']):
+                    continue
+                try:
+                    member, _ = resolver.resolve(item['path'], context='navigation document')
+                except EpubAmbiguousResourceError:
+                    continue
+                if member and member not in checked and is_safe_epub_member_name(member):
+                    checked.add(member)
+                    if blocker is not None and member in reported:
+                        continue
+                    raw = zf.read(member)
+                    if report is not None and member not in reported:
+                        _prepare_navigation_import(raw, member, report, evidence)
+                    if blocker is None:
+                        try:
+                            get_epub_navigation_export_bytes(raw, member, retained_only=True, evidence=evidence)
+                        except EpubMarkupRefusal as error:
+                            blocker = error
         if report is not None:
             for resource, reason in navigation:
                 report.apply_row('navigation_source', resource=resource, reason=reason)
+                if reason in ('selected_epub2_navigation', 'selected_epub3_navigation'):
+                    # Inserted titles use the navigation codec, not the chapter's.
+                    # Keep only the bounded declaration for the report.
+                    with zf.open(resource) as stream:
+                        navigation_head = (resource, stream.read(EPUB_XML_DECL_MAX_BYTES + 3))
         toc_by_path = {}
         for path, fragment, label in toc_entries:
             toc_by_path.setdefault(path, []).append((fragment, label))
@@ -1101,54 +1516,136 @@ def extract_epub_text(epub_path: str, *, archive_bytes: bytes | None = None, inc
         chapters = []
         processed_paths = set()
         skipped_paths = {}
-        for spine_index, item_id in enumerate(spine_ids):
+        # Text documents declared in the spine, and how many of those are
+        # navigation documents. An empty import whose only text document was
+        # the navigation document can say so instead of refusing generically.
+        text_documents = 0
+        navigation_documents = 0
+        for spine_index, (item_id, itemref) in enumerate(spine_items):
             item = manifest.get(item_id)
+            if item is None:
+                if item_id in manifest_item_ids:
+                    # The item exists but its href is external (or absent), so
+                    # it has no in-archive resource to read.
+                    reason = 'has no in-archive href'
+                else:
+                    reason = 'not found'
+                raise EpubMissingSpineResourceError(
+                    f'Missing EPUB spine resource at spine index {spine_index}: '
+                    f'manifest item {item_id!r} {reason}',
+                    spine_index=spine_index, item_id=item_id, resource=None)
             # One canonical media-type value drives both spine admission
             # and the strict-XML dispatch below (RFC 6838 sec. 4.2: MIME
             # type/subtype is case-insensitive). Parameters are stripped
             # from the value, never searched for HTML classification.
-            media_type = (item['media_type'].split(';', 1)[0].strip().lower()
-                          if item is not None else '')
-            if item is None or 'html' not in media_type:
-                if item is not None:
-                    skipped_paths[item['path']] = 'non_html_resource'
+            media_type = item['media_type'].split(';', 1)[0].strip().lower()
+            declared_href = item['path']
+            # The EPUB 3 navigation document is a table of contents, not
+            # story text. Read-aloud already skips the whole document, so
+            # extraction skips it too (either one skipping only part would
+            # make the two disagree about what text the book contains).
+            # Only an (X)HTML document can be the navigation document: a
+            # non-HTML item that also declares properties="nav" is not a
+            # table of contents and follows the non-text spine exception
+            # below (it must keep importing, as before #2324/#2325).
+            if is_html_document(item['media_type']) and is_navigation_document(item['properties']):
+                # Every navigation document is advisory, a missing or
+                # ambiguous in-spine (X)HTML nav included (#2455's rule,
+                # decided for #2461 r7). A nav carries no narrated text, so an
+                # absent member drops the table of contents and the chapters
+                # still import, exactly as main imported these books. The
+                # spine row is the warning; the navigation_source rows above
+                # already name the lost nav.
+                try:
+                    member, recovered = resolver.resolve(
+                        declared_href, spine_index=spine_index)
+                except EpubAmbiguousResourceError:
+                    member, recovered = None, False
+                if member is None:
+                    skipped_paths[declared_href] = 'missing_archive_resource'
+                    if report is not None:
+                        report.apply_row('spine', index=spine_index,
+                                         item_id=item_id,
+                                         resource=declared_href,
+                                         reason='missing_archive_resource')
+                    continue
+                navigation_documents += 1
+                skipped_paths[member] = 'navigation_document'
                 if report is not None:
+                    recovery_fields = {}
+                    if recovered:
+                        report.apply_resource_recovery(
+                            context='spine', spine_index=spine_index,
+                            item_id=item_id, href=declared_href, member=member)
+                        recovery_fields = {'declared_href': declared_href,
+                                           'path_resolution': 'normalized_full_path'}
                     report.apply_row('spine', index=spine_index, item_id=item_id,
-                                     resource=item['path'] if item else None,
-                                     reason='non_html_resource' if item else 'missing_manifest_item')
+                                     resource=member, reason='navigation_document',
+                                     **recovery_fields)
                 continue
-            href = item['path']
-            try:
-                html_bytes = zf.read(href)
-            except KeyError:
-                skipped_paths[href] = 'missing_archive_resource'
+            if not is_html_document(item['media_type']):
+                # A deliberately non-text entry is never read. Resolve it so a
+                # case-recovered image reports `non_html_resource` against the
+                # member a navigation target now names, but keep main's import
+                # for a missing or ambiguous image: it cannot change the text.
+                try:
+                    member, recovered = resolver.resolve(
+                        declared_href, spine_index=spine_index)
+                except EpubAmbiguousResourceError:
+                    member, recovered = None, False
+                reported_resource = member if member is not None else declared_href
+                skipped_paths[reported_resource] = 'non_html_resource'
                 if report is not None:
-                    report.apply_row('spine', index=spine_index, item_id=item_id, resource=href,
-                                     reason='missing_archive_resource')
+                    recovery_fields = {}
+                    if recovered and member is not None:
+                        report.apply_resource_recovery(
+                            context='spine', spine_index=spine_index,
+                            item_id=item_id, href=declared_href, member=member)
+                        recovery_fields = {'declared_href': declared_href,
+                                           'path_resolution': 'normalized_full_path'}
+                    report.apply_row('spine', index=spine_index, item_id=item_id,
+                                     resource=reported_resource,
+                                     reason='non_html_resource', **recovery_fields)
                 continue
-            html_content = get_epub_xhtml_text(html_bytes)
+            member, recovered = resolver.resolve(declared_href, spine_index=spine_index)
+            if member is None:
+                raise EpubMissingSpineResourceError(
+                    f'Missing EPUB spine resource at spine index {spine_index}: '
+                    f'{declared_href!r} is not in the archive',
+                    spine_index=spine_index, item_id=item_id, resource=declared_href)
+            validate_retained_member_name(member)
+            href = member
+            # Counted before the linear decision: this is a declared text
+            # document even when it is outside the primary reading order, so a
+            # book with a nav plus only non-linear chapters is not misreported
+            # as navigation-only.
+            text_documents += 1
+            if not is_linear_spine_item(itemref):
+                # A ``linear="no"`` document is outside the primary reading
+                # order. Read-aloud skips it and load_epub skips it, so
+                # narration must skip it too (Rule 15): otherwise the script
+                # holds text the read-aloud EPUB has no document for. Resolve
+                # first, so a missing or ambiguous member still refuses with
+                # the same diagnostics as a linear spine item.
+                skipped_paths[href] = 'non_linear_spine_item'
+                if report is not None:
+                    recovery_fields = {}
+                    if recovered:
+                        report.apply_resource_recovery(
+                            context='spine', spine_index=spine_index,
+                            item_id=item_id, href=declared_href, member=href)
+                        recovery_fields = {'declared_href': declared_href,
+                                           'path_resolution': 'normalized_full_path'}
+                    report.apply_row('spine', index=spine_index, item_id=item_id,
+                                     resource=href, reason='non_linear_spine_item',
+                                     **recovery_fields)
+                continue
+            html_bytes = zf.read(href)
             targets = toc_by_path.get(href, [])
             anchor_ids = {fragment for fragment, _ in targets if fragment}
-            # text/html RCDATA (<title>, <textarea>) keeps literal markup as
-            # text; XHTML stays on the strict XML path with element semantics.
-            extractor = _HTMLTextExtractor(
-                anchor_ids,
-                html_rcdata=media_type != 'application/xhtml+xml')
             try:
-                # XHTML resources are XML: omit true ignored subtrees via
-                # the strict XML path. Ordinary HTML media keeps the
-                # legacy tolerant HTML formatter semantics untouched.
-                # Rebind so the original string is released before the
-                # HTML parser accumulates its parts; html_bytes (used for
-                # report hashes) is unchanged by this.
-                if media_type == 'application/xhtml+xml':
-                    html_content = _omit_xml_ignored_subtrees(html_content)
-                extractor.feed(html_content)
-                # The text accessor validates skipped-element balance.
-                # close() is deliberately not called here: it would flush
-                # incomplete EOF markup (and decode buffered skipped
-                # content) into extraction, changing feed-only semantics.
-                text, anchor_positions = extractor.get_text_with_anchor_positions()
+                text, anchor_positions, anchor_counts, xml_stats = get_epub_resource_text_with_anchors(
+                    html_bytes, href, media_type, anchor_ids)
             except ValueError as error:
                 # Report and ordinary extraction share this path, so a
                 # malformed resource is an actionable error in both. The
@@ -1157,20 +1654,59 @@ def extract_epub_text(epub_path: str, *, archive_bytes: bytes | None = None, inc
                 # (2000 chars) cannot push the reason out of the detail
                 # for a very long internal member name. Resource text is
                 # never included.
-                raise ValueError(
-                    f'Malformed EPUB resource at spine index {spine_index}: '
-                    f'{error} (resource {href!r})') from error
+                message = (f'Malformed EPUB resource at spine index '
+                           f'{spine_index}: {error}')
+                if repr(href) not in str(error):
+                    # The shared markup refusals and the #2368 strict
+                    # fallback already name the resource; append it only for
+                    # a cause that does not, so the name appears once
+                    # (review 4 N5).
+                    message += f' (resource {href!r})'
+                raise ValueError(message) from error
+            hidden_count = xml_stats['hidden_elements']
+            first_hidden_location = xml_stats['first_hidden_location']
+            hidden_anchors = xml_stats['hidden_anchors']
+            if report is not None:
+                recovered_page = get_epub_utf8_recovery(html_bytes)
+                if recovered_page is not None:
+                    report.apply_row('encoding_warning', resource=href, spine_index=spine_index,
+                                     reason='recovered_utf8', count=1)
+                _apply_epub_encoding_warnings(report, recovered_page or html_bytes, text, href, spine_index)
             body_characters = len(text.strip())
             processed_paths.add(href)
-            decisions = _get_epub_toc_title_decisions(text, anchor_positions, targets) if report is not None else None
+            decisions = (_get_epub_toc_title_decisions(text, anchor_positions, targets,
+                                                       hidden_anchors=hidden_anchors)
+                         if report is not None else None)
             insertion_options = {'decisions': decisions} if report is not None else {}
             text = _insert_epub_toc_titles(text, anchor_positions, targets, **insertion_options).strip()
             if report is not None:
+                if recovered:
+                    report.apply_resource_recovery(
+                        context='spine', spine_index=spine_index, item_id=item_id,
+                        href=declared_href, member=href)
+                if navigation_head is not None:
+                    member, head = navigation_head
+                    titles = '\n'.join(row['label'] for row in decisions
+                                       if row['reason'] == 'insert_navigation_label')
+                    _apply_epub_encoding_warnings(report, head, titles, member, spine_index)
                 for decision in decisions:
                     report.apply_row('navigation_target', resource=href, spine_index=spine_index,
                                      coordinate_scope='plain_resource_before_titles_and_normalization',
-                                     anchor_occurrences=extractor.anchor_counts.get(decision['fragment'], 0),
+                                     anchor_occurrences=anchor_counts.get(decision['fragment'], 0),
                                      **decision)
+                if hidden_count:
+                    report.note_html_hidden_omitted()
+                    report.apply_row('hidden_content', resource=href, spine_index=spine_index,
+                                     reason='html_hidden_attribute',
+                                     omitted_elements=hidden_count,
+                                     first_location=first_hidden_location)
+                if xml_stats['head_text_line'] is not None:
+                    # Text the XHTML head rule dropped (#2561); read-aloud
+                    # never maps it either.
+                    report.apply_row('omitted_content', resource=href, spine_index=spine_index,
+                                     reason='xhtml_head_not_spoken',
+                                     head_body_only=xml_stats['head_body_only'],
+                                     first_location=f"line {xml_stats['head_text_line']}")
                 resolved = list(anchor_positions.values())
                 report.apply_row('resource_policy', resource=href,
                                  reason='all_extracted_text_kept_including_before_first_target',
@@ -1178,23 +1714,82 @@ def extract_epub_text(epub_path: str, *, archive_bytes: bytes | None = None, inc
                                  duplicate_anchor_policy='first_occurrence',
                                  inserted_navigation_labels=sum(row['reason'] == 'insert_navigation_label' for row in decisions),
                                  body_characters_before_titles=body_characters)
+                spine_recovery_fields = (
+                    {'declared_href': declared_href, 'path_resolution': 'normalized_full_path'}
+                    if recovered else {})
                 report.apply_row('spine', index=spine_index, item_id=item_id, resource=href,
                                  reason='included' if body_characters else 'navigation_label_only' if text else 'no_readable_text',
                                  resource_sha256=hashlib.sha256(html_bytes).hexdigest(),
-                                 text_sha256=hashlib.sha256(normalize_extracted_text(text).encode('utf-8')).hexdigest())
+                                 text_sha256=hashlib.sha256(normalize_extracted_text(text).encode('utf-8')).hexdigest(),
+                                 **spine_recovery_fields)
             if text:
                 chapters.append(text)
 
         if report is not None:
-            archive_paths = set(zf.namelist())
-            manifest_paths = {item['path'] for item in manifest.values()}
+            # main's label parity: a navigation target is "in the manifest"
+            # only when an item declares that path exactly. A resolved member
+            # must not change the label (it can be another item's exact file).
+            manifest_paths = set(get_declared_manifest_paths(manifest))
             for path, fragment, label in toc_entries:
                 if path not in processed_paths:
                     report.apply_row('navigation_target', resource=path, fragment=fragment, label=label,
                                      reason=skipped_paths.get(path) or ('missing_archive_resource' if path not in archive_paths
                                          else 'target_not_in_manifest' if path not in manifest_paths else 'target_outside_spine_not_extracted'))
     text = normalize_extracted_text('\n\n'.join(chapters))
-    return (text, report.get_report(text)) if report is not None else text
+    navigation_only = bool(navigation_documents) and not text_documents
+    extracted = report.get_report(text) if report is not None else None
+    if (blocker or omitted or replacement or missing_target) and (report is not None or include_navigation_only):
+        if extracted is None:
+            extracted = {}
+        if blocker:
+            detail = str(blocker)[:512]
+            warning = f'Read-along export is unavailable. {detail}'
+            if isinstance(blocker, UnsafeEpubMember):
+                key = 'script.upload.unsafe-member'
+                values = {'member': blocker.member[:480]}
+            else:
+                key = 'script.upload.readaloud-warning'
+                values = {'detail': detail}
+        elif replacement:
+            members = ', '.join([replacement, *omitted.values()])[:480]
+            warning = f'Could not use EPUB navigation files {members}. Read-along export will rebuild navigation from the NCX.'
+            key = 'script.upload.rebuilt-nav'
+            values = {'members': members}
+        elif missing_target:
+            warning = f'Read-along export will skip table of contents links to missing files, including {missing_target}.'
+            key = 'script.upload.missing-nav-target'
+            values = {'href': missing_target}
+        elif len(skipped) == 1 and skipped[0][1] == 'unsafe_navigation_replaced_by_ncx':
+            member = skipped[0][0][:480]
+            warning = f'Skipped unsafe EPUB navigation file {member}. Using the NCX table of contents.'
+            key = 'script.upload.replaced-nav'
+            values = {'member': member}
+        else:
+            members = ', '.join(omitted.values())[:480]
+            warning = f'Skipped unsafe EPUB navigation files: {members}'
+            key = 'script.upload.skipped-navigation'
+            values = {'members': members}
+        extracted.update(readaloud_warning=warning, readaloud_warning_key=key,
+                         readaloud_warning_values=values)
+    if encoding_notices:
+        warning = ('The EPUB table of contents can be read in two encodings. '
+                   'Check the chapter titles before recording.')
+        logger.warning(warning)
+        if include_navigation_only or include_report:
+            if extracted is None:
+                extracted = {}
+            if extracted.get('readaloud_warning'):
+                extracted['readaloud_warning'] += ' ' + warning
+                extracted['ambiguous_navigation_encoding'] = True
+            else:
+                extracted.update(readaloud_warning=warning,
+                                 readaloud_warning_key='script.upload.ambiguous-navigation',
+                                 readaloud_warning_values={})
+    if include_navigation_only:
+        return text, extracted, navigation_only
+    if extracted is not None:
+        return text, extracted
+    return text
 
 
 def _get_upload_hash(path: str) -> str:
@@ -1398,7 +1993,8 @@ def _apply_upload_selection(path, before_publication=None):
             if before_publication is not None:
                 options['before_publication'] = before_publication
             return apply_book_input_selection(DATA_DIR, path,
-                secure_filename(os.path.splitext(os.path.basename(path))[0]), **options)
+                secure_filename(os.path.splitext(os.path.basename(path))[0]),
+                saved_books_root=SCRIPTS_DIR, **options)
         except TimeoutError:
             raise HTTPException(status_code=409, detail=(
                 'Book metadata is busy; retry the selection shortly.')) from None
@@ -1867,15 +2463,17 @@ async def upload_file(file: UploadFile = File(...), select_active: bool = True, 
                     asyncio.to_thread(file_path.read_bytes))
                 if cancelled is not None:
                     raise cancelled
-                options = {'include_report': True} if include_extraction_report else {}
                 extracted, cancelled = await await_upload_operation(asyncio.to_thread(
-                    extract_epub_text, safe_name, archive_bytes=archive_bytes, **options))
+                    extract_epub_text, safe_name, archive_bytes=archive_bytes,
+                    include_navigation_only=True, include_report=include_extraction_report))
                 if cancelled is not None:
                     raise cancelled
-                if include_extraction_report:
-                    text, extraction_report = extracted
-                else:
-                    text = extracted
+                # The extractor's own spine classification: no second pass over
+                # the same bytes on the refusal path.
+                text, extraction_report, navigation_only = extracted
+            except (*EPUB_CORRUPT_ARCHIVE_ERRORS, ET.ParseError) as error:
+                raise AppError(400, 'Failed to process EPUB: the archive is corrupt.',
+                               key='error.upload.epub_corrupt') from error
             except FileNotFoundError as error:
                 # Captured archive bytes are the parser's only input. A
                 # missing-path error here describes a malformed internal EPUB
@@ -1898,6 +2496,8 @@ async def upload_file(file: UploadFile = File(...), select_active: bool = True, 
             if cancelled is not None:
                 raise cancelled
             if text_bytes is None:
+                if navigation_only:
+                    raise AppError(400, 'The only text document in this EPUB is the navigation document (contents page), which was skipped because a table of contents is not story text.', key='error.upload.epub_navigation_only')
                 raise AppError(400, 'No readable text content found in EPUB.', key='error.upload.epub_empty')
             # Archive bytes are retained for read-aloud (#1779). Windows admits
             # one rename guard per directory, so the capture stage is closed
@@ -2308,6 +2908,10 @@ async def upload_file(file: UploadFile = File(...), select_active: bool = True, 
                 "book_identity_token": selection_token,
                 "publication_status": publication['metadata_status'] if publication is not None else 'not_captured',
                 "publication_warnings": publication['warnings'] if publication is not None else [],
+                **{key: extraction_report[key] for key in (
+                    'readaloud_warning', 'readaloud_warning_key', 'readaloud_warning_values',
+                    'ambiguous_navigation_encoding')
+                    if extraction_report and key in extraction_report},
                 **({'extraction_report': extraction_report} if include_extraction_report else {})}
     except BaseException as error:
         request_error = error
@@ -2509,6 +3113,94 @@ async def calibre_import(request: CalibreImportRequest):
         _calibre_error(exc)
 
 
+# A book's choice for whole-bracket paragraphs (#2808): one field per
+# bracket_roles.BRACKET_SHAPES shape, each one of BRACKET_ROLES, so the model
+# cannot drift from the module that applies it (Rule 15).
+BracketRolesChoice = create_model(
+    "BracketRolesChoice", __config__=ConfigDict(extra="forbid"),
+    **{shape: (Literal[BRACKET_ROLES], "narration") for shape in BRACKET_SHAPES})
+
+
+class BracketRolesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    bracket_roles: BracketRolesChoice
+    model_system: StrictBool = False
+    expected_book_token: str = Field(pattern=r'^[0-9a-f]{64}$')
+
+
+def _read_bracket_roles_state(data_dir):
+    """-> (state, token) of the active book; caller holds ensure_book_state."""
+    try:
+        state = _read_selection_state(data_dir, required=False)
+        return state, get_book_operation_token(data_dir, state=state)
+    except (OSError, ValueError) as error:
+        raise AppError(409, "Saved book state is unreadable. Reload or switch books before continuing; saved progress and audio have been preserved.", key='error.book.chunk_snapshot_unreadable') from error
+
+
+def _get_bracket_roles_view_locked(data_dir):
+    state, token = _read_bracket_roles_state(data_dir)
+    try:
+        roles = get_book_bracket_roles(state)
+        model_system = is_model_system_allowed(state)
+    except ValueError as error:
+        raise AppError(409, "Saved book state is unreadable. Reload or switch books before continuing; saved progress and audio have been preserved.", key='error.book.chunk_snapshot_unreadable') from error
+    return {"bracket_roles": roles or dict.fromkeys(BRACKET_SHAPES, "narration"),
+            **({MODEL_SYSTEM_KEY: True} if model_system else {}),
+            "shapes": list(BRACKET_SHAPES), "roles": list(BRACKET_ROLES), "book_token": token}
+
+
+def get_bracket_roles_view():
+    """The active book's choice for whole-bracket paragraphs, with its book token (#2808)."""
+    with ensure_book_state(DATA_DIR):
+        return _get_bracket_roles_view_locked(DATA_DIR)
+
+
+def save_bracket_roles(request):
+    """Record the choice with the active book; the next run of that book uses it.
+
+    The value travels with the book: Save As writes it to the saved book's
+    .meta.json, loading a saved book restores it, and a new book starts at
+    narration. All narration removes the key, so the default book state is
+    the same as before the choice existed. A run already admitted keeps the
+    value it started with, and so does its Retry.
+    """
+    state_path = os.path.join(DATA_DIR, 'state.json')
+    with ensure_book_state(DATA_DIR), file_lock(state_path):
+        state, token = _read_bracket_roles_state(DATA_DIR)
+        if token != request.expected_book_token:
+            raise AppError(409, 'Active book changed; reload Setup before choosing how bracketed paragraphs are read.',
+                           key='safety.generation.bracket_roles_book_changed')
+        if not get_active_book_id(state=state):
+            raise AppError(400, 'No input file selected', key='error.generation.no_input')
+        updated = {key: value for key, value in state.items() if key != BRACKET_ROLES_KEY}
+        if MODEL_SYSTEM_KEY in request.model_fields_set:
+            updated.pop(MODEL_SYSTEM_KEY, None)
+            if request.model_system:
+                updated[MODEL_SYSTEM_KEY] = True
+        if roles := get_bracket_roles(request.bracket_roles.model_dump()):
+            updated[BRACKET_ROLES_KEY] = roles
+        atomic_json_write(updated, state_path, allow_nonatomic_fallback=False)
+        return _get_bracket_roles_view_locked(DATA_DIR)
+
+
+@router.get("/api/generate_script/bracket_roles")
+async def get_bracket_roles_endpoint():
+    try:
+        return await asyncio.to_thread(get_bracket_roles_view)
+    except (OSError, ValueError, RecursionError) as error:
+        _raise_script_book_fault(error)
+        raise
+
+
+@router.post("/api/generate_script/bracket_roles")
+async def save_bracket_roles_endpoint(request: BracketRolesRequest):
+    try:
+        return await asyncio.to_thread(save_bracket_roles, request)
+    except (OSError, ValueError, RecursionError) as error:
+        _raise_script_book_fault(error)
+        raise
+
+
 class GenerateScriptRequest(BaseModel):
     strip_front_matter: bool = True
     literal_source_preserving: StrictBool = False
@@ -2556,6 +3248,9 @@ def get_book_preflight_result(job_id):
 def get_completed_book_preflight_summary(output_path):
     """Refuse missing or malformed native sample receipts rather than report success."""
     summary = safe_load_json(output_path + ".preflight_manifest.json", None)
+    if (isinstance(summary, dict) and summary.get("status") == "failed"
+            and summary.get("samples") == [] and isinstance(summary.get("error"), str)):
+        raise ValueError(summary["error"])
     if (not isinstance(summary, dict) or summary.get("status") not in {"complete", "failed"}
             or not isinstance(summary.get("samples"), list) or not summary["samples"]
             or not isinstance(summary.get("planned_calls"), dict)):
@@ -2622,7 +3317,9 @@ def start_book_preflight(background_tasks, request):
             strip_front_matter=request is None or request.strip_front_matter,
             first_person_narrator=request.first_person_narrator if request else None,
             reasoning_effort=get_active_llm_config(config).get("reasoning_effort"),
-            cast_file=get_existing_cast_list(source_path))
+            cast_file=get_existing_cast_list(source_path),
+            bracket_roles=get_book_bracket_roles(book_state),
+            model_system=is_model_system_allowed(book_state))
         command.append("--preflight")
         job_id = uuid.uuid4().hex
         receipt = {"job_id": job_id, "status": "running", "book_id": source_book,
@@ -2738,7 +3435,9 @@ def build_generate_script_command(input_file: str, output_path: Optional[str] = 
                                   cast_file: Optional[str] = None,
                                   literal_source_preserving: bool = False,
                                   selection_binding: Optional[dict] = None,
-                                  cast_aliases: Optional[bool] = None) -> List[str]:
+                                  cast_aliases: Optional[bool] = None,
+                                  bracket_roles: Optional[dict] = None,
+                                  model_system: bool = False) -> List[str]:
     """Build the one production command used by single and batch generation.
 
     `reasoning_effort` is passed explicitly so three_pass_generate records it
@@ -2747,7 +3446,7 @@ def build_generate_script_command(input_file: str, output_path: Optional[str] = 
     command = [sys.executable, "-u", os.path.join(BASE_DIR, "three_pass_generate.py"),
                input_file, "--pass2-on-exhaustion", "keep"]
     if output_path is not None:
-        command.extend(["--output", output_path])
+        command.extend(["--output", output_path, "--relocate-source-cuts"])
     if reasoning_effort:
         command.extend(["--reasoning-effort", reasoning_effort])
     if not strip_front_matter:
@@ -2763,6 +3462,11 @@ def build_generate_script_command(input_file: str, output_path: Optional[str] = 
         raise ValueError("literal_source_preserving must be a boolean")
     if literal_source_preserving:
         command.append("--literal-source-preserving")
+    if is_model_system_allowed({MODEL_SYSTEM_KEY: model_system}):
+        command.append("--model-system")
+    if bracket_roles := get_bracket_roles(bracket_roles):
+        # The book's own choice (#2808); absent at the default.
+        command.extend(["--bracket-roles", json.dumps(bracket_roles, sort_keys=True)])
     if selection_binding is not None:
         from script_selection_binding import _digest
         if (not isinstance(selection_binding, dict)
@@ -2851,10 +3555,8 @@ async def snapshot_script(request: SnapshotRequest):
     same shape /api/scripts/save produces. The run keeps going; when it
     finishes it becomes the active script as usual, and the snapshot stays
     in the library."""
-    try:
+    with translate_voice_storage_errors(book=True):
         return await asyncio.to_thread(_snapshot_script_sync, request)
-    except TimeoutError as error:
-        raise AppError(409, 'Book or saved snapshot is busy; retry shortly.', key='error.book.snapshot_busy') from error
 
 
 def _snapshot_script_sync(request):
@@ -2880,6 +3582,11 @@ def _snapshot_script_sync(request):
         from script_selection_binding import capture_generation_selection
         source_state = safe_load_json(os.path.join(DATA_DIR, 'state.json'), default={})
         try:
+            options = source_state.get('script_generation_options', {})
+            if not isinstance(options, dict):
+                raise ValueError('Generation options are unreadable')
+            bracket_roles = get_bracket_roles(options.get('bracket_roles'))
+            model_system = is_model_system_allowed(options)
             expected = source_state.get('script_generation_selection')
             captured = capture_generation_selection(DATA_DIR, source_state.get('input_file_path'))
             if not isinstance(expected, dict) or expected != captured:
@@ -2919,12 +3626,28 @@ def _snapshot_script_sync(request):
             raise HTTPException(status_code=409, detail=f'Publication provenance cannot be snapshotted: {error}') from error
         if publication is not None:
             replacements[os.path.basename(get_publication_source_path(dest))] = publication
-        replacements[os.path.basename(metadata)] = json.dumps({"book_id": book_id,
-                           "snapshot": {"entries": len(entries),
-                                        "segmented": len(checkpoint.get("segmented") or []),
-                                        "chunks_done": checkpoint.get("chunks_done"),
-                                        "stage": checkpoint.get("stage"), "taken": time.time()}},
-                          ensure_ascii=False, indent=2).encode('utf-8')
+        from readalong_export import (get_running_generation_source_normalizations,
+                                      get_saved_script_normalization_metadata)
+        snapshot_meta = {"book_id": book_id,
+                         "snapshot": {"entries": len(entries),
+                                      "segmented": len(checkpoint.get("segmented") or []),
+                                      "chunks_done": checkpoint.get("chunks_done"),
+                                      "stage": checkpoint.get("stage"), "taken": time.time()}}
+        try:
+            recorded_normalizations = get_running_generation_source_normalizations(
+                source_state.get('input_file_path'),
+                expected_source_sha256=captured.get('source_sha256'))
+        except (OSError, ValueError) as error:
+            logger.warning("Snapshot cannot read recorded source normalizations: %s", error)
+            recorded_normalizations = []
+        if bracket_roles:
+            snapshot_meta[BRACKET_ROLES_KEY] = bracket_roles
+        if model_system:
+            snapshot_meta[MODEL_SYSTEM_KEY] = True
+        snapshot_meta.update(get_saved_script_normalization_metadata(
+            recorded_normalizations, script_bytes))
+        replacements[os.path.basename(metadata)] = json.dumps(
+            snapshot_meta, ensure_ascii=False, indent=2).encode('utf-8')
         apply_book_state_locked(SCRIPTS_DIR, replacements, [])
     return {"status": "saved", "name": safe_name, "entries": len(entries),
             "segmented": len(checkpoint.get("segmented") or []),
@@ -2961,6 +3684,11 @@ def _refuse_script_restart(error=None):
                    key='safety.generation.restart_selection_changed') from error
 
 
+def _require_script_sizing(refusal):
+    if refusal:
+        raise HTTPException(status_code=400, detail=refusal)
+
+
 def start_script_generation(background_tasks: BackgroundTasks, input_file: str,
                             request: Optional[GenerateScriptRequest],
                             require_recovery: bool = False, *, defer_start_over_cleanup=False):
@@ -2973,7 +3701,17 @@ def start_script_generation(background_tasks: BackgroundTasks, input_file: str,
             "first_person_narrator": get_valid_narrator_name(
                 request.first_person_narrator if request is not None else None),
         }
-    except ValueError as exc:
+        if not require_recovery:
+            # The book's own bracket choice (#2808); Retry reads the run's below.
+            book_state = safe_load_json(os.path.join(DATA_DIR, 'state.json'), {})
+            if is_model_system_allowed(book_state):
+                options[MODEL_SYSTEM_KEY] = True
+            if bracket_roles := get_book_bracket_roles(book_state):
+                options["bracket_roles"] = bracket_roles
+            config = load_app_config(CONFIG_PATH)
+            settings = get_script_sizing_settings(config)
+            capacity = get_three_pass_admission_context(config, settings)
+    except (OSError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if require_recovery and options["first_person_narrator"]:
         try:
@@ -2985,14 +3723,27 @@ def start_script_generation(background_tasks: BackgroundTasks, input_file: str,
     if request is not None and getattr(request, "literal_source_preserving", False):
         options["literal_source_preserving"] = True
     if not require_recovery:
-        try:
-            refusal = three_pass_refusal([{
-                "filename": os.path.basename(input_file), "input_path": input_file,
-                "first_person_narrator": options["first_person_narrator"]}])
-        except (OSError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if refusal:
-            raise HTTPException(status_code=400, detail=refusal)
+        quotes_only = settings["segmentation"] == "quotes"
+        job = {"filename": os.path.basename(input_file), "input_path": input_file,
+               "first_person_narrator": options["first_person_narrator"],
+               **({MODEL_SYSTEM_KEY: True} if options.get(MODEL_SYSTEM_KEY) else {}),
+               **({"bracket_roles": options["bracket_roles"]} if "bracket_roles" in options else {})}
+        if quotes_only:
+            job.update(options)
+
+        def check_sizing(plan_settings):
+            try:
+                return three_pass_refusal([job], config=config, settings=plan_settings, admission=capacity)
+            except (OSError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        # Auto can require a model under one issuing policy and skip it under
+        # another. Size a resumed run only after obtaining its saved plan.
+        check_saved_plan = settings["segmentation"] in ("auto", "quotes")
+        sized_fresh = (not check_saved_plan or (request and request.start_over)
+                       or not os.path.lexists(three_pass_checkpoint_path(SCRIPT_PATH)))
+        if sized_fresh:
+            _require_script_sizing(check_sizing(settings))
     claim_id = None
     start_over_admission = None
     start_over_worker = None
@@ -3025,11 +3776,21 @@ def start_script_generation(background_tasks: BackgroundTasks, input_file: str,
                 stored = (stored.get("script_generation_options") or {}) if isinstance(stored, dict) else {}
                 if stored.get("literal_source_preserving") is True:
                     options["literal_source_preserving"] = True
+                try:
+                    if bracket_roles := get_bracket_roles(stored.get("bracket_roles")):
+                        options["bracket_roles"] = bracket_roles
+                except ValueError:
+                    _refuse_recovery_identity(field='options.bracket_roles')
+                try:
+                    if is_model_system_allowed(stored):
+                        options[MODEL_SYSTEM_KEY] = True
+                except ValueError:
+                    _refuse_recovery_identity(field='options.model_system')
                 options["cast_sha256"] = stored.get("cast_sha256")
                 if "cast_sha256" not in stored and saved_receipt is not None:
                     admitted_options = saved_receipt.get("options")
                     if not isinstance(admitted_options, dict):
-                        _refuse_recovery_identity()
+                        _refuse_recovery_identity(field='receipt.options')
                     options["cast_sha256"] = admitted_options.get("cast_sha256")
                 if options["cast_sha256"] and get_file_sha256(get_run_cast_path()) != options["cast_sha256"]:
                     raise HTTPException(status_code=409, detail=(
@@ -3047,6 +3808,8 @@ def start_script_generation(background_tasks: BackgroundTasks, input_file: str,
                     reasoning_effort=get_active_reasoning_effort(),
                     cast_file=get_run_cast_path() if uses_cast else None,
                     **({"literal_source_preserving": True} if options.get("literal_source_preserving") else {}),
+                    bracket_roles=options.get("bracket_roles"),
+                    model_system=is_model_system_allowed(options),
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -3059,15 +3822,24 @@ def start_script_generation(background_tasks: BackgroundTasks, input_file: str,
             if saved_receipt is not None and not resumes_checkpoint:
                 _get_recovery_provenance(None, saved_manifest, current_state, saved_receipt)
                 if require_recovery:
-                    _refuse_recovery_identity()
+                    _refuse_recovery_identity(field='checkpoint.missing')
                 saved_receipt = None
+            saved_checkpoint = (get_current_generation_checkpoint(locked=True)
+                                if resumes_checkpoint and saved_receipt is None else None)
+            if not require_recovery and check_saved_plan:
+                if resumes_checkpoint:
+                    plan = (get_source_cut_plan(saved_receipt["spec"]) if saved_receipt
+                            else get_native_checkpoint_plan(saved_checkpoint))
+                    _require_script_sizing(check_sizing({**settings, "relocate_source_cuts": plan}))
+                elif not sized_fresh:
+                    _require_script_sizing(check_sizing(settings))
+            if saved_receipt is None and reads_recovery:
+                _get_recovery_provenance(saved_checkpoint, saved_manifest, current_state, saved_receipt)
+                if saved_manifest is None and _get_interrupted_legacy_cut(saved_checkpoint, current_state):
+                    _refuse_source_cut()
             if require_recovery and saved_manifest is None and saved_receipt is None:
                 raise AppError(409, 'No failed or incomplete three-pass generation is available to resume.',
                                key='error.generation.no_recovery')
-            saved_checkpoint = (get_current_generation_checkpoint(locked=True)
-                                if resumes_checkpoint and saved_receipt is None else None)
-            if saved_receipt is None and reads_recovery:
-                _get_recovery_provenance(saved_checkpoint, saved_manifest, current_state, saved_receipt)
             from script_selection_binding import capture_generation_selection, require_unchanged_source
             try:
                 captured = capture_generation_selection(DATA_DIR, input_file)
@@ -3107,6 +3879,7 @@ def start_script_generation(background_tasks: BackgroundTasks, input_file: str,
                 # to resume if the source/settings fingerprint does not match.
                 original = captured
             if original is not None and original != captured:
+                record_recovery_refusal('selection', 'selection', original, captured)
                 raise HTTPException(status_code=409, detail=(
                     'The source or book selection changed since this generation started; '
                     'the checkpoint was preserved.'))
@@ -3150,6 +3923,9 @@ def start_script_generation(background_tasks: BackgroundTasks, input_file: str,
                                 '--active-run-id', claim_id])
                 if require_recovery or resumes_checkpoint:
                     command.append('--require-matching-checkpoint')
+                if require_recovery:
+                    # Retry continues a failed run; the run_info says recovered (#2729).
+                    command.extend(['--run-intent', 'retry'])
             cast_publication = None
             if not require_recovery:
                 if cast_source:
@@ -3204,7 +3980,9 @@ def start_script_generation(background_tasks: BackgroundTasks, input_file: str,
                     state['script_generation_base_sha256'] = base['sha256']
                 try:
                     prepared_text, _ = get_prepared_source(
-                        input_file, options['strip_front_matter'], owning_root=DATA_DIR)
+                        input_file, options['strip_front_matter'], owning_root=DATA_DIR,
+                        expected_source_sha256=(captured['source_sha256']
+                                                if saved_receipt is not None else None))
                 except (OSError, ValueError, UnicodeError):
                     raise AppError(409, 'The source could not be prepared for this run; saved progress was preserved.',
                                    key='safety.generation.recovery_source_preparation_failed')
@@ -3224,8 +4002,10 @@ def start_script_generation(background_tasks: BackgroundTasks, input_file: str,
                     if saved_manifest is not None and provenance == 'pending':
                         prior_admission_manifest = Path(manifest_path).read_bytes()
                     if isinstance(saved_checkpoint.get('failed'), dict):
-                        ensure_recovery_identity_pair(
+                        _, _, _, _, source_cut, _ = ensure_recovery_identity_pair(
                             saved_checkpoint, saved_manifest, current_state, allow_retry_only=True)
+                        if source_cut is not None:
+                            _refuse_source_cut()
                         pending_manifest_recovery = absent_manifest
                     elif absent_manifest and _can_retry_pending_checkpoint(
                             saved_checkpoint, current_state, saved_receipt):
@@ -3241,9 +4021,10 @@ def start_script_generation(background_tasks: BackgroundTasks, input_file: str,
                     if (saved_checkpoint.get('failed') is None
                             and isinstance(saved_checkpoint.get('fingerprint'), dict)):
                         try:
-                            _ensure_committed_segmentation(
-                                saved_checkpoint, _admitted_chunk_texts(
-                                    prepared_text, saved_receipt['spec']))
+                            spec = saved_receipt['spec']
+                            records = _get_admitted_chunk_records(prepared_text, spec)
+                            if _get_verified_checkpoint_cut(saved_checkpoint, records, spec):
+                                _refuse_source_cut()
                         except HTTPException:
                             raise
                         except (OSError, ValueError, TypeError, KeyError):
@@ -3258,7 +4039,10 @@ def start_script_generation(background_tasks: BackgroundTasks, input_file: str,
                 upgrade_legacy = saved_receipt is None and _can_upgrade_failed_legacy(
                     saved_checkpoint, saved_manifest, current_state)
                 if upgrade_legacy:
-                    ensure_recovery_identity_pair(saved_checkpoint, saved_manifest, current_state)
+                    _, _, _, _, source_cut, _ = ensure_recovery_identity_pair(
+                        saved_checkpoint, saved_manifest, current_state)
+                    if source_cut is not None:
+                        _refuse_source_cut()
                     legacy_checkpoint_sha256 = three_pass_run_spec.spec_digest(saved_checkpoint)
                     prior_manifest_sha256 = three_pass_run_spec.spec_digest(saved_manifest)
                 legacy_resume = ((require_recovery or resumes_checkpoint) and saved_receipt is None
@@ -3271,20 +4055,40 @@ def start_script_generation(background_tasks: BackgroundTasks, input_file: str,
                     receipt = None if legacy_resume else resolve_authoritative_run_spec(
                         prepared_text, input_file, options, captured,
                         saved_receipt.get('run_id') if saved_receipt is not None else claim_id,
-                        legacy_runtime=legacy_runtime, saved_receipt=saved_receipt, verify_runtime=True)
+                        legacy_runtime=legacy_runtime, saved_receipt=saved_receipt, verify_runtime=True,
+                        native_plan=get_native_checkpoint_plan(saved_checkpoint) if upgrade_legacy else False,
+                        native_identity=saved_checkpoint.get('fingerprint') if upgrade_legacy else None)
                 except (OSError, ValueError) as error:
                     if saved_receipt is not None or upgrade_legacy:
-                        _refuse_recovery_identity(error)
+                        _refuse_recovery_identity(error, field='run_spec')
                     raise
                 if saved_receipt is not None:
-                    if (not run_spec_receipt.has_same_attempt_inputs(saved_receipt, receipt)
-                            or saved_receipt.get('run_id') != _get_recovery_attempt_id(current_state, saved_receipt)):
-                        _refuse_recovery_identity()
+                    mismatch = run_spec_receipt.get_attempt_inputs_mismatch(saved_receipt, receipt)
+                    if mismatch is not None:
+                        # The book switch is in options, compared before the spec.
+                        # Only a fresh Generate can supply a changed Setup value.
+                        if not require_recovery and mismatch["field"] == "options":
+                            before, after = mismatch["expected"], mismatch["found"]
+                            try:
+                                changed = is_model_system_allowed(before) != is_model_system_allowed(after)
+                            except ValueError as error:
+                                _refuse_recovery_identity(error, field='receipt.options.model_system.type')
+                            if (changed and isinstance(before, dict) and isinstance(after, dict)
+                                    and {**before, MODEL_SYSTEM_KEY: False} == {**after, MODEL_SYSTEM_KEY: False}):
+                                mismatch = {"field": "spec", "expected": saved_receipt["spec"], "found": receipt["spec"]}
+                        _refuse_recovery_receipt_mismatch(mismatch)
+                    attempt_id = _get_recovery_attempt_id(current_state, saved_receipt)
+                    if saved_receipt.get('run_id') != attempt_id:
+                        _refuse_recovery_identity(field='run_id', expected=saved_receipt.get('run_id'),
+                                                  found=attempt_id)
                     receipt = saved_receipt
                 if upgrade_legacy:
-                    if get_run_fingerprint_identity(saved_checkpoint['fingerprint']) != (
-                            get_run_fingerprint_identity(get_receipt_checkpoint_fingerprint(receipt))):
-                        _refuse_recovery_identity()
+                    legacy_identity = get_run_fingerprint_identity(saved_checkpoint['fingerprint'])
+                    upgraded_identity = get_run_fingerprint_identity(
+                        get_receipt_checkpoint_fingerprint(receipt))
+                    if legacy_identity != upgraded_identity:
+                        _refuse_recovery_identity(field='checkpoint.fingerprint.upgrade',
+                                                  expected=legacy_identity, found=upgraded_identity)
                     if '--require-matching-checkpoint' not in command:
                         command.append('--require-matching-checkpoint')
                 startup_manifest_digest = None
@@ -3293,7 +4097,7 @@ def start_script_generation(background_tasks: BackgroundTasks, input_file: str,
                         try:
                             startup_manifest_digest, _ = get_three_pass_manifest_snapshot(SCRIPT_PATH)
                         except (OSError, ValueError) as error:
-                            _refuse_recovery_identity(error)
+                            _refuse_recovery_identity(error, field='manifest.read')
                     receipt = run_spec_receipt.rebind_attempt(
                         receipt, claim_id, prior_manifest_sha256=prior_manifest_sha256,
                         legacy_checkpoint_sha256=legacy_checkpoint_sha256,
@@ -3308,30 +4112,36 @@ def start_script_generation(background_tasks: BackgroundTasks, input_file: str,
                     if _get_regular_file_sha256(input_file) != captured['source_sha256']:
                         raise AppError(409, 'The selected source changed during admission; no worker was started.',
                                        key='safety.generation.admission_source_changed')
-                    if ((saved_receipt is not None or upgrade_legacy)
-                            and _get_regular_file_sha256(CONFIG_PATH) != config_sha256):
-                        _refuse_recovery_identity()
+                    if saved_receipt is not None or upgrade_legacy:
+                        live_config_sha256 = _get_regular_file_sha256(CONFIG_PATH)
+                        if live_config_sha256 != config_sha256:
+                            _refuse_recovery_identity(field='config', expected=config_sha256,
+                                                      found=live_config_sha256)
                     if (prior_manifest_sha256 is not None
-                            and _strict_artifact(manifest_path) != saved_manifest):
-                        _refuse_recovery_identity()
+                            and _strict_artifact(manifest_path, 'manifest.read') != saved_manifest):
+                        _refuse_recovery_identity(field='manifest.changed')
                     if receipt is not None and not explicit_discard:
                         try:
                             live_manifest_digest, _ = get_three_pass_manifest_snapshot(SCRIPT_PATH)
                         except (OSError, ValueError) as error:
-                            _refuse_recovery_identity(error)
+                            _refuse_recovery_identity(error, field='manifest.read')
                         if live_manifest_digest != startup_manifest_digest:
                             published_marker = (prior_admission_manifest is not None
                                                 and live_manifest_digest == replacement_marker_digest
                                                 and _get_regular_file_sha256(prior_receipt_path)
                                                 == replacement_receipt_digest)
                             if not published_marker:
-                                _refuse_recovery_identity()
+                                _refuse_recovery_identity(field='manifest.sha256', expected=startup_manifest_digest,
+                                                          found=live_manifest_digest)
                         if absent_manifest and live_manifest_digest is not None:
-                            _refuse_recovery_identity()
+                            _refuse_recovery_identity(field='manifest.appeared', expected=None,
+                                                      found=live_manifest_digest)
                     if legacy_checkpoint_sha256 is not None:
                         current = get_current_generation_checkpoint(locked=True)
-                        if three_pass_run_spec.spec_digest(current) != legacy_checkpoint_sha256:
-                            _refuse_recovery_identity()
+                        current_sha256 = three_pass_run_spec.spec_digest(current)
+                        if current_sha256 != legacy_checkpoint_sha256:
+                            _refuse_recovery_identity(field='checkpoint.sha256', expected=legacy_checkpoint_sha256,
+                                                      found=current_sha256)
                 replacements = {
                     os.path.relpath(state_path, DATA_DIR): json.dumps(
                         state, ensure_ascii=False, indent=2, allow_nan=False).encode('utf-8'),
@@ -3442,13 +4252,6 @@ def start_script_generation(background_tasks: BackgroundTasks, input_file: str,
     return {"status": "resuming" if require_recovery else "started", "task_claim_id": claim_id}
 
 
-def _raise_script_book_fault(error):
-    fault = get_book_fault_response(error)
-    if fault is not None:
-        raise AppError(fault.status_code, f'{fault.detail}', key='safety.generation.book_recovery_detail',
-                       values={'detail': fault.detail}) from error
-
-
 async def _start_script_generation_for_route(background_tasks, input_file, request,
                                              require_recovery=False):
     """Report every book recovery class like the Editor, without local paths."""
@@ -3460,7 +4263,7 @@ async def _start_script_generation_for_route(background_tasks, input_file, reque
         return await asyncio.to_thread(
             start_script_generation, background_tasks, input_file, request,
             defer_start_over_cleanup=True)
-    except (TimeoutError, OSError, ValueError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         _raise_script_book_fault(error)
         raise
 
@@ -3482,7 +4285,7 @@ async def generate_script(background_tasks: BackgroundTasks,
     return await _start_script_generation_for_route(background_tasks, input_file, request)
 
 
-def ensure_script_recovery_response(include_detail=False):
+def ensure_script_recovery_response(include_detail=False, *, detail_only=False):
     """Read metadata and optional failed-unit detail under one book guard."""
     with ensure_book_state(DATA_DIR), file_lock(three_pass_checkpoint_path(SCRIPT_PATH)):
         # The shared decision fences first, even when a manifest holds failed
@@ -3496,16 +4299,28 @@ def ensure_script_recovery_response(include_detail=False):
                                or os.path.lexists(run_spec_receipt.receipt_path(DATA_DIR))
                                or 'run_spec_sha256' in (manifest or {}))
         failed = None
-        if include_detail or manifest is None or has_receipt_binding:
+        if (include_detail or detail_only or manifest is None or has_receipt_binding
+                or isinstance(manifest.get('fingerprint'), dict) or 'progress' in manifest):
             evidence = _read_failure_admission(manifest, locked=True, allow_retry_only=True)
             if evidence is not None:
-                checkpoint, retry_only = evidence
+                checkpoint, retry_only, source_cut = evidence
+                if source_cut is not None:
+                    diagnostic = (build_recovery_detail(checkpoint)
+                                  if detail_only and not retry_only else {})
+                    return {**diagnostic, "recoverable": False, "start_over_required": True,
+                            "detail": source_cut["message"],
+                            "message_key": "safety.generation.recovery_source_cut"}
+                if detail_only and retry_only and checkpoint.get('failed'):
+                    _refuse_recovery_identity(field='mode.detail_only')
                 # A missing manifest is a read-only Retry candidate. The
                 # worker still owns publication of the real failure evidence.
                 if manifest is None:
                     manifest = {'status': 'incomplete'}
                 if not retry_only:
                     failed = checkpoint
+        if detail_only:
+            return ({"recoverable": True, **build_recovery_detail(failed)}
+                    if failed is not None else {"recoverable": False})
         if manifest is None:
             return {"recoverable": False}
         failures = manifest.get("diagnostic_failures") or []
@@ -3548,7 +4363,7 @@ async def generate_script_recovery(include_detail: bool = False):
     """Return metadata by default; opt in to the validated failed-unit detail."""
     try:
         return await asyncio.to_thread(ensure_script_recovery_response, include_detail)
-    except (TimeoutError, OSError, ValueError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         _raise_script_book_fault(error)
         raise
 
@@ -3557,44 +4372,45 @@ def _ensure_failed_unit_shape(checkpoint):
     """All recovery surfaces share one bounded saved-evidence contract."""
     failed = checkpoint["failed"]
     if "chunk" in failed and (type(failed["chunk"]) is not int or failed["chunk"] < 1):
-        _refuse_recovery_evidence()
+        _refuse_recovery_evidence(field='checkpoint.failed.chunk.shape')
     if failed.get("pass") not in ("segment", "attribute", "instruct"):
-        _refuse_recovery_evidence()
+        _refuse_recovery_evidence(field='checkpoint.failed.pass.shape')
     if failed["pass"] != "segment" and "chunk" in failed:
-        _refuse_recovery_evidence()
+        _refuse_recovery_evidence(field='checkpoint.failed.chunk.unexpected')
     if failed["pass"] == "segment":
         chunks_done = checkpoint.get('chunks_done')
         if (not isinstance(failed.get("source"), str) or not failed["source"]
                 or type(failed.get("chunk")) is not int or failed["chunk"] < 1
                 or (type(chunks_done) is int
                     and failed["chunk"] > chunks_done + 1)):
-            _refuse_recovery_evidence()
+            _refuse_recovery_evidence(field='checkpoint.failed.source.shape')
         return
     entries = failed.get("entries")
     if (not isinstance(entries, list) or not entries
             or any(not isinstance(row, dict) or not isinstance(row.get("text"), str)
                    or not row["text"] for row in entries)):
-        _refuse_recovery_evidence()
+        _refuse_recovery_evidence(field='checkpoint.failed.entries.shape')
     for row in entries:
         if failed["pass"] == "attribute" and row.get("type") not in ("SPOKEN", "NARRATOR"):
-            _refuse_recovery_evidence()
+            _refuse_recovery_evidence(field='checkpoint.failed.entries.type')
         if failed["pass"] == "instruct" and not isinstance(row.get("speaker"), str):
-            _refuse_recovery_evidence()
+            _refuse_recovery_evidence(field='checkpoint.failed.entries.speaker')
     if "roster" in failed:
         roster = failed["roster"]
         if not isinstance(roster, list) or any(
-                not isinstance(name, str) or not name.strip() for name in roster):
-            _refuse_recovery_evidence()
+                not isinstance(name, str) or not get_normalized_speaker_label(name)
+                for name in roster):
+            _refuse_recovery_evidence(field='checkpoint.failed.roster.shape')
     if "indices" in failed:
         indices = failed["indices"]
         if (not isinstance(indices, list) or len(indices) != len(entries)
                 or any(type(index) is not int or index < 0 for index in indices)
                 or len(set(indices)) != len(indices)):
-            _refuse_recovery_evidence()
+            _refuse_recovery_evidence(field='checkpoint.failed.indices.shape')
 
 
 def _read_failure_admission(manifest, *, locked=False, allow_retry_only=False):
-    """Return a validated failed checkpoint and whether only Retry is safe."""
+    """Return a validated failure, its Retry-only flag and any source cut."""
     if manifest is None:
         state = safe_load_json(os.path.join(DATA_DIR, 'state.json'), {})
         if (not isinstance(state, dict)
@@ -3603,8 +4419,7 @@ def _read_failure_admission(manifest, *, locked=False, allow_retry_only=False):
                 or '_source_scope' in state):
             return None
         if (run_spec_receipt.STATE_DIGEST not in state
-                and (os.path.lexists(three_pass_manifest_path(SCRIPT_PATH))
-                     or not os.path.lexists(run_spec_receipt.receipt_path(DATA_DIR)))):
+                and os.path.lexists(three_pass_manifest_path(SCRIPT_PATH))):
             return None
     checkpoint = get_current_generation_checkpoint(locked=locked)
     state = get_recovery_state()
@@ -3614,21 +4429,34 @@ def _read_failure_admission(manifest, *, locked=False, allow_retry_only=False):
         return None
     stage = checkpoint.get('stage')
     if not isinstance(stage, str) and stage is not None:
-        _refuse_recovery_identity()
+        _refuse_recovery_identity(field='checkpoint.stage')
+    if manifest is None and receipt is None:
+        _get_recovery_provenance(checkpoint, None, state, None)
+        source_cut = _get_interrupted_legacy_cut(checkpoint, state)
+        if source_cut:
+            if not allow_retry_only:
+                _refuse_source_cut()
+            return checkpoint, True, source_cut
+        return None
     if stage not in _FAILED_STAGE_PASSES:
         provenance = _get_recovery_provenance(checkpoint, manifest, state, receipt)
-        if (allow_retry_only and provenance == 'pending' and manifest is None
-                and _can_retry_pending_checkpoint(checkpoint, state, receipt)):
-            return checkpoint, True
+        if (allow_retry_only and receipt and checkpoint['chunks_done'] > 0
+                and (manifest is not None or (provenance == 'pending'
+                     and _can_retry_pending_checkpoint(checkpoint, state, receipt)))):
+            prepared, verified = _get_verified_recovery_source(state, receipt)
+            _ensure_current_recovery_selection(state)
+            spec = verified['spec']
+            records = _get_admitted_chunk_records(prepared, spec)
+            return checkpoint, True, _get_verified_checkpoint_cut(checkpoint, records, spec)
         return None
     failed = checkpoint.get("failed")
     if not isinstance(failed, dict) or not (failed.get("source") or failed.get("entries")):
         _get_recovery_provenance(checkpoint, manifest, state, receipt)
         return None
     _ensure_failed_unit_shape(checkpoint)
-    _, _, retry_only = ensure_recovery_identity_pair(
+    _, _, retry_only, _, source_cut, _ = ensure_recovery_identity_pair(
         checkpoint, manifest, state, allow_retry_only=allow_retry_only)
-    return checkpoint, retry_only
+    return checkpoint, retry_only, source_cut
 
 
 def _load_failed_checkpoint(*, locked=False):
@@ -3682,15 +4510,19 @@ def build_recovery_detail(checkpoint):
     else:
         sys_prompt, usr_template = load_segment_prompts()
         gate_params = LLMGenParams(
+            segmentation="llm",
             quoted_must_be_spoken=failed.get("quoted_must_be_spoken", True),
             unquoted_must_be_narrator=failed.get("unquoted_must_be_narrator", True))
-        sys_prompt = apply_segment_gate_controls(sys_prompt, gate_params)
+        sys_prompt = (get_auto_segment_prompt(sys_prompt) if failed.get("auto_quote_roles")
+                      else apply_segment_gate_controls(sys_prompt, gate_params))
+        sys_prompt += get_html_hint_prompt(failed.get("html_hints")) + get_model_system_prompt(failed)
         user_prompt = usr_template.format(chunk=failed["source"])
         unit = {"failed_chunk": failed.get("chunk"), "chunks_total": failed.get("chunks_total"),
                 "source": failed["source"]}
     return {
         "stage": checkpoint.get("stage"),
         "failed_pass": failed.get("pass"),
+        **({MODEL_SYSTEM_KEY: True} if is_model_system_allowed(failed) else {}),
         **unit,
         "chunks_done": checkpoint.get("chunks_done"),
         "failure_codes": failed.get("failure_codes") or [],
@@ -3707,47 +4539,314 @@ def build_recovery_detail(checkpoint):
         "prompt": {"system": sys_prompt, "user": user_prompt},
         "retry_profile": {
             "api_retry_limit": llm.get("api_retry_limit"),
-            "retry_initial_delay_seconds": llm.get("retry_initial_delay_seconds", 1),
-            "retry_multiplier": llm.get("retry_multiplier", 2),
-            "retry_max_delay_seconds": llm.get("retry_max_delay_seconds", 30),
-            "retry_jitter": llm.get("retry_jitter", 0.2),
+            **get_llm_retry_delay_settings(llm),
             "on_api_exhaustion": llm.get("on_api_exhaustion", "fail")},
     }
 
 
-def _refuse_recovery_proof(cause=None):
+# Every recovery refusal names what it checked (#2758). Users post these logs
+# publicly: values appear only as get_identity_prefix shows them, never as paths.
+_NOT_COMPARED = object()
+# A member one side has and the other lacks; logged as "absent".
+_ABSENT = object()
+# The only names get_identity_difference descends through: LLMGenParams fields
+# and the keys the receipt, book state, checkpoint and manifest define. A key
+# taken from data (a name from the book) never becomes part of a field name.
+_IDENTITY_KEYS = frozenset({field.name for field in dataclasses.fields(LLMGenParams)}) | frozenset({
+    'attribute_batch_size', 'attribute_context_chars', 'attribute_prompt_texts',
+    'attribute_prompt_variant', 'attribute_target_chars', 'attribution', 'auto_quote_parser',
+    'base_url', 'book_token', 'cast_sha256', 'chunk_count', 'chunk_digests', 'chunk_size',
+    'chunks_attempted', 'chunks_total', 'digest', 'failover_model', 'failover_used', 'fingerprint',
+    'first_person_narrator', 'instruct_context_chars', 'instruct_system', 'instruct_target_chars',
+    'instruct_user', 'keep_scope', 'literal_source_preserving', 'llm_profile', 'model_binding',
+    'model_name', 'model_profile', 'options', 'overrides', 'params', 'pipeline',
+    'prepared_text_sha256', 'primary_model', 'profile_context_length', 'profile_output_ceiling',
+    'prompts', 'relocate_source_cuts', 'run_id', 'schema', 'secondary_endpoint', 'secondary_model',
+    'segment_system', 'segment_user', 'settings', 'settings_sha256', 'sha256', 'source_path',
+    'source_path_sha256', 'source_sha256', 'spec', 'strip_front_matter',
+})
+_IDENTITY_DIGEST = re.compile(r'[0-9a-f]{64}')
+
+
+def get_identity_prefix(value):
+    """A refused value as the logs show it.
+
+    A SHA-256 digest shows its own first 12 characters, so it can be matched
+    against other records. Any other text or structure shows the first 12
+    characters of the SHA-256 of its canonical JSON, never the value itself.
+    None, booleans and integers carry no path or book text and show as is.
+    """
+    if value is None or type(value) in (bool, int):
+        return value
+    if isinstance(value, str) and _IDENTITY_DIGEST.fullmatch(value):
+        return value[:12]
+    try:
+        payload = json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        payload = repr(value)
+    return hashlib.sha256(payload.encode('utf-8', 'surrogatepass')).hexdigest()[:12]
+
+
+# Members computed from other members are named last, so a changed setting is
+# named instead of the chunk count it changes.
+_DERIVED_IDENTITY_KEYS = frozenset({'chunk_count', 'chunk_digests'})
+
+
+def get_identity_difference(field, expected, found):
+    """Name the first differing member of two dicts or equal-length lists.
+
+    Descends at most four levels, and only through _IDENTITY_KEYS, so a name
+    from the book never becomes part of a field name.
+    """
+    for _depth in range(4):
+        if isinstance(expected, dict) and isinstance(found, dict):
+            key = next((key for key in sorted(set(expected) | set(found),
+                                              key=lambda key: (key in _DERIVED_IDENTITY_KEYS, str(key)))
+                        if expected.get(key, _ABSENT) != found.get(key, _ABSENT)), None)
+            if key not in _IDENTITY_KEYS:
+                break
+            field, expected, found = (f'{field}.{key}', expected.get(key, _ABSENT),
+                                      found.get(key, _ABSENT))
+        elif (isinstance(expected, list) and isinstance(found, list)
+              and len(expected) == len(found)):
+            index = next((index for index, (left, right) in enumerate(zip(expected, found))
+                          if left != right), None)
+            if index is None:
+                break
+            field, expected, found = f'{field}.{index}', expected[index], found[index]
+        else:
+            break
+    return field, expected, found
+
+
+def _append_script_log_line(line):
+    """Add one line to logs/api/script-latest.log unless it already ends with it."""
+    path = _task_log_path('script')
+    try:
+        try:
+            with open(path, 'rb') as stream:
+                stream.seek(max(0, os.fstat(stream.fileno()).st_size - 4096))
+                tail = stream.read().decode('utf-8', 'replace')
+        except FileNotFoundError:
+            tail = ''
+        if tail.rstrip('\n').rsplit('\n', 1)[-1] == line:
+            return
+        with open(path, 'a', encoding='utf-8') as handle:
+            handle.write(line + '\n')
+    except OSError as error:
+        record_failure('task_log_write_failed', error, task='script', resource=path)
+
+
+def record_recovery_refusal(refusal, field, expected=_NOT_COMPARED, found=_NOT_COMPARED):
+    """Write the recovery_refused record to the diagnostics log and the script log.
+
+    `expected` is the value the saved run recorded and `found` the value read
+    now. Recording never changes the refusal: a failure here is reported and
+    the caller still raises.
+    """
+    try:
+        fields = {'refusal': refusal, 'field': field or 'unspecified'}
+        if expected is not _NOT_COMPARED or found is not _NOT_COMPARED:
+            name, expected, found = get_identity_difference(
+                fields['field'], None if expected is _NOT_COMPARED else expected,
+                None if found is _NOT_COMPARED else found)
+            fields.update(field=name,
+                          expected='absent' if expected is _ABSENT else get_identity_prefix(expected),
+                          found='absent' if found is _ABSENT else get_identity_prefix(found))
+        record_run_event('recovery_refused', fields, report=_append_script_log_line, one_line=True)
+    except Exception as error:
+        report_diagnostic_sink_failure(error)
+
+
+def _refuse_recovery_proof(cause=None, *, field=None, expected=_NOT_COMPARED, found=_NOT_COMPARED):
+    record_recovery_refusal('proof', field, expected, found)
     raise AppError(409,
                    'The failed batch source could not be verified; the checkpoint was preserved. '
                    'Start a new run.',
                    key='safety.generation.recovery_proof_refusal') from cause
 
 
-def _refuse_recovery_destination(cause=None):
+def _refuse_recovery_destination(cause=None, *, field=None, expected=_NOT_COMPARED,
+                                 found=_NOT_COMPARED):
+    record_recovery_refusal('destination', field, expected, found)
     raise AppError(409,
                    'The failed batch does not map to unique saved rows; the checkpoint was preserved. '
                    'Start a new run.',
                    key='safety.generation.recovery_destination_refusal') from cause
 
 
-def _refuse_recovery_shape(cause=None):
+def _refuse_recovery_shape(cause=None, *, field=None, expected=_NOT_COMPARED, found=_NOT_COMPARED):
+    record_recovery_refusal('shape', field, expected, found)
     raise AppError(409,
                    'The recovered checkpoint does not match the saved run shape; '
                    'the checkpoint was preserved. Start a new run.',
                    key='safety.generation.recovery_shape_refusal') from cause
 
 
-def _refuse_recovery_identity(cause=None):
+def _refuse_recovery_identity(cause=None, *, field=None, expected=_NOT_COMPARED,
+                              found=_NOT_COMPARED):
+    record_recovery_refusal('identity', field, expected, found)
     raise AppError(409,
                    'The recovery artifacts do not belong to the same saved run; '
                    'the checkpoint was preserved. Start a new run.',
                    key='safety.generation.recovery_identity_refusal') from cause
 
 
-def _refuse_recovery_evidence(cause=None):
+def _refuse_recovery_evidence(cause=None, *, field=None, expected=_NOT_COMPARED,
+                              found=_NOT_COMPARED):
+    record_recovery_refusal('evidence', field, expected, found)
     raise AppError(409,
                    'The failed batch evidence is malformed; the checkpoint was preserved. '
                    'Start a new run.',
                    key='safety.generation.recovery_evidence_refusal') from cause
+
+
+# Run-spec settings that have no row in GENERATION_SETUP_FIELDS, by the Setup
+# element whose label names them. Any other setting is named by its own key.
+_SETUP_SETTING_ELEMENTS = {
+    'bracket_roles': 'tp-bracket-roles',
+    MODEL_SYSTEM_KEY: 'tp-bracket-model-system',
+    'segment_output_ratio': 'tp-segment-output-ratio',
+    'quoted_must_be_spoken': 'tp-quoted-must-be-spoken',
+    'unquoted_must_be_narrator': 'tp-unquoted-must-be-narrator',
+    'keep_scope': 'tp-keep-whole-batch',
+    'cast_aliases': 'incremental',
+    'profile_output_ceiling': 'llm-max-output-tokens',
+    'max_input_tokens': 'llm-max-input-tokens',
+    'profile_context_length': 'llm-context-length',
+}
+
+
+def _format_setup_value(value):
+    if isinstance(value, dict):
+        labels = {'narration': 'Narration (default)', 'speech': 'Speech', 'system': 'System voice'}
+        return ', '.join(f"{pair} {labels[role]}" for pair, role in value.items())
+    if isinstance(value, bool):
+        return 'on' if value else 'off'
+    if value is None:
+        return 'blank'
+    return str(value)
+
+
+def _get_setup_value(value):
+    """A shown setting value: a switch or blank stays as it is, for the browser
+    to localize; anything else is its text, so both sides print the same digits."""
+    return value if value is None or isinstance(value, bool) else str(value)
+
+
+def _get_bracket_setup_values(before, after):
+    """Only show changed shapes, in the same order as Step 1."""
+    default = dict.fromkeys(BRACKET_SHAPES, 'narration')
+    saved, current = get_bracket_roles(before) or default, get_bracket_roles(after) or default
+    return tuple({''.join(pairs[0]): roles[shape] for shape, pairs in BRACKET_SHAPES.items()
+                  if saved[shape] != current[shape]} for roles in (saved, current))
+
+
+def get_setup_changes(saved_spec, current_spec):
+    """-> one entry per Setup setting that differs between two run specs (#2760, #2798).
+
+    Each entry names the run-spec `setting`, the UI catalog key of its Setup-tab
+    label (`label_key`, or None when the setting has no Setup row) and that
+    label in English (`label`, or the setting's own key). When the values are
+    safe to show it also has `was` (the saved run's value) and `now`. The
+    settings come from the specs' `settings`; a model change is named too.
+    Values that are not plain numbers, switches or short words, and the model
+    name, are named without their value. This is the one list the refusal's
+    English detail and the browser's localized text are both built from.
+    """
+    from review_startup import get_setup_label, get_setup_label_key
+    from three_pass_generate import GENERATION_SETUP_FIELDS, MODEL_PROFILE_SETTINGS
+    elements = {MODEL_PROFILE_SETTINGS.get(key, key): element
+                for key, (_field, element) in GENERATION_SETUP_FIELDS.items()}
+    elements.update(_SETUP_SETTING_ELEMENTS)
+    saved_spec = saved_spec if isinstance(saved_spec, dict) else {}
+    current_spec = current_spec if isinstance(current_spec, dict) else {}
+    saved = saved_spec.get('settings') if isinstance(saved_spec.get('settings'), dict) else {}
+    current = current_spec.get('settings') if isinstance(current_spec.get('settings'), dict) else {}
+    changes = [('model_name', 'llm-model', saved_spec.get('model_name'), current_spec.get('model_name'))]
+    changes += [(key, elements.get(key), saved.get(key), current.get(key))
+                for key in [*saved, *(key for key in current if key not in saved)]]
+    entries, lines = [], []
+    for key, element, before, after in changes:
+        # The resolver copies a set ceiling to max_tokens. Only hide that derived change.
+        if key == 'max_tokens' and saved.get('profile_output_ceiling') != current.get('profile_output_ceiling'):
+            if all(not spec.get('profile_output_ceiling') or spec['profile_output_ceiling'] == spec.get('max_tokens')
+                   for spec in (saved, current)):
+                continue
+        if key in ('cast_aliases', MODEL_SYSTEM_KEY):
+            before, after = before is True, after is True
+        elif key == 'keep_scope':
+            before, after = before == 'batch', after == 'batch'
+        if before == after:
+            continue
+        entry = {'setting': key, 'label_key': get_setup_label_key(element) if element else None,
+                 'label': (get_setup_label(element) if element else None) or key}
+        shown = all(value is None or type(value) in (bool, int, float)
+                    or (isinstance(value, str) and len(value) <= 40 and '\n' not in value)
+                    for value in (before, after))
+        if key == 'bracket_roles':
+            try:
+                entry['was'], entry['now'] = _get_bracket_setup_values(before, after)
+                if not entry['was']:
+                    continue
+            except ValueError:
+                pass  # Name the control without printing invalid stored data.
+        elif shown and key != 'model_name':
+            entry['was'], entry['now'] = _get_setup_value(before), _get_setup_value(after)
+        line = format_setup_change(entry)
+        if line not in lines:
+            lines.append(line)
+            entries.append(entry)
+    return entries
+
+
+def format_setup_change(change):
+    """The English text of one get_setup_changes entry, as the refusal names it."""
+    if 'was' not in change:
+        return change['label']
+    return (f"{change['label']} (was {_format_setup_value(change['was'])}, "
+            f"now {_format_setup_value(change['now'])})")
+
+
+def get_changed_setup_settings(saved_spec, current_spec):
+    """-> one English line per Setup setting that differs between two run specs (#2760).
+
+    Each line names the setting by its Setup-tab label and shows the value the
+    saved run used, then the current one (see get_setup_changes).
+    """
+    return [format_setup_change(change) for change in get_setup_changes(saved_spec, current_spec)]
+
+
+def _refuse_recovery_setup_change(saved_spec, current_spec, *, field):
+    """The run's own artifacts match; the Setup it would resume with changed.
+
+    The English detail stays for API clients; `data.setup_changes` carries the
+    same settings as structured values for the browser to localize (#2798).
+    """
+    record_recovery_refusal('setup', field, saved_spec, current_spec)
+    changes = get_setup_changes(saved_spec, current_spec)
+    settings = '; '.join(format_setup_change(change) for change in changes) or 'other run settings'
+    raise AppError(409,
+                   f'Setup changed after this run started: {settings}. Restore those settings to '
+                   'resume, or click Start over. The checkpoint was preserved.',
+                   key='safety.generation.recovery_setup_changed', values={'settings': settings},
+                   data={'setup_changes': changes})
+
+
+def _refuse_recovery_receipt_mismatch(mismatch):
+    """The one decision on a receipt the current inputs do not reproduce.
+
+    A changed spec with the source identity unchanged is a Setup change: the
+    run's artifacts are its own, so it gets its own message. Anything else is
+    an identity refusal, as before. `mismatch` is the first differing field in
+    run_spec_receipt.RECOMPUTED_FIELDS order.
+    """
+    field = 'receipt.' + mismatch['field'].removeprefix('receipt.')
+    if field == 'receipt.sha256':
+        field = 'receipt.seal'
+    if field == 'receipt.spec':
+        _refuse_recovery_setup_change(mismatch['expected'], mismatch['found'], field=field)
+    _refuse_recovery_identity(field=field, expected=mismatch['expected'], found=mismatch['found'])
 
 
 def _strict_json(raw):
@@ -3764,15 +4863,15 @@ def _strict_json(raw):
                           ValueError('invalid numeric constant')))
 
 
-def _strict_artifact(path):
+def _strict_artifact(path, field):
     try:
         return _strict_json(Path(path).read_bytes())
     except (OSError, UnicodeDecodeError, ValueError, RecursionError):
-        _refuse_recovery_identity()
+        _refuse_recovery_identity(field=field)
 
 
-def _admitted_chunk_texts(prepared_text, spec=None):
-    """The worker's chunk texts under either the receipt spec or live settings."""
+def _get_admitted_chunk_records(prepared_text, spec=None):
+    """The worker's chunk records under either the receipt spec or live settings."""
     if spec is not None:
         params = LLMGenParams(**spec['params'])
         chunk_size = spec['chunk_size']
@@ -3784,44 +4883,76 @@ def _admitted_chunk_texts(prepared_text, spec=None):
         params = get_three_pass_run_params(
             config, {'context_length': llm.get('context_length')},
             get_active_reasoning_effort(), settings)
-    return [record['text'] for record in get_segment_chunk_records(
-        prepared_text, chunk_size, params)]
+    return get_segment_chunk_records(prepared_text, chunk_size, params,
+                                     relocate_source_cuts=get_source_cut_plan(spec))
 
 
-def _source_words(text):
-    return re.sub(r'["\u201c\u201d]', '', text).split()
+def _admitted_chunk_texts(prepared_text, spec=None):
+    return [record['text'] for record in _get_admitted_chunk_records(prepared_text, spec)]
 
 
-def _completed_prefix_matches(segmented, admitted_chunks, chunks_done):
-    """A valid saved prefix covers exactly the committed chunks, no more."""
-    if not isinstance(segmented, list) or type(chunks_done) is not int:
-        return False
-    saved = _source_words(' '.join(row.get('text', '') for row in segmented
-                                   if isinstance(row, dict)))
-    committed = _source_words(' '.join(admitted_chunks[:chunks_done]))
-    return saved == committed
+def get_native_checkpoint_plan(checkpoint):
+    identity = (checkpoint or {}).get("fingerprint")
+    try:
+        return get_source_cut_plan(identity) if isinstance(identity, dict) else False
+    except ValueError as error:
+        _refuse_recovery_identity(error, field='checkpoint.fingerprint.plan')
 
 
-def _ensure_committed_segmentation(checkpoint, admitted_chunks):
+def get_spec_auto_quote_policy(spec):
+    return get_segment_auto_quote_policy(spec["params"], get_source_cut_plan(spec))
+
+
+def _get_verified_checkpoint_cut(checkpoint, admitted_records, spec, *, legacy=False):
     chunks_done = checkpoint.get('chunks_done')
-    if (not is_valid_three_pass_segment_cursor(
-            checkpoint.get('stage'), chunks_done, len(admitted_chunks))
-            or not _completed_prefix_matches(
-                checkpoint.get('segmented'), admitted_chunks, chunks_done)):
-        _refuse_recovery_evidence()
+    chunk_digests = get_segment_chunk_digests(admitted_records)
+    if chunk_digests != spec['chunk_digests']:
+        _refuse_recovery_evidence(field='chunk_digests', expected=spec['chunk_digests'],
+                                  found=chunk_digests)
+    if not is_valid_three_pass_segment_cursor(
+            checkpoint.get('stage'), chunks_done, len(admitted_records)):
+        # The cursor is a bound, not an equality: `expected` is the chunk total.
+        # In range, the count is only wrong because the stage has left pass one.
+        in_range = type(chunks_done) is int and 0 <= chunks_done <= len(admitted_records)
+        _refuse_recovery_evidence(
+            field='checkpoint.stage.partial_segment' if in_range else 'checkpoint.chunks_done.range',
+            expected=len(admitted_records), found=chunks_done)
+    if not _completed_prefix_matches(
+            checkpoint.get('segmented'), [record['text'] for record in admitted_records],
+            chunks_done, auto_quote_roles=get_spec_auto_quote_policy(spec),
+            bracket_roles=spec["params"].get("bracket_roles"), model_system=is_model_system_allowed(spec["params"])):
+        _refuse_recovery_evidence(field='checkpoint.segmented')
+    params = spec['params']
+    # Older workers could save the failed unit's quote controls without a
+    # receipt. Preserve that unit's own gate while checking the accepted prefix.
+    failed_controls = None
+    if legacy and checkpoint.get('stage') == 'segment_failed':
+        failed_controls = {key: checkpoint['failed'].get(key, True)
+                           for key in ('quoted_must_be_spoken', 'unquoted_must_be_narrator')}
+    return get_checkpoint_segment_cut(
+        admitted_records, chunks_done, checkpoint.get('stage'), failed_quote_controls=failed_controls,
+        quoted_must_be_spoken=params['quoted_must_be_spoken'],
+        unquoted_must_be_narrator=params['unquoted_must_be_narrator'])
+
+
+def _refuse_source_cut():
+    raise AppError(409, 'A saved chunk boundary splits a destination. Use Start over with a '
+                   'chunk size that keeps the phrase together.',
+                   key='safety.generation.recovery_source_cut')
 
 
 def _ensure_checkpoint_admission_shape(checkpoint):
     if not isinstance(checkpoint, dict):
-        _refuse_recovery_identity()
+        _refuse_recovery_identity(field='checkpoint.shape')
     stage = checkpoint.get('stage')
     if not isinstance(stage, str) and stage is not None:
-        _refuse_recovery_identity()
+        _refuse_recovery_identity(field='checkpoint.stage')
     failed = checkpoint.get('failed')
     if failed is not None or stage in _FAILED_STAGE_PASSES:
         expected_pass = _FAILED_STAGE_PASSES.get(stage)
         if expected_pass is None or not isinstance(failed, dict) or failed.get('pass') != expected_pass:
-            _refuse_recovery_identity()
+            _refuse_recovery_identity(field='checkpoint.failed.pass', expected=expected_pass,
+                                      found=failed.get('pass') if isinstance(failed, dict) else failed)
         _ensure_failed_unit_shape(checkpoint)
 
 
@@ -3851,7 +4982,7 @@ def get_recovery_state():
     try:
         return _read_selection_state(DATA_DIR, required=True)
     except (OSError, ValueError, RecursionError, UnicodeError):
-        _refuse_recovery_proof()
+        _refuse_recovery_proof(field='state')
 
 
 def _worker_reopens(checkpoint, fingerprint, chunk_count):
@@ -3879,24 +5010,16 @@ def _worker_reopens(checkpoint, fingerprint, chunk_count):
 def ensure_recovered_checkpoint_shape(checkpoint, fingerprint, chunk_count):
     """A 200 is possible only when the worker reopens the exact candidate."""
     if not _worker_reopens(checkpoint, fingerprint, chunk_count):
-        _refuse_recovery_shape()
-
-
-def get_authoritative_chunk_total(prepared_text):
-    """Worker chunking of the prepared book under the saved profile context."""
-    config = load_app_config(CONFIG_PATH)
-    settings = resolve_three_pass_generation_settings(config)
-    llm = get_active_llm_config(config)
-    params = LLMGenParams(context_length=llm.get('context_length')
-                          or settings.get('profile_context_length'))
-    return len(get_segment_chunk_records(prepared_text, settings['chunk_size'], params))
+        _refuse_recovery_shape(field='checkpoint.reopen')
 
 
 def resolve_authoritative_run_spec(prepared_text, input_file, options, captured, run_id, *,
-                                   legacy_runtime=False, saved_receipt=None, verify_runtime=False):
+                                   legacy_runtime=False, saved_receipt=None, verify_runtime=False, legacy_layout=False,
+                                   native_plan=False, native_identity=None):
     """Rebuild the run identity from source + saved settings, not artifacts."""
     config = load_app_config(CONFIG_PATH)
-    settings = resolve_three_pass_generation_settings(config)
+    settings = resolve_three_pass_generation_settings(
+        config, bracket_roles=options.get('bracket_roles'), model_system=is_model_system_allowed(options))
     llm = get_active_llm_config(config)
     reasoning_effort = get_active_reasoning_effort()
     effective_context = llm.get('context_length')
@@ -3925,6 +5048,12 @@ def resolve_authoritative_run_spec(prepared_text, input_file, options, captured,
         'attribute_prompt_variant': attribute_variant, 'attribute_prompt_texts': attribute_texts,
         'cast_sha256': cast_sha256, 'keep_scope': keep_scope,
     }
+    if saved_receipt:
+        plan = get_source_cut_plan(saved_receipt['spec'])
+    elif legacy_runtime or legacy_layout:
+        plan = native_plan
+    else:
+        plan = True
     if legacy_runtime:
         from dataclasses import replace
         narrator = options.get('first_person_narrator')
@@ -3938,6 +5067,11 @@ def resolve_authoritative_run_spec(prepared_text, input_file, options, captured,
             prepared_text, llm.get('model_name'), settings['chunk_size'], identity_params, settings,
             **dict(fingerprint_controls, attribute_prompt_texts=identity_texts,
                    first_person_narrator=narrator, speaker_traits=is_speaker_traits_prompt(attribute_texts)))
+        native_fingerprint.update(get_saved_plan_fields(plan, params=identity_params))
+        # The saved identity is the receipt's, or the native checkpoint's on upgrade.
+        saved_identity = saved_receipt['fingerprint'] if saved_receipt is not None else native_identity
+        if isinstance(saved_identity, dict):
+            native_fingerprint.update(get_inert_parser_fields(saved_identity, plan, identity_params))
     else:
         native_fingerprint = three_pass_fingerprint(
             prepared_text, llm.get('model_name'), settings['chunk_size'], params,
@@ -3947,6 +5081,7 @@ def resolve_authoritative_run_spec(prepared_text, input_file, options, captured,
             **fingerprint_controls)
     secondary = get_failover_llm_config(config) or {}
     resolved = three_pass_run_spec.canonical_spec(
+        relocate_source_cuts=plan,
         prepared_text=prepared_text, model_name=llm.get('model_name'),
         chunk_size=settings['chunk_size'], params=params, options=options,
         settings=settings, llm_profile=llm,
@@ -3981,6 +5116,8 @@ def resolve_authoritative_run_spec(prepared_text, input_file, options, captured,
             'attribute_prompt_texts': attribute_texts,
             'delivery_direction': settings['delivery_direction']})
     spec = resolved['spec']
+    if saved_receipt is not None:
+        spec.update(get_inert_parser_fields(saved_receipt['spec'], plan, spec['params']))
     return run_spec_receipt.build_receipt(
         book_token=captured['book_token'], source_path=input_file,
         source_sha256=captured['source_sha256'],
@@ -4037,10 +5174,11 @@ def _load_recovery_receipt(state):
     try:
         receipt = run_spec_receipt.load_receipt(DATA_DIR)
     except (OSError, ValueError) as error:
-        _refuse_recovery_identity(error)
+        _refuse_recovery_identity(error, field='receipt.read')
     if run_spec_receipt.STATE_DIGEST in state and (
             receipt is None or state[run_spec_receipt.STATE_DIGEST] != receipt['sha256']):
-        _refuse_recovery_identity()
+        _refuse_recovery_identity(field='receipt.sha256', expected=state[run_spec_receipt.STATE_DIGEST],
+                                  found=receipt['sha256'] if receipt is not None else None)
     return receipt
 
 
@@ -4072,6 +5210,39 @@ def _can_retry_pending_checkpoint(checkpoint, state, receipt):
                  or receipt.get('pending_manifest_recovery') is True))
 
 
+def _get_interrupted_legacy_cut(checkpoint, state):
+    """Identify a proved cut before a pre-receipt worker wrote its first manifest."""
+    if (not isinstance(checkpoint, dict) or checkpoint.get('stage') not in ('segment', 'attribute', 'instruct')
+            or not isinstance(checkpoint.get('fingerprint'), dict)
+            or os.path.lexists(three_pass_manifest_path(SCRIPT_PATH))
+            or not _get_recovery_attempt_id(state)
+            or not isinstance(state.get('script_generation_selection'), dict)
+            or not isinstance(state.get('script_generation_options'), dict)
+            or state.get('script_generation_input_file') != state.get('input_file_path')
+            or '_source_scope' in state):
+        return None
+    _strict_artifact(three_pass_checkpoint_path(SCRIPT_PATH), 'checkpoint.read')
+    _ensure_checkpoint_admission_shape(checkpoint)
+    _ensure_current_recovery_selection(state)
+    prepared, verified = _get_verified_recovery_source(
+        state, None, legacy_runtime=True, native_checkpoint=checkpoint)
+    if get_run_fingerprint_identity(checkpoint['fingerprint']) != get_run_fingerprint_identity(
+            get_receipt_checkpoint_fingerprint(verified)):
+        # The worker owns resume with older settings that cannot be reconstructed.
+        return None
+    try:
+        validate_three_pass_checkpoint(checkpoint, verified['chunk_count'])
+    except ValueError:
+        _refuse_recovery_evidence(field='checkpoint.invalid')
+    spec = verified['spec']
+    records = _get_admitted_chunk_records(prepared, spec)
+    try:
+        return get_interrupted_checkpoint_cut(records, checkpoint, dict(
+            spec['params'], auto_quote_roles=get_spec_auto_quote_policy(spec)))
+    except ValueError:
+        _refuse_recovery_evidence(field='checkpoint.segmented.cut')
+
+
 def _can_upgrade_failed_legacy(checkpoint, manifest, state):
     """Only a native legacy failure with its original worker manifest can migrate."""
     run_id = _get_recovery_attempt_id(state)
@@ -4087,62 +5258,80 @@ def _get_recovery_provenance(checkpoint, manifest, state, receipt):
     run_id = _get_recovery_attempt_id(state, receipt)
     manifest_id = manifest.get('run_id') if manifest is not None else None
     if receipt is None:
-        if (manifest is not None and 'run_spec_sha256' in manifest
-                or checkpoint is not None and not is_checkpoint_bound_to_spec(checkpoint, None)
-                or isinstance(run_id, str) and isinstance(manifest_id, str) and run_id != manifest_id):
-            _refuse_recovery_identity()
+        if manifest is not None and 'run_spec_sha256' in manifest:
+            _refuse_recovery_identity(field='manifest.run_spec_sha256.legacy', expected=None,
+                                      found=manifest['run_spec_sha256'])
+        if checkpoint is not None and not is_checkpoint_bound_to_spec(checkpoint, None):
+            _refuse_recovery_identity(field='checkpoint.run_spec_sha256.legacy')
+        if isinstance(run_id, str) and isinstance(manifest_id, str) and run_id != manifest_id:
+            _refuse_recovery_identity(field='manifest.run_id', expected=run_id, found=manifest_id)
         return 'legacy'
     if (run_spec_receipt.STATE_DIGEST in state
             and state[run_spec_receipt.STATE_DIGEST] != receipt['sha256']):
-        _refuse_recovery_identity()
+        _refuse_recovery_identity(field='receipt.sha256', expected=state[run_spec_receipt.STATE_DIGEST],
+                                  found=receipt['sha256'])
 
     path = three_pass_manifest_path(SCRIPT_PATH)
     if manifest is None and os.path.lexists(path):
-        _refuse_recovery_identity()
-    if manifest is not None and (_strict_artifact(path) != manifest or _has_nonfinite(manifest)):
-        _refuse_recovery_identity()
-    if (not isinstance(run_id, str) or not re.fullmatch(r'[0-9a-f]{32}', run_id)
-            or run_id != receipt.get('run_id')):
-        _refuse_recovery_identity()
+        _refuse_recovery_identity(field='manifest.read')
+    if manifest is not None:
+        if _strict_artifact(path, 'manifest.read') != manifest:
+            _refuse_recovery_identity(field='manifest.changed')
+        if _has_nonfinite(manifest):
+            _refuse_recovery_identity(field='manifest.nonfinite')
+    if not isinstance(run_id, str) or not re.fullmatch(r'[0-9a-f]{32}', run_id):
+        _refuse_recovery_identity(field='run_id.shape', expected=receipt.get('run_id'), found=run_id)
+    if run_id != receipt.get('run_id'):
+        _refuse_recovery_identity(field='run_id', expected=receipt.get('run_id'), found=run_id)
 
     pin = receipt.get('prior_manifest_sha256')
     if pin is not None and not _digest_is_sha256(pin):
-        _refuse_recovery_identity()
+        _refuse_recovery_identity(field='receipt.prior_manifest_sha256.shape')
     checkpoint_path = three_pass_checkpoint_path(SCRIPT_PATH)
     if checkpoint is None:
         if (manifest is not None or pin is not None or receipt.get('manifest_at_start') is not None
                 or os.path.lexists(checkpoint_path)
                 or get_generation_checkpoint_artifacts(checkpoint_path)[1:]):
-            _refuse_recovery_identity()
+            _refuse_recovery_identity(field='checkpoint.missing')
         return 'pending'
-    _strict_artifact(checkpoint_path)
+    _strict_artifact(checkpoint_path, 'checkpoint.read')
     _ensure_checkpoint_admission_shape(checkpoint)
     try:
         expected_fingerprint = get_receipt_checkpoint_fingerprint(receipt)
         bound = is_checkpoint_bound_to_spec(checkpoint, receipt, manifest)
     except (KeyError, TypeError, AttributeError, ValueError) as error:
-        _refuse_recovery_identity(error)
-    if not bound or get_run_fingerprint_identity(
-            checkpoint.get('fingerprint')) != get_run_fingerprint_identity(expected_fingerprint):
-        _refuse_recovery_identity()
+        _refuse_recovery_identity(error, field='receipt.fingerprint')
+    if not bound:
+        _refuse_recovery_identity(field='checkpoint.run_spec_sha256')
+    admitted_identity = get_run_fingerprint_identity(expected_fingerprint)
+    checkpoint_identity = get_run_fingerprint_identity(checkpoint.get('fingerprint'))
+    if checkpoint_identity != admitted_identity:
+        _refuse_recovery_identity(field='fingerprint', expected=admitted_identity,
+                                  found=checkpoint_identity)
     if checkpoint.get('stage') not in _FAILED_STAGE_PASSES:
         try:
             validate_three_pass_checkpoint(checkpoint, receipt['chunk_count'])
         except (ValueError, TypeError) as error:
-            _refuse_recovery_identity(error)
+            _refuse_recovery_identity(error, field='checkpoint.invalid')
     if manifest is None or (manifest.get('status') == 'incomplete' and 'progress' not in manifest):
         expected_start = 'marker' if manifest is not None else None
-        if (pin is not None
-                or ('manifest_at_start' in receipt and receipt['manifest_at_start'] != expected_start)
-                or (manifest is not None and not _is_admission_manifest(manifest, receipt))):
-            _refuse_recovery_identity()
+        if pin is not None:
+            _refuse_recovery_identity(field='receipt.prior_manifest_sha256', expected=None, found=pin)
+        if 'manifest_at_start' in receipt and receipt['manifest_at_start'] != expected_start:
+            _refuse_recovery_identity(field='receipt.manifest_at_start',
+                                      expected=receipt['manifest_at_start'], found=expected_start)
+        if manifest is not None and not _is_admission_manifest(manifest, receipt):
+            _refuse_recovery_identity(field='manifest.admission_marker')
         return 'pending'
     if manifest_id == run_id and manifest.get('run_spec_sha256') == receipt['sha256']:
         return 'current'
     if (pin is not None and isinstance(manifest_id, str) and re.fullmatch(r'[0-9a-f]{32}', manifest_id)
             and pin == three_pass_run_spec.spec_digest(manifest)):
         return 'predecessor'
-    _refuse_recovery_identity()
+    if manifest_id != run_id:
+        _refuse_recovery_identity(field='manifest.run_id', expected=run_id, found=manifest_id)
+    _refuse_recovery_identity(field='manifest.run_spec_sha256', expected=receipt['sha256'],
+                              found=manifest.get('run_spec_sha256'))
 
 
 _FAILED_STAGE_PASSES = {
@@ -4152,144 +5341,201 @@ _FAILED_STAGE_PASSES = {
 }
 
 
-def ensure_recovery_identity_pair(checkpoint, manifest, state, *, allow_retry_only=False):
-    """Validate failure evidence and distinguish a pending manifest from manual recovery."""
-    if _has_nonfinite(checkpoint) or _has_nonfinite(manifest) or _has_nonfinite(state):
-        _refuse_recovery_identity()
-    _strict_artifact(three_pass_checkpoint_path(SCRIPT_PATH))
-    receipt = _load_recovery_receipt(state)
-    provenance = _get_recovery_provenance(checkpoint, manifest, state, receipt)
-    if receipt is None and (manifest is None
-                            or _strict_artifact(three_pass_manifest_path(SCRIPT_PATH)) != manifest):
-        _refuse_recovery_identity()
-    manifest = manifest or {}
-    failed = checkpoint.get("failed")
-    if not isinstance(failed, dict):
-        _refuse_recovery_identity()
-    expected_pass = _FAILED_STAGE_PASSES.get(checkpoint.get("stage"))
-    if expected_pass is None or failed.get("pass") != expected_pass:
-        _refuse_recovery_identity()
-    if manifest.get("failed_pass") not in (None, expected_pass):
-        _refuse_recovery_identity()
-    if manifest.get("failed_chunk") not in (None, failed.get("chunk")):
-        _refuse_recovery_identity()
+def _ensure_current_recovery_selection(state):
+    try:
+        selection = capture_generation_selection(DATA_DIR, state['input_file_path'])
+    except (OSError, ValueError) as error:
+        _refuse_recovery_identity(error, field='selection.read')
+    if selection != state.get('script_generation_selection'):
+        _refuse_recovery_identity(field='selection', expected=state.get('script_generation_selection'),
+                                  found=selection)
+
+
+def _get_verified_recovery_source(state, receipt, *, legacy_runtime=False, native_checkpoint=None):
     legacy = receipt is None
-    if legacy and not (_is_legacy_recovery_shape(checkpoint, manifest, state)
-                       or isinstance(checkpoint.get('fingerprint'), dict)):
-        _refuse_recovery_identity()
     source_path = state.get('input_file_path')
     selection = state.get('script_generation_selection')
     source_sha256 = selection.get('source_sha256') if isinstance(selection, dict) else None
     book_token = selection.get('book_token') if isinstance(selection, dict) else None
     if (not isinstance(source_path, str) or not _digest_is_sha256(source_sha256)
             or not isinstance(book_token, str) or not book_token):
-        _refuse_recovery_identity()
+        _refuse_recovery_identity(field='selection.shape')
     options = state.get('script_generation_options')
     if not isinstance(options, dict):
-        _refuse_recovery_identity()
+        _refuse_recovery_identity(field='options.shape')
     try:
         prepared_text, _ = get_prepared_source(
-            source_path, options.get('strip_front_matter'), owning_root=DATA_DIR)
+            source_path, options.get('strip_front_matter'), owning_root=DATA_DIR,
+            expected_source_sha256=source_sha256 if receipt is not None else None)
         recomputed = resolve_authoritative_run_spec(
             prepared_text, source_path, options, captured={
                 'book_token': book_token, 'source_sha256': source_sha256},
             run_id=_get_recovery_attempt_id(state, receipt), saved_receipt=receipt,
-            legacy_runtime=(isinstance(checkpoint.get('fingerprint'), dict) if legacy
+            legacy_layout=legacy, native_plan=get_native_checkpoint_plan(native_checkpoint),
+            native_identity=(native_checkpoint or {}).get('fingerprint'),
+            legacy_runtime=(legacy_runtime if legacy
                             else receipt['spec'].get('legacy_runtime', False)))
     except (OSError, ValueError, TypeError):
-        _refuse_recovery_identity()
-    if not legacy and not run_spec_receipt.verify_receipt(
+        _refuse_recovery_identity(field='prepared_source.read')
+    if not legacy:
+        mismatch = run_spec_receipt.get_receipt_mismatch(
             receipt, book_token=book_token, source_path=source_path,
             source_sha256=source_sha256,
             prepared_sha256=hashlib.sha256(prepared_text.encode('utf-8')).hexdigest(),
             options=options, fingerprint=recomputed['fingerprint'],
-            chunk_count=recomputed['chunk_count'], spec=recomputed['spec']):
-        _refuse_recovery_identity()
+            chunk_count=recomputed['chunk_count'], spec=recomputed['spec'])
+        if mismatch is not None:
+            _refuse_recovery_receipt_mismatch(mismatch)
+    return prepared_text, recomputed
+
+
+def ensure_recovery_identity_pair(checkpoint, manifest, state, *, allow_retry_only=False):
+    """Validate failure evidence and distinguish a pending manifest from manual recovery."""
+    for name, value in (('checkpoint', checkpoint), ('manifest', manifest), ('state', state)):
+        if _has_nonfinite(value):
+            _refuse_recovery_identity(field=name + '.nonfinite')
+    _strict_artifact(three_pass_checkpoint_path(SCRIPT_PATH), 'checkpoint.read')
+    receipt = _load_recovery_receipt(state)
+    provenance = _get_recovery_provenance(checkpoint, manifest, state, receipt)
+    if receipt is None:
+        if manifest is None:
+            _refuse_recovery_identity(field='manifest.missing')
+        if _strict_artifact(three_pass_manifest_path(SCRIPT_PATH), 'manifest.read') != manifest:
+            _refuse_recovery_identity(field='manifest.changed')
+    manifest = manifest or {}
+    failed = checkpoint.get("failed")
+    if not isinstance(failed, dict):
+        _refuse_recovery_identity(field='checkpoint.failed')
+    expected_pass = _FAILED_STAGE_PASSES.get(checkpoint.get("stage"))
+    if expected_pass is None or failed.get("pass") != expected_pass:
+        _refuse_recovery_identity(field='checkpoint.failed.pass', expected=expected_pass,
+                                  found=failed.get('pass'))
+    if manifest.get("failed_pass") not in (None, expected_pass):
+        _refuse_recovery_identity(field='manifest.failed_pass', expected=expected_pass,
+                                  found=manifest.get('failed_pass'))
+    if manifest.get("failed_chunk") not in (None, failed.get("chunk")):
+        _refuse_recovery_identity(field='manifest.failed_chunk', expected=failed.get('chunk'),
+                                  found=manifest.get('failed_chunk'))
+    legacy = receipt is None
+    if legacy and not (_is_legacy_recovery_shape(checkpoint, manifest, state)
+                       or isinstance(checkpoint.get('fingerprint'), dict)):
+        _refuse_recovery_identity(field='checkpoint.fingerprint.legacy_shape')
+    prepared_text, recomputed = _get_verified_recovery_source(
+        state, receipt, legacy_runtime=isinstance(checkpoint.get('fingerprint'), dict),
+        native_checkpoint=checkpoint if legacy else None)
     fingerprint = recomputed['fingerprint'] if legacy else receipt['fingerprint']
     chunk_count = recomputed['chunk_count'] if legacy else receipt['chunk_count']
     checkpoint_fingerprint = checkpoint.get("fingerprint")
     pending_manifest = provenance == 'pending'
     retry_only = provenance in ('pending', 'predecessor')
     if retry_only:
-        if not allow_retry_only or legacy or not isinstance(checkpoint_fingerprint, dict):
-            _refuse_recovery_identity()
+        if not allow_retry_only:
+            _refuse_recovery_identity(field='mode.retry_only')
+        if legacy:
+            _refuse_recovery_identity(field='mode.retry_only.legacy')
+        if not isinstance(checkpoint_fingerprint, dict):
+            _refuse_recovery_identity(field='mode.retry_only.fingerprint')
         try:
             validate_three_pass_checkpoint(checkpoint, chunk_count)
-            live_selection = capture_generation_selection(DATA_DIR, source_path)
         except (OSError, ValueError) as error:
-            _refuse_recovery_identity(error)
-        if live_selection != selection:
-            _refuse_recovery_identity()
+            _refuse_recovery_identity(error, field='checkpoint.invalid')
+        _ensure_current_recovery_selection(state)
     spec = recomputed['spec']
     if isinstance(checkpoint_fingerprint, str) and checkpoint_fingerprint:
         fingerprint = checkpoint_fingerprint
     if isinstance(checkpoint_fingerprint, dict):
-        if _recovery_fingerprint_identity(checkpoint_fingerprint) != _recovery_fingerprint_identity(
-                fingerprint):
-            _refuse_recovery_identity()
+        admitted_identity = _recovery_fingerprint_identity(fingerprint)
+        checkpoint_identity = _recovery_fingerprint_identity(checkpoint_fingerprint)
+        if checkpoint_identity != admitted_identity:
+            _refuse_recovery_identity(field='checkpoint.fingerprint', expected=admitted_identity,
+                                      found=checkpoint_identity)
     elif checkpoint_fingerprint is not None and not (
             isinstance(checkpoint_fingerprint, str) and checkpoint_fingerprint):
-        _refuse_recovery_identity()
+        _refuse_recovery_identity(field='checkpoint.fingerprint.shape')
     if isinstance(fingerprint, dict):
         if (not _digest_is_sha256(fingerprint.get("source_sha256"))
                 or not _digest_is_sha256(fingerprint.get("settings_sha256"))
                 or not isinstance(fingerprint.get("model_name"), str)
                 or not fingerprint["model_name"]):
-            _refuse_recovery_identity()
+            _refuse_recovery_identity(field='fingerprint.shape')
         model = fingerprint["model_name"]
         nested_binding = fingerprint.get("model_binding")
         if isinstance(nested_binding, dict) and nested_binding.get("primary_model") != model:
-            _refuse_recovery_identity()
+            _refuse_recovery_identity(field='fingerprint.model_binding.primary_model', expected=model,
+                                      found=nested_binding.get('primary_model'))
         if isinstance(checkpoint_fingerprint, dict):
             saved_binding = checkpoint_fingerprint.get("model_binding")
             if (saved_binding is not None
                     and (not isinstance(saved_binding, dict)
                          or saved_binding.get("primary_model") != model)):
-                _refuse_recovery_identity()
+                _refuse_recovery_identity(
+                    field='checkpoint.fingerprint.model_binding.primary_model', expected=model,
+                    found=(saved_binding.get('primary_model') if isinstance(saved_binding, dict)
+                           else saved_binding))
         binding = checkpoint.get("model_binding")
         if binding is not None and (
                 not isinstance(binding, dict) or binding.get("primary_model") != model
                 or binding.get("failover_model") != spec.get('secondary_model')):
-            _refuse_recovery_identity()
+            _refuse_recovery_identity(
+                field='checkpoint.model_binding',
+                expected={'primary_model': model, 'failover_model': spec.get('secondary_model')},
+                found=({'primary_model': binding.get('primary_model'),
+                        'failover_model': binding.get('failover_model')}
+                       if isinstance(binding, dict) else binding))
         telemetry = manifest.get("telemetry")
         if isinstance(telemetry, dict) and telemetry.get("model_name") not in (None, model):
-            _refuse_recovery_identity()
+            _refuse_recovery_identity(field='manifest.telemetry.model_name', expected=model,
+                                      found=telemetry.get('model_name'))
         if manifest.get("primary_model") not in (None, model):
-            _refuse_recovery_identity()
+            _refuse_recovery_identity(field='manifest.primary_model', expected=model,
+                                      found=manifest.get('primary_model'))
         failed_cast = failed.get("cast_sha256")
         if failed_cast is not None and not _digest_is_sha256(failed_cast):
-            _refuse_recovery_identity()
+            _refuse_recovery_identity(field='checkpoint.failed.cast_sha256.shape')
         cast = telemetry.get("cast") if isinstance(telemetry, dict) else None
         if cast is not None and not isinstance(cast, dict):
-            _refuse_recovery_identity()
+            _refuse_recovery_identity(field='manifest.telemetry.cast')
         manifest_cast = cast.get("sha256") if isinstance(cast, dict) else None
         if manifest_cast is not None and not _digest_is_sha256(manifest_cast):
-            _refuse_recovery_identity()
+            _refuse_recovery_identity(field='manifest.telemetry.cast.sha256')
         if expected_pass == "attribute" and not pending_manifest:
             if (failed_cast is None) != (manifest_cast is None) or (
                     failed_cast is not None and failed_cast != manifest_cast):
-                _refuse_recovery_identity()
-            if failed_cast is None and get_file_sha256(get_run_cast_path()) is not None:
-                _refuse_recovery_identity()
+                _refuse_recovery_identity(field='checkpoint.failed.cast_sha256', expected=manifest_cast,
+                                          found=failed_cast)
+            if failed_cast is None:
+                unbound_cast = get_file_sha256(get_run_cast_path())
+                if unbound_cast is not None:
+                    _refuse_recovery_identity(field='cast.unbound', expected=None, found=unbound_cast)
     progress = manifest.get("progress")
     if not pending_manifest and (isinstance(checkpoint_fingerprint, dict) or progress is not None):
         if (not isinstance(progress, dict) or progress.get("chunks_total") != chunk_count
                 or progress.get("chunks_attempted") != checkpoint.get("chunks_done")):
-            _refuse_recovery_identity()
+            _refuse_recovery_identity(
+                field='manifest.progress',
+                expected={'chunks_total': chunk_count, 'chunks_attempted': checkpoint.get('chunks_done')},
+                found=({'chunks_total': progress.get('chunks_total'),
+                        'chunks_attempted': progress.get('chunks_attempted')}
+                       if isinstance(progress, dict) else progress))
 
     manifest_fingerprint = manifest.get("fingerprint")
-    if isinstance(manifest_fingerprint, dict) and _recovery_fingerprint_identity(
-            manifest_fingerprint) != _recovery_fingerprint_identity(fingerprint):
-        _refuse_recovery_identity()
+    if isinstance(manifest_fingerprint, dict):
+        admitted_identity = _recovery_fingerprint_identity(fingerprint)
+        manifest_identity = _recovery_fingerprint_identity(manifest_fingerprint)
+        if manifest_identity != admitted_identity:
+            _refuse_recovery_identity(field='manifest.fingerprint', expected=admitted_identity,
+                                      found=manifest_identity)
     recovered = manifest.get("recovered_units")
     if recovered is not None and (not isinstance(recovered, list)
                                   or any(not isinstance(row, dict) or not row
                                          for row in recovered)):
-        _refuse_recovery_identity()
+        _refuse_recovery_identity(field='manifest.recovered_units')
     if "attempts" in failed and (not isinstance(failed["attempts"], list)
                                  or any(not isinstance(row, dict) for row in failed["attempts"])):
-        _refuse_recovery_evidence()
+        _refuse_recovery_evidence(field='checkpoint.failed.attempts')
 
+    admitted_records = None
+    source_cut = None
     if isinstance(checkpoint.get("fingerprint"), dict):
         # The failed unit must be derived from the admitted source and cursor, not
         # from editable text in the checkpoint. The worker's own chunker is the
@@ -4298,37 +5544,57 @@ def ensure_recovery_identity_pair(checkpoint, manifest, state, *, allow_retry_on
         segmented = checkpoint.get('segmented')
         named = checkpoint.get('named') or []
         annotated = checkpoint.get('annotated') or []
-        admitted_chunks = _admitted_chunk_texts(prepared_text, spec)
-        _ensure_committed_segmentation(checkpoint, admitted_chunks)
+        admitted_records = _get_admitted_chunk_records(prepared_text, spec)
+        admitted_chunks = [record['text'] for record in admitted_records]
+        source_cut = _get_verified_checkpoint_cut(checkpoint, admitted_records, spec, legacy=legacy)
         if expected_pass == 'segment':
             chunk = failed.get('chunk')
             if type(chunk) is not int or not 1 <= chunk <= chunk_count:
-                _refuse_recovery_evidence()
-            if (chunk != checkpoint.get('chunks_done', 0) + 1
-                    or failed.get('source') != admitted_chunks[chunk - 1]):
-                _refuse_recovery_evidence()
+                _refuse_recovery_evidence(field='checkpoint.failed.chunk.range')
+            if chunk != checkpoint.get('chunks_done', 0) + 1:
+                _refuse_recovery_evidence(field='checkpoint.failed.chunk',
+                                          expected=checkpoint.get('chunks_done', 0) + 1, found=chunk)
+            if failed.get('source') != admitted_chunks[chunk - 1]:
+                _refuse_recovery_evidence(field='checkpoint.failed.source',
+                                          expected=admitted_chunks[chunk - 1], found=failed.get('source'))
+            try:
+                changed = is_model_system_allowed(failed) != is_model_system_allowed(spec['params'])
+            except ValueError as error:
+                _refuse_recovery_evidence(error, field='checkpoint.failed.model_system.type')
+            if changed:
+                _refuse_recovery_evidence(field='checkpoint.failed.model_system')
+            if not legacy and any(
+                    failed.get(key, True) is not spec['params'][key]
+                    for key in ('quoted_must_be_spoken', 'unquoted_must_be_narrator')):
+                controls = ('quoted_must_be_spoken', 'unquoted_must_be_narrator')
+                _refuse_recovery_evidence(field='checkpoint.failed.quote_controls',
+                                          expected={key: spec['params'][key] for key in controls},
+                                          found={key: failed.get(key, True) for key in controls})
         else:
             entries = failed.get('entries')
             indices = failed.get('indices')
             if (not isinstance(segmented, list) or not isinstance(entries, list)
                     or not isinstance(indices, list) or len(indices) != len(entries)):
-                _refuse_recovery_evidence()
+                _refuse_recovery_evidence(field='checkpoint.failed.shape')
             for index, entry in zip(indices, entries):
                 if (type(index) is not int or not 0 <= index < len(segmented)
                         or not isinstance(entry, dict)):
-                    _refuse_recovery_evidence()
+                    _refuse_recovery_evidence(field='checkpoint.failed.indices.range')
                 retained = segmented[index]
                 if (not isinstance(retained, dict) or retained.get('text') != entry.get('text')
                         or (expected_pass == 'attribute'
                             and retained.get('type') != entry.get('type'))):
-                    _refuse_recovery_evidence()
+                    _refuse_recovery_evidence(field='checkpoint.failed.entries')
             if not isinstance(named, list) or len(named) != len(segmented):
-                _refuse_recovery_evidence()
+                _refuse_recovery_evidence(field='checkpoint.named.length')
             if expected_pass == 'instruct':
                 if not isinstance(annotated, list) or len(annotated) > len(named):
-                    _refuse_recovery_evidence()
+                    _refuse_recovery_evidence(field='checkpoint.annotated')
+                # This cannot fire today. Every index passed the segmented range
+                # check and named has the same length. Keep guarding named[index]
+                # in case either earlier check changes.
                 if any(type(index) is not int or not 0 <= index < len(named) for index in indices):
-                    _refuse_recovery_evidence()
+                    _refuse_recovery_evidence(field='checkpoint.failed.indices.named_range')
                 for position, index in enumerate(indices):
                     retained = named[index]
                     frozen_entry = entries[position]
@@ -4336,7 +5602,7 @@ def ensure_recovery_identity_pair(checkpoint, manifest, state, *, allow_retry_on
                             not isinstance(retained, dict)
                             or retained.get('speaker') != frozen_entry.get('speaker')
                             or retained.get('text') != frozen_entry.get('text')):
-                        _refuse_recovery_evidence()
+                        _refuse_recovery_evidence(field='checkpoint.named')
 
 
         # The admitted cast is part of run identity. A replaced cast file cannot
@@ -4344,11 +5610,12 @@ def ensure_recovery_identity_pair(checkpoint, manifest, state, *, allow_retry_on
         admitted_cast = spec.get('cast_sha256')
         if (failed.get('cast_sha256') is not None
                 and failed.get('cast_sha256') != admitted_cast):
-            _refuse_recovery_identity()
+            _refuse_recovery_identity(field='spec.cast_sha256', expected=admitted_cast,
+                                      found=failed.get('cast_sha256'))
         cast_path = get_run_cast_path()
         live_cast = _get_regular_file_sha256(cast_path)
         if live_cast != admitted_cast:
-            _refuse_recovery_identity()
+            _refuse_recovery_identity(field='cast', expected=admitted_cast, found=live_cast)
 
         # Manifest settlement: every representation of committed progress must
         # agree with the checkpoint that is about to be advanced.
@@ -4360,11 +5627,14 @@ def ensure_recovery_identity_pair(checkpoint, manifest, state, *, allow_retry_on
             }
             for key, actual in expected_counts.items():
                 if key in progress and progress[key] != actual:
-                    _refuse_recovery_identity()
+                    _refuse_recovery_identity(field='manifest.progress.' + key, expected=actual,
+                                              found=progress[key])
             if ('chunks_completed' in progress
                     and (type(progress['chunks_completed']) is not int
                          or progress['chunks_completed'] != checkpoint.get('chunks_done'))):
-                _refuse_recovery_identity()
+                _refuse_recovery_identity(field='manifest.progress.chunks_completed',
+                                          expected=checkpoint.get('chunks_done'),
+                                          found=progress['chunks_completed'])
             chunks = manifest.get('chunks')
             resolutions = checkpoint.get('resolutions') or []
             if isinstance(chunks, list):
@@ -4373,8 +5643,8 @@ def ensure_recovery_identity_pair(checkpoint, manifest, state, *, allow_retry_on
                             row.get('resolution') != value
                             and row.get('resolution') != 'pending')
                         for row, value in zip(chunks, resolutions)):
-                    _refuse_recovery_identity()
-    return fingerprint, chunk_count, retry_only
+                    _refuse_recovery_identity(field='manifest.chunks')
+    return fingerprint, chunk_count, retry_only, admitted_records, source_cut, spec
 
 
 def ensure_pass2_evidence_shape(frozen, entries):
@@ -4385,7 +5655,7 @@ def ensure_pass2_evidence_shape(frozen, entries):
             or not isinstance(entries, list) or len(entries) != len(frozen)
             or any(not isinstance(row, dict) or type(row.get("n")) is not int
                    or not isinstance(row.get("speaker"), str) for row in entries)):
-        _refuse_recovery_evidence()
+        _refuse_recovery_evidence(field='entries.evidence')
 
 
 def ensure_recovery_selection_unchanged(admission_selection=None):
@@ -4404,8 +5674,9 @@ def ensure_recovery_selection_unchanged(admission_selection=None):
             admission_selection = capture_generation_selection(
                 DATA_DIR, state.get("input_file_path"))
         except (OSError, ValueError):
-            _refuse_recovery_identity()
+            _refuse_recovery_identity(field='selection.read')
     if saved != admission_selection:
+        record_recovery_refusal('selection', 'selection', saved, admission_selection)
         raise AppError(409, 'The source or book selection changed since this recovery started; the checkpoint was preserved.',
                        key='safety.generation.recovery_selection_changed')
 
@@ -4425,7 +5696,7 @@ def get_pass2_recovery_source(checkpoint):
     if isinstance(fingerprint, dict) and "source_sha256" in fingerprint:
         expected = fingerprint["source_sha256"]
         if not _digest_is_sha256(expected):
-            _refuse_recovery_proof()
+            _refuse_recovery_proof(field='fingerprint.source_sha256')
         try:
             state = get_recovery_state()
             path, strip_front_matter = get_source_preparation(state)
@@ -4444,9 +5715,9 @@ def get_pass2_recovery_source(checkpoint):
                 **({'expected_source_sha256': raw} if raw is not None else {}))
             actual = hashlib.sha256(prepared.encode('utf-8')).hexdigest()
         except (ValueError, OSError, UnicodeError, RecursionError, TypeError):
-            _refuse_recovery_proof()
+            _refuse_recovery_proof(field='prepared_source.read')
         if actual != expected:
-            _refuse_recovery_proof()
+            _refuse_recovery_proof(field='prepared_source', expected=expected, found=actual)
         return prepared
     failed = checkpoint["failed"]
     segmented = checkpoint.get("segmented")
@@ -4466,7 +5737,7 @@ def get_pass2_recovery_source(checkpoint):
                         and entry["text"] for entry in entries)):
             texts = [entry["text"] for entry in entries]
     if not texts:
-        _refuse_recovery_proof()
+        _refuse_recovery_proof(field='checkpoint.failed.entries.text')
     return "\n".join(texts)
 
 
@@ -4485,13 +5756,13 @@ def get_pass2_recovery_destination(checkpoint, frozen, cast=None):
     has_segmented = "segmented" in checkpoint
     segmented = checkpoint.get("segmented")
     if not isinstance(named, list) or (has_segmented and not isinstance(segmented, list)):
-        _refuse_recovery_destination()
+        _refuse_recovery_destination(field='checkpoint.named.shape')
     if "indices" in failed:
         indices = failed["indices"]
         if (not isinstance(indices, list) or len(indices) != len(frozen)
                 or any(type(i) is not int or not 0 <= i < len(named) for i in indices)
                 or len(set(indices)) != len(indices)):
-            _refuse_recovery_destination()
+            _refuse_recovery_destination(field='checkpoint.failed.indices.destination')
         destinations = list(indices)
     else:
         # The only shape supported without saved indices is a genuinely old
@@ -4502,24 +5773,24 @@ def get_pass2_recovery_destination(checkpoint, frozen, cast=None):
         if ((isinstance(fingerprint, dict) and "source_sha256" in fingerprint)
                 or named and (len(named) != len(frozen)
                               or any(row is not None for row in named))):
-            _refuse_recovery_destination()
+            _refuse_recovery_destination(field='checkpoint.failed.indices.missing')
         destinations = list(range(len(frozen)))
     for index, entry in zip(destinations, frozen):
         retained = None
         if has_segmented:
             if not 0 <= index < len(segmented):
-                _refuse_recovery_destination()
+                _refuse_recovery_destination(field='checkpoint.segmented.range')
             retained = segmented[index]
             if (not isinstance(retained, dict)
                     or retained.get("text") != entry.get("text")
                     or retained.get("type") != entry.get("type")):
-                _refuse_recovery_destination()
+                _refuse_recovery_destination(field='checkpoint.segmented.row')
         occupied = named[index] if index < len(named) else None
         if occupied is not None:
             allowed = (get_deterministic_named_entry(retained, cast)
                        if has_segmented else None)
             if occupied != allowed:
-                _refuse_recovery_destination()
+                _refuse_recovery_destination(field='checkpoint.named.occupied')
     return destinations
 
 
@@ -4534,7 +5805,7 @@ def get_pass2_recovery_evidence(checkpoint):
     failed = checkpoint["failed"]
     raw_roster = failed.get("roster") or []
     if not isinstance(raw_roster, list) or any(not isinstance(name, str) for name in raw_roster):
-        _refuse_recovery_evidence()
+        _refuse_recovery_evidence(field='checkpoint.failed.roster.type')
     roster = [name for name in raw_roster if name]
     cast = None
     expected = failed.get("cast_sha256")
@@ -4565,19 +5836,24 @@ def _recovery_boundary_guard(snapshot):
         receipt = _load_recovery_receipt(state)
         if snapshot.get('receipt_sha256') is None:
             if receipt is not None:
-                _refuse_recovery_identity()
+                _refuse_recovery_identity(field='receipt.sha256', expected=None, found=receipt.get('sha256'))
         elif receipt is None or receipt.get('sha256') != snapshot['receipt_sha256']:
-            _refuse_recovery_identity()
+            _refuse_recovery_identity(field='receipt.sha256', expected=snapshot['receipt_sha256'],
+                                      found=receipt.get('sha256') if receipt is not None else None)
         if state.get('book_generation') != snapshot.get('book_generation'):
-            _refuse_recovery_identity()
+            _refuse_recovery_identity(field='book_generation', expected=snapshot.get('book_generation'),
+                                      found=state.get('book_generation'))
         if state.get('script_generation_selection') != snapshot.get('selection'):
-            _refuse_recovery_identity()
+            _refuse_recovery_identity(field='state.selection', expected=snapshot.get('selection'),
+                                      found=state.get('script_generation_selection'))
         source_path = state.get('input_file_path')
         if source_path != snapshot.get('source_path'):
-            _refuse_recovery_identity()
+            _refuse_recovery_identity(field='source_path', expected=snapshot.get('source_path'),
+                                      found=source_path)
         if ('options' in snapshot
                 and state.get('script_generation_options') != snapshot['options']):
-            _refuse_recovery_identity()
+            _refuse_recovery_identity(field='options', expected=snapshot['options'],
+                                      found=state.get('script_generation_options'))
         if 'config_sha256' in snapshot:
             try:
                 config_digest = hashlib.sha256(
@@ -4585,14 +5861,22 @@ def _recovery_boundary_guard(snapshot):
             except OSError:
                 config_digest = None
             if config_digest != snapshot['config_sha256']:
-                _refuse_recovery_identity()
-        if 'source_sha256' in snapshot and _get_regular_file_sha256(source_path) != snapshot['source_sha256']:
-            _refuse_recovery_identity()
-        if 'cast_sha256' in snapshot and _get_regular_file_sha256(
-                get_run_cast_path()) != snapshot['cast_sha256']:
-            _refuse_recovery_identity()
-        if 'task_running' in snapshot and is_task_running('script', process_state) != snapshot['task_running']:
-            _refuse_recovery_identity()
+                _refuse_recovery_identity(field='config', expected=snapshot['config_sha256'],
+                                          found=config_digest)
+        if 'source_sha256' in snapshot:
+            live_source = _get_regular_file_sha256(source_path)
+            if live_source != snapshot['source_sha256']:
+                _refuse_recovery_identity(field='source_sha256', expected=snapshot['source_sha256'],
+                                          found=live_source)
+        if 'cast_sha256' in snapshot:
+            live_cast = _get_regular_file_sha256(get_run_cast_path())
+            if live_cast != snapshot['cast_sha256']:
+                _refuse_recovery_identity(field='cast', expected=snapshot['cast_sha256'], found=live_cast)
+        if 'task_running' in snapshot:
+            running = is_task_running('script', process_state)
+            if running != snapshot['task_running']:
+                _refuse_recovery_identity(field='task_running', expected=snapshot['task_running'],
+                                          found=running)
     return guard
 
 
@@ -4603,9 +5887,12 @@ def apply_manual_recovery(entries, resolution, expected_checkpoint_token=None,
     the pass uses - pass 1: a [{type, text}] segmentation of the chunk;
     pass 2: [{n, speaker}] for the batch - and advance the checkpoint past it
     so Retry resumes at the next unit. Returns the gate report on refusal
-    (caller -> 422). `pass_fallback` marks the Skip route's direction-less
-    default-instruct rows, which are validated and stored in off mode even for
-    a directed run; an injected row always uses the failed run's direction."""
+    (caller -> 422). `pass_fallback` marks the Skip route's fallback rows:
+    direction-less default-instruct rows, which are validated and stored in
+    off mode even for a directed run (an injected row always uses the failed
+    run's direction), and a pass-1 split at the quote marks, which this
+    function builds itself (`entries` is None) and refuses when the quote
+    decision cannot vouch for it (#2700)."""
     with ensure_book_state(DATA_DIR), file_lock(three_pass_checkpoint_path(SCRIPT_PATH)):
         if get_fenced_recovery_status(DATA_DIR) is not None:
             _refuse_cast_invalidated_recovery()
@@ -4623,10 +5910,12 @@ def apply_manual_recovery(entries, resolution, expected_checkpoint_token=None,
         if manifest is None:
             raise AppError(409, 'Recovery manifest changed; reload recovery.',
                            key='safety.generation.recovery_manifest_changed')
-        fingerprint, chunk_count, _ = ensure_recovery_identity_pair(
+        fingerprint, chunk_count, _, admitted_records, source_cut, spec = ensure_recovery_identity_pair(
             checkpoint, manifest, get_recovery_state())
         ensure_recovery_selection_unchanged(admission_selection)
         failed = checkpoint["failed"]
+        if source_cut is not None and failed.get("pass") != "segment":
+            return {"accepted": False, "report": {"passed": False, "findings": [source_cut]}}
         if failed.get("pass") == "attribute":
             frozen = failed.get("entries") or []
             ensure_pass2_evidence_shape(frozen, entries)
@@ -4679,17 +5968,77 @@ def apply_manual_recovery(entries, resolution, expected_checkpoint_token=None,
             checkpoint["stage"] = "instruct"
             unit = {"batch_indices": failed.get("indices") or []}
         else:
-            report = validate_segment_quality(
-                failed["source"], entries,
-                quoted_must_be_spoken=failed.get("quoted_must_be_spoken", True),
-                unquoted_must_be_narrator=failed.get("unquoted_must_be_narrator", True))
+            if admitted_records is None and failed.get("chunk") != 1:
+                # A checkpoint saved before admitted_records existed cannot say
+                # whether this chunk opens inside a quotation. Read alone, the
+                # marks can turn speech into narration, so neither Skip nor a
+                # paste is checked against a guessed depth (#2713, #2776).
+                raise AppError(409, 'This older checkpoint does not record whether this chunk starts '
+                                    'inside a quotation, so a skipped or pasted split cannot be checked. '
+                                    'Use Start over to generate the script again. The checkpoint was preserved.',
+                               key='safety.generation.recovery_quote_depth_unknown')
+            quoted = failed.get("quoted_must_be_spoken", True)
+            unquoted = failed.get("unquoted_must_be_narrator", True)
+            chunk_analysis = marks = None
+            policy = get_spec_auto_quote_policy(spec)
+            controls = (spec or {}).get("params") or {}
+            bracket_roles = get_bracket_roles(controls.get("bracket_roles"))
+            model_system = is_model_system_allowed(controls)
+            if admitted_records:
+                analyses = iter_chunk_quote_analyses(
+                    [record["text"] for record in admitted_records], auto_quote_roles=policy or False,
+                    bracket_roles=bracket_roles)
+                chunk_analysis = next(item for number, item in enumerate(analyses, 1) if number == failed["chunk"])
+            if pass_fallback:
+                # Skip saves the marks' own split. A chunk the run entered
+                # inside a quotation is read with that depth, as generation
+                # reads it; any other chunk is read alone, as before (#2700).
+                marks = (chunk_analysis if chunk_analysis and (chunk_analysis["initial_depth"] or chunk_analysis.get("html_lines"))
+                         else analyze_outer_quote_regions(failed["source"]))
+                entries = [{"type": r["type"], "text": r["text"].strip()}
+                           for r in marks["regions"] if r.get("text", "").strip()]
+            # The run's bracket choice (#2808), read and applied as generation
+            # does: the gate reads its view, and the saved rows carry the role.
+            if model_system and isinstance(entries, list):
+                chunk_analysis = get_system_quote_analysis(
+                    failed["source"], entries, chunk_analysis or analyze_outer_quote_regions(
+                        failed["source"], auto_quote_roles=policy or False), auto_quote_roles=policy or False)
+            # Each smallest SYSTEM mask is one reading of the chunk, with its
+            # own bracket view; the reply must pass under each (#3130).
+            reports = []
+            for number, view in enumerate(get_system_mask_views(chunk_analysis)):
+                paragraphs = (get_bracket_paragraphs(
+                    failed["source"], view or analyze_outer_quote_regions(failed["source"]), bracket_roles)
+                    if bracket_roles and isinstance(entries, list) else [])
+                if not number:
+                    bracket_paragraphs = paragraphs
+                # Step 1's analysis carries the opening depth and limits unpaired
+                # stretches to Auto, with the same book-end handling (#2713, #2815).
+                reports.append(validate_segment_quality(
+                    failed["source"], get_bracket_gate_rows(failed["source"], entries, paragraphs)
+                    if paragraphs else entries, source_cut=source_cut, model_system=model_system,
+                    quote_analysis=view,
+                    auto_quote_roles=policy if view and view.get("auto_quote_spans") else False,
+                    quoted_must_be_spoken=quoted, unquoted_must_be_narrator=unquoted))
             # A dropped run of words (#1921) triggers retries during generation;
             # a pasted recovery reply with only that finding is accepted as before.
-            if not report.get("passed") and {
-                    finding.get("code") for finding in report.get("findings") or []} != {"missing_source_run"}:
-                return {"accepted": False, "report": report}
-            checkpoint["segmented"] = list(checkpoint.get("segmented") or []) + [
-                {"type": e["type"], "text": e["text"]} for e in entries]
+            for report in reports:
+                if not report.get("passed") and {
+                        finding.get("code") for finding in report.get("findings") or []} != {"missing_source_run"}:
+                    return {"accepted": False, "report": report}
+            if pass_fallback and is_marks_split_unvouched(marks):
+                # Skip may not guess where the quote decision abstains, with
+                # or without the quote controls (#2700).
+                return {"accepted": False, "report": {"passed": False, "findings": [{
+                    "code": "unvouched_quote_split", "entry_number": 1,
+                    "message": "The quote marks do not settle which text is speech."}]}}
+            rows = [{"type": e["type"], "text": e["text"]} for e in entries]
+            if bracket_paragraphs:
+                rows, _ = get_bracket_role_rows(
+                    failed["source"], rows, bracket_paragraphs, origin="marks" if pass_fallback else "paste")
+            if model_system:
+                rows = get_model_system_rows(rows)
+            checkpoint["segmented"] = list(checkpoint.get("segmented") or []) + rows
             checkpoint["chunks_done"] = int(failed["chunk"])
             resolutions = list(checkpoint.get("resolutions") or [])
             if len(resolutions) >= failed["chunk"]:
@@ -4720,13 +6069,16 @@ def apply_manual_recovery(entries, resolution, expected_checkpoint_token=None,
                     if position <= len(chunks_now) and isinstance(chunks_now[position - 1], dict):
                         chunks_now[position - 1]["resolution"] = resolution_value
             try:
-                live_state = get_recovery_state()
-                source_path_now, strip_now = get_source_preparation(live_state)
-                prepared_now, _ = get_prepared_source(
-                    source_path_now, strip_now, owning_root=DATA_DIR)
-                admitted_chunks = _admitted_chunk_texts(prepared_now)
+                if admitted_records is not None:
+                    admitted_chunks = [record['text'] for record in admitted_records]
+                else:
+                    live_state = get_recovery_state()
+                    source_path_now, strip_now = get_source_preparation(live_state)
+                    prepared_now, _ = get_prepared_source(
+                        source_path_now, strip_now, owning_root=DATA_DIR)
+                    admitted_chunks = _admitted_chunk_texts(prepared_now)
                 progress['source_words_completed'] = sum(
-                    len(_source_words(admitted_chunks[index]))
+                    len(admitted_chunks[index].split())
                     for index, resolution_value in enumerate(resolutions_now)
                     if resolution_value != 'fail' and index < len(admitted_chunks))
             except (OSError, ValueError, TypeError, RecursionError):
@@ -4747,9 +6099,10 @@ def apply_manual_recovery(entries, resolution, expected_checkpoint_token=None,
                 live_selection = capture_generation_selection(
                     DATA_DIR, live_state.get("input_file_path"))
             except (OSError, ValueError):
-                _refuse_recovery_identity()
+                _refuse_recovery_identity(field='selection.read')
             if live_selection != admission_selection:
-                _refuse_recovery_identity()
+                _refuse_recovery_identity(field='selection', expected=admission_selection,
+                                          found=live_selection)
         apply_book_state_locked(DATA_DIR, replacements, removals,
                                 before_replace=_recovery_boundary_guard(admission_snapshot))
     return {"accepted": True, **unit, "chunks_done": checkpoint["chunks_done"],
@@ -4785,7 +6138,7 @@ def _require_failed_unit(chunk):
             admission_selection = capture_generation_selection(
                 DATA_DIR, state.get("input_file_path"))
         except (OSError, ValueError):
-            _refuse_recovery_identity()
+            _refuse_recovery_identity(field='selection.read')
     receipt = _load_recovery_receipt(state)
     try:
         config_digest = hashlib.sha256(Path(CONFIG_PATH).read_bytes()).hexdigest()
@@ -4806,12 +6159,7 @@ def _require_failed_unit(chunk):
 @router.get("/api/generate_script/recovery/detail")
 async def generate_script_recovery_detail():
     """The failed chunk in full: attempts, source, prompt, retry profile."""
-    fenced, checkpoint = await asyncio.to_thread(get_recovery_admission)
-    if fenced is not None:
-        return fenced
-    if checkpoint is None:
-        return {"recoverable": False}
-    return {"recoverable": True, **build_recovery_detail(checkpoint)}
+    return await asyncio.to_thread(ensure_script_recovery_response, detail_only=True)
 
 
 @router.post("/api/generate_script/inject")
@@ -4830,7 +6178,7 @@ async def generate_script_inject(request: InjectSegmentationRequest):
         for i, e in enumerate(request.entries):
             if (not isinstance(e, dict) or type(e.get("n")) is not int
                     or e.get(field) is not None and not isinstance(e.get(field), str)):
-                _refuse_recovery_evidence()
+                _refuse_recovery_evidence(field='entries.pass2')
             value = (e.get(field) or "").strip()
             if needs_field and not value:
                 raise HTTPException(status_code=422,
@@ -4843,15 +6191,17 @@ async def generate_script_inject(request: InjectSegmentationRequest):
                               if key in e})
             entries.append(entry)
     else:
+        model_system = is_model_system_allowed(checkpoint["failed"])
         for i, e in enumerate(request.entries):
             if (not isinstance(e, dict) or not isinstance(e.get("type"), str)
                     or not isinstance(e.get("text"), str)):
-                _refuse_recovery_evidence()
+                _refuse_recovery_evidence(field='entries.pass1')
             kind = e["type"].strip().upper()
             text = e["text"].strip()
-            if kind not in ("NARRATOR", "SPOKEN") or not text:
+            if not is_segment_type_allowed(kind, model_system=model_system) or not text:
+                labels = "NARRATOR, SPOKEN or SYSTEM" if model_system else "NARRATOR or SPOKEN"
                 raise HTTPException(status_code=422,
-                                    detail=f"Entry {i + 1}: type must be NARRATOR or SPOKEN and text non-empty.")
+                                    detail=f"Entry {i + 1}: type must be {labels} and text non-empty.")
             entries.append({"type": kind, "text": text})
     if not entries:
         raise HTTPException(status_code=422, detail="No entries supplied.")
@@ -4870,7 +6220,8 @@ async def generate_script_inject(request: InjectSegmentationRequest):
 async def generate_script_skip(request: SkipChunkRequest):
     """'Skip' that loses nothing. Pass 1: the chunk goes in split only at its
     outer quote marks (the deterministic splitter pass 1's gate itself uses),
-    so every word stays and quoted lines are still SPOKEN. Pass 2: the batch's
+    so every word stays and quoted lines are still SPOKEN. A split the quote
+    decision cannot vouch for is refused instead (#2700). Pass 2: the batch's
     spoken lines are labelled UNKNOWN - the fallback the run refused to apply
     on its own because the LLM was unavailable, now applied by the user."""
     checkpoint, admission_selection, admission_snapshot = await asyncio.to_thread(_require_failed_unit, request.chunk)
@@ -4883,18 +6234,23 @@ async def generate_script_skip(request: SkipChunkRequest):
         entries = [{"n": i, "instruct": default_instruct(e)}
                    for i, e in enumerate(failed.get("entries") or [])]
     else:
-        entries = [{"type": r["type"], "text": r["text"].strip()}
-                   for r in split_outer_quote_regions(failed["source"])
-                   if r.get("text", "").strip()]
+        # Pass 1: apply_manual_recovery builds the rows under the book lock,
+        # from the same quote analysis it checks them against.
+        entries = None
     result = await asyncio.to_thread(apply_manual_recovery, entries, "narrated_as_is",
                                      get_script_recovery_token(checkpoint), pass_fallback=True,
                                       admission_selection=admission_selection,
                                       admission_snapshot=admission_snapshot)
     if not result["accepted"]:
+        findings = result["report"].get("findings", [])
+        # The unvouched check runs only after the gate passed (#2713).
+        unvouched = {finding.get("code") for finding in findings} == {"unvouched_quote_split"}
         raise HTTPException(status_code=422, detail={
-            "message": "Even the deterministic split does not pass the fidelity gate; "
-                       "paste a segmentation by hand.",
-            "findings": result["report"].get("findings", [])})
+            "message": ("The quote marks do not settle which text is speech; "
+                        "paste a segmentation by hand." if unvouched else
+                        "Even the deterministic split does not pass the fidelity gate; "
+                        "paste a segmentation by hand."),
+            "findings": findings})
     return result
 
 
@@ -4909,7 +6265,7 @@ async def retry_generate_script(background_tasks: BackgroundTasks,
     """Resume the current failed three-pass run from its durable checkpoint."""
     try:
         state = await asyncio.to_thread(_read_script_retry_state)
-    except (TimeoutError, OSError, ValueError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         _raise_script_book_fault(error)
         raise
     input_file = state.get("input_file_path") if isinstance(state, dict) else None
@@ -5109,6 +6465,8 @@ def _run_published_script_process(command, task_name):
         _require_published_script()
     except HTTPException as error:
         state = process_state[task_name]
+        if task_name == 'nicknames':
+            state.pop('discovered_aliases', None)
         state['status'] = 'failed'
         state['return_code'] = 1
         state['logs'] = [f"Task {task_name} could not start: {error.detail}"]
@@ -5303,8 +6661,19 @@ async def find_nicknames_resume():
 
 
 @router.get("/api/character_aliases")
-async def get_character_aliases():
+async def get_character_aliases(include_reasons: bool = False):
     """Return the current alias map { alias: canonical }."""
+    if include_reasons:
+        try:
+            return await asyncio.to_thread(_get_alias_editor)
+        except (OSError, ValueError, RecursionError):
+            # A busy or unrecovered book cannot supply evidence. The flat
+            # registry is independent and still safe to read as usual.
+            return {'aliases': _get_visible_aliases(), 'discovered_aliases': []}
+    return _get_visible_aliases()
+
+
+def _get_visible_aliases():
     aliases = safe_load_json(CHARACTER_ALIASES_PATH, default={})
     if not isinstance(aliases, dict):
         return {}
@@ -5314,16 +6683,39 @@ async def get_character_aliases():
             if isinstance(k, str) and isinstance(v, str) and k.strip() != v.strip()}
 
 
+def _get_alias_editor():
+    with ensure_book_state(DATA_DIR, timeout=0, recover=False), file_lock(CHARACTER_ALIASES_PATH, timeout=0):
+        aliases = _get_visible_aliases()
+        saved = get_alias_reasons(CHARACTER_ALIASES_PATH, aliases)
+        discoveries = []
+        if saved:
+            entries = safe_load_json(SCRIPT_PATH, default=[])
+            key = get_nickname_book_key(DATA_DIR, SCRIPT_PATH, entries) if entries else None
+            if key:
+                discoveries = [dict(variant=variant, canonical=row['canonical'], evidence=row['evidence'])
+                               for variant, row in saved.items() if row.get('book') == key]
+        return {'aliases': aliases, 'discovered_aliases': discoveries}
+
+
 @router.post("/api/character_aliases")
 async def save_character_aliases(aliases: Dict[str, str]):
     """Overwrite the alias map (lets the user correct discovered nicknames before review)."""
     with alias_registry_admission(DATA_DIR):
-        cleaned = {k: v for k, v in aliases.items() if k.strip() and v.strip()}
+        cleaned = {k: v for k, v in aliases.items()
+                   if get_normalized_speaker_label(k) and get_normalized_speaker_label(v)}
         try:
             cleaned = get_saveable_alias_graph(cleaned)
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
         with file_lock(CHARACTER_ALIASES_PATH):
+            # Prune first so a crash cannot leave evidence for a removed pair.
+            # Check the old map too in case an earlier prune failed.
+            try:
+                previous = _get_visible_aliases()
+                unchanged = {k: v for k, v in cleaned.items() if previous.get(k) == v}
+                save_alias_reasons(CHARACTER_ALIASES_PATH, unchanged)
+            except (OSError, ValueError, RecursionError) as error:
+                logger.warning('Could not prune nickname reasons (%s)', type(error).__name__)
             atomic_json_write(cleaned, CHARACTER_ALIASES_PATH, allow_nonatomic_fallback=False)
     return {"status": "saved", "count": len(cleaned)}
 
@@ -5383,20 +6775,39 @@ async def cast_list_cancel():
     return _cancel_task("cast_list", "No cast list is being built.", "Cast list build already exited.")
 
 
+def get_saved_cast_identity_collisions(document):
+    """Review rows for a saved cast, or [] when generation would refuse the file.
+
+    The editor still shows a saved file generation would refuse, so a refusal
+    here means only that there is no collision report to add (#2468)."""
+    from three_pass_generate import get_cast_from_data
+    try:
+        return get_cast_from_data(document)["identity_collisions"]
+    except (TypeError, ValueError):
+        return []
+
+
 def get_current_cast_list():
     _, path = get_current_cast_list_target()
     document = safe_load_json(path, default=None)
     if not isinstance(document, dict) or not isinstance(document.get("cast"), list):
         return {"cast": None}
     provenance = document.get("provenance") or {}
-    return {"cast": document["cast"], "count": len(document["cast"]),
-            "written": provenance.get("edited") or provenance.get("written"),
-            "edited": bool(provenance.get("edited"))}
+    result = {"cast": document["cast"], "count": len(document["cast"]),
+              "written": provenance.get("edited") or provenance.get("written"),
+              "edited": bool(provenance.get("edited"))}
+    collisions = get_saved_cast_identity_collisions(document)
+    if collisions:
+        result["identity_collisions"] = collisions
+    return result
 
 
 @router.get("/api/cast_list")
 async def get_cast_list():
-    """The selected book's cast list, or {"cast": null} when it has none."""
+    """Return the selected book's cast list, or {"cast": null} if absent.
+
+    Includes identity_collisions when validation reports accent-fold conflicts.
+    """
     return await asyncio.to_thread(get_current_cast_list)
 
 
@@ -5410,16 +6821,21 @@ def save_current_cast_list(update: CastListUpdate):
             previous = safe_load_json(path, default={})
             provenance = dict((previous.get("provenance") or {}) if isinstance(previous, dict) else {})
             provenance["edited"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-            save_cast_list(path, update.cast, provenance, lock=False)
+            collisions = save_cast_list(path, update.cast, provenance, lock=False)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=f"Cast list refused: {exc}") from exc
-    return {"status": "saved", "count": len(update.cast)}
+    result = {"status": "saved", "count": len(update.cast)}
+    if collisions:
+        result["identity_collisions"] = collisions
+    return result
 
 
 @router.post("/api/cast_list")
 async def save_cast_list_endpoint(update: CastListUpdate):
-    """Save a hand-edited list. Refused, and nothing written, if generation
-    would refuse it."""
+    """Save a hand-edited cast list that passes generation validation.
+
+    Includes identity_collisions when validation reports accent-fold conflicts.
+    """
     return await asyncio.to_thread(save_current_cast_list, update)
 
 
@@ -5766,6 +7182,9 @@ async def review_script_batch_resume():
 class BatchScriptTask(BaseModel):
     filename: str  # filename inside uploads/
     first_person_narrator: Optional[str] = None
+    # This book's choice for whole-bracket paragraphs (#2808); absent is narration.
+    bracket_roles: Optional[BracketRolesChoice] = Field(default=None, exclude_if=lambda value: value is None)
+    model_system: StrictBool = Field(default=False, exclude_if=lambda value: not value)
 
 class BatchScriptRequest(BaseModel):
     tasks: List[BatchScriptTask] = Field(max_length=MAX_SCRIPT_BATCH_ITEMS)
@@ -5819,6 +7238,37 @@ def _resolve_batch_output_path(output_path, policy, reserved_outputs):
         return candidate, "version"
     # policy == "replace" and the collision is disk-only (not reserved)
     return output_path, "backup"
+
+
+def get_batch_script_output(input_path, index, policy, reserved):
+    stem = secure_filename(Path(input_path).stem) or f"batch_{index + 1}"
+    base = os.path.join(SCRIPTS_DIR, stem + ".json")
+    output, action = _resolve_batch_output_path(base, policy, reserved)
+    if action != "skip":
+        validate_generation_output_path(input_path, output)
+    return {"output_path": output, "output_action": action, "safe_stem": Path(output).stem,
+            "collision_policy": "version" if base in reserved else policy}
+
+
+def get_batch_script_request_jobs(request, config):
+    """Preview the same ordered output reservations the dispatcher will recheck."""
+    cast_settings = resolve_cast_build_settings(request.cast_list_settings, config)
+    reserved = set()
+    jobs = []
+    for index, task in enumerate(request.tasks):
+        source = _resolve_batch_script_input(task.filename)
+        output = get_batch_script_output(source, index, request.collision_policy, reserved)
+        if output["output_action"] != "skip":
+            reserved.add(output["output_path"])
+        jobs.append({**output, "filename": task.filename, "input_path": source,
+                     "first_person_narrator": get_valid_narrator_name(task.first_person_narrator),
+                     **({MODEL_SYSTEM_KEY: True} if task.model_system else {}),
+                     **({"bracket_roles": roles} if (roles := get_bracket_roles(
+                         task.bracket_roles.model_dump() if task.bracket_roles is not None else None))
+                        else {}),
+                     "cast_list_settings": cast_settings, "strip_front_matter": request.strip_front_matter,
+                     "literal_source_preserving": request.literal_source_preserving})
+    return jobs
 
 
 def _resolve_batch_script_input(filename: str) -> str:
@@ -5894,8 +7344,12 @@ def _capture_and_validate_batch_script_source(job):
             f"characters ({', '.join(_unsafe_controls)}); canonical "
             "generation refuses them. Save the source as UTF-8 or CP1252 "
             "text without control characters and try again.")
-    text = fix_mojibake(get_normalized_source_newlines(decoded))
-    text, normalization_count = normalize_known_source_corruptions(text)
+    text = get_normalized_source_newlines(decoded)
+    if "strip_front_matter" in job:
+        text, _, preprocessing = get_prepared_generation_text(text, job["strip_front_matter"])
+        normalization_count = preprocessing["source_normalizations"]
+    else:
+        text, normalization_count = normalize_known_source_corruptions(fix_mojibake(text))
     narrator = job.get("first_person_narrator")
     if narrator and not is_narrator_attested(narrator, text):
         raise ValueError(
@@ -5932,15 +7386,20 @@ def get_batch_script_source_identity(path):
     return _batch_source_identity_from_proof(proof)
 
 
+def _get_validated_batch_source_capture(job):
+    """Keep the raw content identity paired with the text it validated."""
+    from docx_publication import get_docx_group_names
+    cached = job.get("prepared_source")
+    if (cached and get_docx_group_names(job['input_path']) is None
+            and get_batch_script_source_identity(job["input_path"]) == cached["identity"]):
+        return cached["text"], cached["normalizations"], cached["identity"]
+    return _capture_and_validate_batch_script_source(job)
+
+
 def get_validated_batch_script_source(job):
     """Reuse this request's validated source only while file identity matches."""
-    from docx_publication import get_docx_group_names
-    if get_docx_group_names(job['input_path']) is not None:
-        return _read_and_validate_batch_script_source(job)
-    cached = job.get("prepared_source")
-    if cached and get_batch_script_source_identity(job["input_path"]) == cached["identity"]:
-        return cached["text"], cached["normalizations"]
-    return _read_and_validate_batch_script_source(job)
+    text, normalizations, _ = _get_validated_batch_source_capture(job)
+    return text, normalizations
 
 
 def get_batch_script_sizing_identity(text, settings, context_windows, context_length=0):
@@ -5955,59 +7414,95 @@ def get_batch_script_sizing_identity(text, settings, context_windows, context_le
         inputs["compact_prompts"] = [COMPACT_SYSTEM, COMPACT_USER_TEMPLATE]
     if settings.get("delivery_direction", "off") != "off":
         inputs["delivery_prompts"] = load_instruct_prompts(settings["delivery_direction"])
-    if is_three_pass_context_required(
-            settings.get("chunk_size", 0), settings.get("attribute_context_chars", 0),
+    chunk_size = settings.get("chunk_size", 0)
+    if ((chunk_size and len(text) > chunk_size) or is_three_pass_context_required(
+            chunk_size, settings.get("attribute_context_chars", 0),
             settings.get("attribute_target_chars", 0), settings.get("instruct_target_chars", 0),
-            settings.get("instruct_context_chars", 0)):
+            settings.get("instruct_context_chars", 0))):
         inputs["context_length"] = context_length
     return hashlib.sha256(json.dumps(inputs, sort_keys=True, ensure_ascii=False,
                                     allow_nan=False).encode("utf-8")).hexdigest()
 
 
-def get_cast_sizing_settings(settings, input_path, cast_settings=None):
+def get_script_sizing_settings(config):
+    """Size every pass with the prompts the worker selects from this config."""
+    from three_pass_generate import resolve_attribute_prompt
+    settings = resolve_three_pass_generation_settings(config)
+    # The worker's own resolver picks Pass 1 and Pass 3 (preset or delivery prompt).
+    params = get_three_pass_run_params(config, {}, generation_settings=settings)
+    prompts = {field: getattr(params, field) for field in (
+        'segment_system_prompt', 'segment_user_prompt_template',
+        'instruct_system_prompt', 'instruct_user_prompt_template')}
+    variant, texts = resolve_attribute_prompt(config)
+    return {**settings, **{field: value for field, value in prompts.items() if value},
+            'attribute_prompt_variant': variant,
+            **({'attribute_prompt_texts': texts} if texts else {}),
+            **({'speaker_traits': True} if is_speaker_traits_prompt(texts) else {})}
+
+
+def get_cast_sizing_settings(settings, cast_path, cast_settings=None):
     """Bind discovery controls and known alias evidence to preflight identity."""
     if cast_settings is not None:
         settings = {key: value for key, value in settings.items() if key not in ("cast_aliases", "cast_discovery_settings")}
         if cast_settings["incremental"]:
             settings.update(cast_aliases=True, cast_discovery_settings=cast_settings)
-    if not settings.get("cast_aliases"):
+    if not cast_path:
+        if settings.get("cast_aliases"):
+            raise ValueError("Alias-aware sizing requires a source-bound cast path")
         return settings
-    if not input_path:
-        raise ValueError("Alias-aware sizing requires a source path")
-    path = get_existing_cast_list(input_path)
-    if not path:
+    if not os.path.isfile(cast_path):
         return settings  # Discovery has not happened yet; runtime sizes the actual roster.
     from three_pass_generate import load_cast
-    cast = load_cast(path)
-    return {**settings, "cast": {key: cast[key] for key in ("names", "alias_groups", "sha256")}}
+    cast = load_cast(cast_path)
+    return {**settings, "cast": {key: cast[key] for key in ("names", "alias_groups", "alias_to_name", "sha256")}}
 
 
-def get_batch_script_source_preflight(job, text, settings, context, context_windows):
-    """Reuse this request's sizing summary only while its inputs still match."""
+def get_batch_script_sizing(job, text, settings, context, context_windows, cast_path):
+    """Return the report and the identity of the exact snapshot used to size it."""
     if job.get("literal_source_preserving"):
         settings = {**settings, "literal_source_preserving": True}
-    settings = get_cast_sizing_settings(settings, job.get("input_path"), job.get("cast_list_settings"))
+    if job.get("first_person_narrator"):
+        settings = {**settings, "first_person_narrator": job["first_person_narrator"]}
+    if is_model_system_allowed(job):
+        settings = {**settings, MODEL_SYSTEM_KEY: True}
+    if job.get("bracket_roles"):
+        settings = {**settings, "bracket_roles": job["bracket_roles"]}
+    settings = get_cast_sizing_settings(settings, cast_path, job.get("cast_list_settings"))
+    checkpoint = None
+    digest = None
+    if job.get("output_path"):
+        plan, checkpoint, digest = get_output_source_cut_plan(job["output_path"], text, True)
+        settings = {**settings, "relocate_source_cuts": plan}
+    identity = get_batch_script_sizing_identity(text, settings, context_windows, context)
+    if digest is not None:
+        identity = (identity, job["output_path"], digest)
     receipt = (job.get("prepared_source") or {}).get("preflight")
-    if receipt and receipt["identity"] == get_batch_script_sizing_identity(
-            text, settings, context_windows, context):
-        return get_three_pass_preflight_capacity(receipt["report"], context, 1)
-    return build_three_pass_request_preflight(
-        text, settings, context, 1, context_windows=context_windows)
+    if receipt and receipt["identity"] == identity:
+        return get_three_pass_preflight_capacity(receipt["report"], context, 1), identity
+    report = build_three_pass_request_preflight(
+        text, settings, context, 1, context_windows=context_windows,
+        **({"check_source_cuts": True, "interrupted_checkpoint": checkpoint} if job.get("output_path") else {}))
+    return report, identity
 
 
-def build_batch_script_preflight(jobs):
+def get_batch_script_source_preflight(job, text, settings, context, context_windows, cast_path):
+    report, _ = get_batch_script_sizing(job, text, settings, context, context_windows, cast_path)
+    return report
+
+
+def build_batch_script_preflight(jobs, *, config=None):
     """Build the shared read-only sizing report used by the UI and dispatcher."""
-    config = load_app_config(CONFIG_PATH)
+    config = load_app_config(CONFIG_PATH) if config is None else config
     planned = get_planned_request_context(config)
     parallel, context = planned["parallel"], planned["context"]
     generation = config.get("generation") or {}
-    settings = resolve_three_pass_generation_settings(config)
+    settings = get_script_sizing_settings(config)
     context_windows = generation.get("context_rescue_windows")
     books = []
     for job in jobs:
-        text, normalization_count = get_validated_batch_script_source(job)
+        text, normalization_count, identity = _get_validated_batch_source_capture(job)
         report = get_batch_script_source_preflight(
-            job, text, settings, context, context_windows)
+            job, text, settings, context, context_windows, get_cast_list_path_for_digest(identity[0], DATA_DIR))
         unicode_report = audit_unicode_text(text)
         books.append({
             "filename": job["filename"],
@@ -6041,12 +7536,6 @@ def build_batch_script_preflight(jobs):
             "chunk_size": settings["chunk_size"]}
 
 
-# Above this share of chunks with no quote mark at all, a book does not mark
-# its dialogue with quotes. The worst quote-marked PDNC novel (Mansfield Park)
-# is 0.15; a book with em-dash dialogue is 1.0.
-UNQUOTED_BOOK_THRESHOLD = 0.5
-
-
 def get_three_pass_admission_context(config, settings):
     """One guarded capacity probe for a preparation/admission snapshot."""
     if not is_three_pass_context_required(
@@ -6075,7 +7564,7 @@ def three_pass_refusal(jobs, *, config=None, settings=None, admission=None):
     read runtime context for larger requests, then check output ceilings
     and quote coverage against the configured settings and source text."""
     config = load_app_config(CONFIG_PATH) if config is None else config
-    settings = resolve_three_pass_generation_settings(config) if settings is None else settings
+    settings = get_script_sizing_settings(config) if settings is None else settings
     context_windows = (config.get("generation") or {}).get("context_rescue_windows")
     context, refusal = (get_three_pass_admission_context(config, settings)
                         if admission is None else admission)
@@ -6083,9 +7572,10 @@ def three_pass_refusal(jobs, *, config=None, settings=None, admission=None):
         return refusal
     reports = []
     for job in jobs:
-        text, _ = get_validated_batch_script_source(job)
-        reports.append((job["filename"], get_batch_script_source_preflight(
-            job, text, settings, context, context_windows)))
+        text, _, identity = _get_validated_batch_source_capture(job)
+        report = get_batch_script_source_preflight(
+            job, text, settings, context, context_windows, get_cast_list_path_for_digest(identity[0], DATA_DIR))
+        reports.append((job["filename"], report))
     return (output_ceiling_refusal(settings, reports)
             or unquoted_book_refusal(settings, reports))
 
@@ -6098,11 +7588,9 @@ def unquoted_book_refusal(settings, reports):
         return None
     for name, report in reports:
         seg = report["segmentation"]
-        if seg["chunks"] and seg["chunks_without_quote_marks"] / seg["chunks"] > UNQUOTED_BOOK_THRESHOLD:
-            return (f"Dialogue detection is set to \"Quote marks only\", but "
-                    f"{seg['chunks_without_quote_marks']} of {seg['chunks']} pieces of {name} "
-                    "contain no quote marks - this book does not seem to mark its dialogue "
-                    "with quotes. Switch Dialogue detection to Auto (or Model only) for it.")
+        refusal = get_quote_coverage_refusal(seg.get("quote_coverage", seg), name)
+        if refusal:
+            return refusal
     return None
 
 
@@ -6124,8 +7612,8 @@ def output_ceiling_refusal(settings, reports):
             f"Set it to {suggested} or below, or raise the profile Output ceiling / Baseline Response Tokens.")
 
 
-def _get_batch_script_workers(jobs):
-    report = build_batch_script_preflight(jobs)
+def _get_batch_script_workers(jobs, *, config=None):
+    report = build_batch_script_preflight(jobs, config=config)
     return report["workers"], report["worst_request_tokens"], report["context_length"]
 
 
@@ -6133,20 +7621,13 @@ def _get_batch_script_workers(jobs):
 async def generate_script_batch_preflight(request: BatchScriptRequest):
     if not request.tasks:
         raise HTTPException(status_code=400, detail="No files provided.")
+    def preflight():
+        config = load_app_config(CONFIG_PATH)
+        jobs = get_batch_script_request_jobs(request, config)
+        return build_batch_script_preflight(
+            [job for job in jobs if job["output_action"] != "skip"], config=config)
     try:
-        jobs = [{"filename": task.filename,
-                 "input_path": _resolve_batch_script_input(task.filename),
-                 "first_person_narrator": get_valid_narrator_name(
-                     task.first_person_narrator)}
-                for task in request.tasks]
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    # Same read-only domain boundary as batch/start: confined/group
-    # capture refusals (hardlink, missing companion, changed source)
-    # are 400, never 500. Cancellation and genuine programmer
-    # exceptions propagate unchanged.
-    try:
-        return await asyncio.to_thread(build_batch_script_preflight, jobs)
+        return await asyncio.to_thread(preflight)
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -6173,12 +7654,8 @@ def ensure_batch_script_output(job, state):
                 yield "skipped"
                 return
             if resolved == candidate:
-                if action == "backup":
-                    backup = backup_file_with_timestamp(candidate)
-                    state["logs"].append(
-                        f"[{job['index'] + 1}] Backed up existing script as "
-                        f"'{os.path.basename(backup)}'.")
-                yield {**job, "output_path": candidate,
+                validate_generation_output_path(job["input_path"], candidate)
+                yield {**job, "output_path": candidate, "backup_output": action == "backup",
                        "safe_stem": os.path.splitext(os.path.basename(candidate))[0]}
                 return
         # Acquire the new name's own lock before trusting its availability.
@@ -6223,6 +7700,51 @@ def _run_batch_script_job(job, state, log_path, total):
         raise
 
 
+def ensure_batch_dispatch_sizing(job, state, directory):
+    # The output claim can move to a new version after pool sizing. Reopen
+    # that output's checkpoint and the source before starting this worker.
+    config = load_app_config(CONFIG_PATH)
+    config_digest = get_batch_config_digest(config)
+    if config_digest != job.get("dispatch_config_sha256", config_digest):
+        raise ValueError("Batch generation settings changed after pool sizing. Run preflight again.")
+    settings = get_script_sizing_settings(config)
+    text, _, identity = _get_validated_batch_source_capture(job)
+    # The library can replace a cast while its book is running. Size and
+    # launch with one private copy selected by the validated raw source digest.
+    library_cast = get_cast_list_path_for_digest(identity[0], DATA_DIR)
+    cast_snapshot = Path(directory, "cast.json")
+    if os.path.isfile(library_cast):
+        shutil.copyfile(library_cast, cast_snapshot)
+    context = job["dispatch_context"]
+    report = get_batch_script_source_preflight(
+        job, text, settings, context, (config.get("generation") or {}).get("context_rescue_windows"), cast_snapshot)
+    reports = [(job["filename"], report)]
+    refusal = output_ceiling_refusal(settings, reports) or unquoted_book_refusal(settings, reports)
+    if refusal:
+        raise ValueError(refusal)
+    if state["workers"] > 1 and report["worst_predicted_tokens"] * state["workers"] > context:
+        raise ValueError("The batch request no longer fits its selected context slot. Run preflight again.")
+    return identity[0], str(cast_snapshot) if cast_snapshot.is_file() else None, config_digest
+
+
+@contextlib.contextmanager
+def ensure_batch_dispatch_source(job, state):
+    """Give the child a private copy of the very bytes sized for this output."""
+    from script_selection_binding import _read_source_snapshot
+    with tempfile.TemporaryDirectory(prefix="batch-source-") as created:
+        # The temp root can be a user's alias. Hand the child the real path of
+        # the directory created here, which its plain-path checks accept.
+        directory = os.path.realpath(created)
+        expected, cast, config_digest = ensure_batch_dispatch_sizing(job, state, directory)
+        digest, raw = _read_source_snapshot(job["input_path"], include_bytes=True)
+        if digest != expected:
+            raise ValueError("Batch source changed after sizing. Run preflight again.")
+        path = Path(directory, "source.txt")
+        path.write_bytes(raw)
+        del raw
+        yield str(path), digest, cast, config_digest
+
+
 def _run_claimed_batch_script_job(job, state, log_path, total):
     index = job["index"]
     if state.get("cancel"):
@@ -6233,11 +7755,19 @@ def _run_claimed_batch_script_job(job, state, log_path, total):
     env = os.environ.copy()
     if state.get("run_id"):
         env["ALEXANDRIA_RUN_ID"] = state["run_id"]
-    if job.get("build_cast_list") and not get_existing_cast_list(job["input_path"]):
+    with ensure_batch_dispatch_source(job, state) as (source, digest, cast, config_digest):
+        _run_batch_script_from_snapshot(job, state, log_path, env, source, digest, cast, config_digest)
+
+
+def _run_batch_script_from_snapshot(job, state, log_path, env, source, digest, cast, config_digest):
+    from script_selection_binding import require_unchanged_source
+    index = job["index"]
+    if job.get("build_cast_list") and cast is None:
         cast_command = build_cast_list_command(
-            job["input_path"], get_cast_list_path(job["input_path"], DATA_DIR),
+            source, get_cast_list_path_for_digest(digest, DATA_DIR),
             job.get("cast_list_settings") or resolve_cast_build_settings(),
             job.get("strip_front_matter", True))
+        cast_command.extend(["--source-name", job["filename"], "--batch-config-sha256", config_digest])
         cast_rc, _ = _stream_subprocess_to_logs(
             cast_command, BASE_DIR, state, log_prefix=f"[{index + 1}] ",
             log_file=log_path, env=env)
@@ -6249,15 +7779,30 @@ def _run_claimed_batch_script_job(job, state, log_path, total):
             state["logs"].append(f"[{index + 1}] Cast list failed (exit {cast_rc}); "
                                  f"not generating {job['filename']} without it.")
             return
+        # Discovery changed the roster. Recheck the selected checkpoint and
+        # reject a different upload before using this cast or backing up output.
+        current_digest, cast, config_digest = ensure_batch_dispatch_sizing(job, state, Path(source).parent)
+        if current_digest != digest:
+            raise ValueError("Batch source changed during cast discovery. Run preflight again.")
+        if cast is None:
+            raise ValueError("Cast discovery completed without a saved cast list.")
+        require_unchanged_source(job["input_path"], digest)
     command = build_generate_script_command(
         job["input_path"], output_path=job["output_path"],
         strip_front_matter=job.get("strip_front_matter", True),
         first_person_narrator=job.get("first_person_narrator"),
-        reasoning_effort=get_active_reasoning_effort(),
-        cast_file=get_existing_cast_list(job["input_path"]),
+        cast_file=cast,
         cast_aliases=(job.get("cast_list_settings") or {}).get("incremental"),
         **({"literal_source_preserving": True} if job.get("literal_source_preserving") else {}),
+        bracket_roles=job.get("bracket_roles"),
+        model_system=is_model_system_allowed(job),
     )
+    command.extend(["--batch-source-snapshot", source, digest,
+                    "--batch-config-sha256", config_digest])
+    if job.get("backup_output"):
+        # The child backs up the saved script only when it publishes the
+        # replacement, so a refused or failed run leaves no extra copy.
+        command.append("--batch-backup-output")
     rc, _ = _stream_subprocess_to_logs(
         command, BASE_DIR, state, log_prefix=f"[{index + 1}] ",
         log_file=log_path, env=env)
@@ -6276,18 +7821,9 @@ def get_prepared_batch_script_jobs(request):
     if not request.tasks:
         raise HTTPException(status_code=400, detail="No files provided.")
     try:
-        narrators = [get_valid_narrator_name(task.first_person_narrator)
-                     for task in request.tasks]
-        jobs = [{"filename": task.filename,
-                 "input_path": _resolve_batch_script_input(task.filename),
-                 "first_person_narrator": narrator}
-                for task, narrator in zip(request.tasks, narrators)]
-        if getattr(request, "literal_source_preserving", False):
-            jobs = [{**job, "literal_source_preserving": True} for job in jobs]
         config = load_app_config(CONFIG_PATH)
-        cast_settings = resolve_cast_build_settings(getattr(request, "cast_list_settings", None), config)
-        jobs = [{**job, "cast_list_settings": cast_settings} for job in jobs]
-        settings = resolve_three_pass_generation_settings(config)
+        jobs = get_batch_script_request_jobs(request, config)
+        settings = get_script_sizing_settings(config)
         if getattr(request, "literal_source_preserving", False):
             settings["literal_source_preserving"] = True
         context_windows = (config.get("generation") or {}).get("context_rescue_windows")
@@ -6297,6 +7833,9 @@ def get_prepared_batch_script_jobs(request):
             raise ValueError(refusal)
         prepared = []
         for job in jobs:
+            if job["output_action"] == "skip":
+                prepared.append(job)
+                continue
             # The cached text and its identity come from the one
             # captured record; the recheck below compares the CURRENT
             # digest-only identity against THAT captured identity, so
@@ -6305,16 +7844,17 @@ def get_prepared_batch_script_jobs(request):
             text, normalizations, identity = _capture_and_validate_batch_script_source(job)
             if get_batch_script_source_identity(job["input_path"]) != identity:
                 raise ValueError(f"Source changed while preparing: {job['filename']}")
-            book_settings = get_cast_sizing_settings(settings, job["input_path"], job.get("cast_list_settings"))
-            sizing_identity = get_batch_script_sizing_identity(text, book_settings, context_windows, context)
-            report = build_three_pass_request_preflight(
-                text, book_settings, context, 1, context_windows=context_windows)
-            prepared.append({**job, "prepared_source": {
-                "identity": identity, "text": text, "normalizations": normalizations,
-                "preflight": {
-                    "identity": sizing_identity,
-                    "report": {key: value for key, value in report.items() if key != "requests"}}}})
-        refusal = three_pass_refusal(prepared, config=config, settings=settings, admission=admission)
+            cached = {"identity": identity, "text": text, "normalizations": normalizations}
+            if not context and settings["chunk_size"] and len(text) > settings["chunk_size"]:
+                context = get_planned_request_context(config)["context"]
+            report, sizing_identity = get_batch_script_sizing(
+                job, text, settings, context, context_windows, get_cast_list_path_for_digest(identity[0], DATA_DIR))
+            cached["preflight"] = {
+                "identity": sizing_identity,
+                "report": {key: value for key, value in report.items() if key != "requests"}}
+            prepared.append({**job, "prepared_source": cached})
+        refusal = three_pass_refusal([job for job in prepared if job["output_action"] != "skip"],
+                                     config=config, settings=settings, admission=(context, None))
     except (OSError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if refusal:
@@ -6352,17 +7892,13 @@ async def generate_script_batch_start(request: BatchScriptRequest, background_ta
                 break
             try:
                 input_path = _resolve_batch_script_input(task.filename)
-            except ValueError as exc:
+                output = get_batch_script_output(input_path, i, request.collision_policy, reserved_outputs)
+            except (OSError, ValueError) as exc:
                 state["logs"].append(f"[{i+1}/{len(request.tasks)}] Skipping — {exc}")
                 state["tasks"][i]["status"] = "failed"
                 continue
 
-            stem = os.path.splitext(os.path.basename(input_path))[0]
-            safe_stem = secure_filename(stem) or f"batch_{i+1}"
-            output_path = os.path.join(SCRIPTS_DIR, f"{safe_stem}.json")
-            was_reserved = output_path in reserved_outputs
-            output_path, action = _resolve_batch_output_path(
-                output_path, request.collision_policy, reserved_outputs)
+            output_path, safe_stem, action = output["output_path"], output["safe_stem"], output["output_action"]
             if action == "skip":
                 state["logs"].append(
                     f"[{i+1}] Skipping — saved script '{safe_stem}' already exists. "
@@ -6373,13 +7909,10 @@ async def generate_script_batch_start(request: BatchScriptRequest, background_ta
                 # checkpoints that do not exist.
                 state["tasks"][i]["status"] = "skipped"
                 continue
-            if action == "version":
-                if was_reserved and request.collision_policy == "replace":
-                    state["logs"].append(
-                        f"[{i+1}] '{safe_stem}.json' collides with an output already "
-                        "produced by this batch — writing "
-                        f"'{os.path.basename(output_path)}' instead of replacing.")
-                safe_stem = os.path.splitext(os.path.basename(output_path))[0]
+            if action == "version" and request.collision_policy == "replace":
+                state["logs"].append(
+                    f"[{i+1}] '{task.filename}' shares an output with another book in this batch — "
+                    f"writing '{os.path.basename(output_path)}' instead of replacing.")
 
             reserved_outputs.add(output_path)
             jobs.append({"index": i, "filename": task.filename, "input_path": input_path,
@@ -6389,8 +7922,11 @@ async def generate_script_batch_start(request: BatchScriptRequest, background_ta
                          "cast_list_settings": prepared_jobs[i]["cast_list_settings"],
                          **({"literal_source_preserving": True} if getattr(request, "literal_source_preserving", False) else {}),
                          "first_person_narrator": prepared_jobs[i]["first_person_narrator"],
-                         "prepared_source": prepared_jobs[i]["prepared_source"],
-                         "collision_policy": "version" if was_reserved else request.collision_policy})
+                         **({MODEL_SYSTEM_KEY: True} if prepared_jobs[i].get(MODEL_SYSTEM_KEY) else {}),
+                         **({"bracket_roles": prepared_jobs[i]["bracket_roles"]}
+                            if prepared_jobs[i].get("bracket_roles") else {}),
+                         "prepared_source": prepared_jobs[i].get("prepared_source"),
+                         "collision_policy": output["collision_policy"]})
 
         jobs = [{**job, "other_outputs": tuple(
                     path for path in reserved_outputs if path != job["output_path"])}
@@ -6403,12 +7939,14 @@ async def generate_script_batch_start(request: BatchScriptRequest, background_ta
                 llm.get("model_name", ""), config.get("llm_remote_ssh"), api_key=llm.get("api_key"),
                 authorization=get_effective_authorization(llm), llm_config=llm)
             state["logs"].append(f"Batch LM Studio preflight: {settings_message}")
-            workers, worst, context = _get_batch_script_workers(jobs)
+            workers, worst, context = _get_batch_script_workers(jobs, config=config)
+            config_digest = get_batch_config_digest(config)
             state["workers"] = workers
             state["logs"].append(
                 f"Batch preflight: workers={workers}, worst_request={worst}, context={context}")
             with ThreadPoolExecutor(max_workers=workers) as executor:
-                futures = [executor.submit(_run_batch_script_job, job, state, log_path,
+                dispatch = {"dispatch_context": context, "dispatch_config_sha256": config_digest}
+                futures = [executor.submit(_run_batch_script_job, {**job, **dispatch}, state, log_path,
                                            len(request.tasks)) for job in jobs]
                 for future in futures:
                     future.result()
@@ -6483,7 +8021,8 @@ def _read_annotated_script_comparison(*, expected_source_sha256=None):
         if not isinstance(entries, list):
             raise HTTPException(status_code=400, detail="Script is not a list of entries")
         binding = {} if expected_source_sha256 is None else {'expected_source_sha256': expected_source_sha256}
-        result = get_source_integrity(state, script_bytes, entries, comparison="annotated script", **binding)
+        result = get_source_integrity(state, script_bytes, entries, comparison="annotated script",
+                                     data_dir=DATA_DIR, **binding)
         return result
 
 

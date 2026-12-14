@@ -1,12 +1,15 @@
 from audio_generation_owner import AUDIO_GENERATION_CANCELLED, AudioGenerationCancelled
 from merge_integrity import get_source_integrity, is_source_integrity_admitted
 from pathlib import Path
+from review_startup import get_exception_evidence, get_path_free_text, get_safe_error, get_safe_file_name
+from validation_reporting import get_log_safe_value
 from review_report import get_review_report_info, apply_review_report_explanation
 from completed_review_receipt import get_review_progress_paths
 from book_state_transaction import (ensure_book_state, reuse_book_state,
     get_book_fault_response, get_book_operation_identity, get_book_operation_token)
 from chunk_status_journal import get_chunk_state_file_version, get_chunk_status_journal_path
 from task_ownership import ensure_startup_recovery
+from windows_subprocess_owner import WindowsOwnerCleanupError
 import asyncio
 import copy
 import hashlib
@@ -21,6 +24,8 @@ import threading
 import time
 import uuid
 import zipfile
+from bisect import bisect_right
+from functools import lru_cache
 from contextlib import contextmanager, ExitStack
 from typing import Annotated, Any, List, NamedTuple, Optional
 
@@ -57,6 +62,7 @@ from core import (
     _validate_voicelab_path,
     SCRIPTS_DIR,
     SCRIPT_PATH,
+    UPLOADS_DIR,
     _load_voicelab_config, _llm_summarize_report, _is_evidence_bound_summary,
     _save_upload_limited,
     _warn_corrupted_json,
@@ -73,15 +79,20 @@ from editor_poll_snapshot import EditorPollSnapshots, get_snapshot_digest
 from editor_review_facts import get_editor_review_facts
 from speech_verification_receipt import get_speech_verification_chunk_view
 from utils import safe_load_json, is_path_inside, is_windows_reserved_device_name
-from project import (CHAPTER_EXPORT_DIR, CHAPTER_TEMPLATE_FIELDS,
+from project import (GENERATION_INPUTS_CHANGED, CHAPTER_EXPORT_DIR, CHAPTER_TEMPLATE_FIELDS, NARRATOR_GENERATION_FIELDS,
                      DEFAULT_CHAPTER_TEMPLATE, get_chapter_export_rows, get_chapter_selection, get_index_selection,
-                     get_chunk_generation_requests, get_playback_pause_plan,
+                     get_chunk_generation_requests, get_playback_pause_plan, group_into_chunks,
                      get_playback_trim_plan, get_speaker)
 from runtime_estimate import get_book_runtime_estimate
 from routers.voices import get_script_speaker
-from tts import (voice_category, get_chunk_render_voice_selection, get_ensemble_member_names,
+from tts import (GeneratedAudioError, UnsupportedVoiceBackendError, get_tts_failure_classification,
+                 get_configured_narrator_spelling, get_voice_config_key, is_narrator_name,
+                 iter_dispatch_voice_names, voice_category, get_chunk_render_voice_selection, get_ensemble_member_names,
                  ExportCancelled, ensure_audio_export_active, get_pause_duration_ms)
-from timeline_anchors import resolve_timeline_anchors
+from timeline_anchors import TIMELINE_KEYS, get_style_timeline_index, resolve_timeline_anchors
+from delivery_clips import (DELIVERY_VIEW_FIELDS, get_delivery_clip_problems,
+                            get_delivery_clip_refused_lines, get_delivery_clip_views,
+                            get_orphaned_delivery_lines)
 import voice_drift
 
 
@@ -155,7 +166,7 @@ async def create_chunk_word_timing(index: int, request: WordTimingRequest):
                                  else 'Timing ready. ASR spans do not certify pronunciation.')
             return result
         except (ValueError, OSError, KeyError, TypeError) as error:
-            state['logs'].append('Timing failed: ' + str(error))
+            state['logs'].append('Timing failed: ' + get_safe_error(error))
             raise HTTPException(status_code=409, detail=str(error)) from error
     # Both the bounded ffmpeg decode and whisper.cpp --no-gpu provider are CPU
     # work. Keep the per-task lease and cancellation ownership through cleanup.
@@ -247,10 +258,10 @@ async def restore_take_snapshot(index: int, request: TakeRestoreRequest, backgro
                 state['status'] = 'cancelled'
                 state['logs'].append('Restoration cancelled. Selected line audio was preserved.')
             except Exception as error:
-                logger.exception('Saved take restoration failed')
+                logger.error("Saved take restoration failed: %s", get_exception_evidence(error))
                 state['status'] = 'failed'
                 state['error'] = str(error)
-                state['logs'].append('Restoration refused: ' + str(error))
+                state['logs'].append('Restoration refused: ' + get_path_free_text(error))
             finally:
                 state['running'] = False
 
@@ -333,7 +344,7 @@ async def recheck_chunk_speech(index: int, request: SpeechVerificationRequest):
             state['logs'].append('Speech check: '+result['receipt']['status']+'. Listening review is still needed.')
             return result
         except (ValueError,OSError,KeyError,TypeError,RuntimeError) as error:
-            state['logs'].append('Speech check failed: '+str(error))
+            state['logs'].append('Speech check failed: '+get_safe_error(error))
             raise HTTPException(status_code=409,detail=str(error)) from error
     return await run_claimed_task_worker('speech_verification',run,cpu_only=True)
 
@@ -549,27 +560,237 @@ async def get_chunks():
 def _ensure_chunk_listing():
     root=os.path.dirname(SCRIPT_PATH)
     with ensure_book_state(root):
-        chunks = _get_editor_chunk_views(_ensure_editor_chunks(),get_snapshot_digest(get_editor_book_identity(root)))
-    return chunks
+        chunks = _ensure_editor_chunks()
+        view = _capture_editor_view(chunks, get_snapshot_digest(get_editor_book_identity(root)))
+    return view.cast.ensure_chunk_views(view.chunks)
+
+
+def _get_editor_delivery_voices(chunks):
+    try:
+        return resolve_timeline_anchors(project_manager.get_voice_config_for_update(), chunks)
+    except (ValueError, OSError, RecursionError):
+        # Voice data is optional for editing a line.
+        return {}
+
+
+def _get_editor_delivery_clip_views(chunks):
+    """Per-row delivery clip fields; empty for a book without delivery data."""
+    try:
+        return get_delivery_clip_views(project_manager.get_voice_config_for_update(), chunks)
+    except (ValueError, OSError, RecursionError):
+        # Voice data is optional for editing a line.
+        return {}
+
+
+def _get_editor_delivery_clip_orphans(chunks):
+    """{voice: count} of clip assignments whose line is gone; never silent."""
+    try:
+        return get_orphaned_delivery_lines(project_manager.get_voice_config_for_update(), chunks)
+    except (ValueError, OSError, RecursionError):
+        # Voice data is optional for reviewing lines.
+        return {}
+
+
+def _is_clone_delivery(voices, chunk, index):
+    if not voices:
+        return False
+    try:
+        name, effective, _ = get_chunk_render_voice_selection(voices, chunk.get('speaker'), chunk, index)
+        return voice_category(effective.get(name)) == 'clone'
+    except (ValueError, TypeError, AttributeError, RecursionError):
+        # An unusable saved alias or timeline cannot identify a clone.
+        return False
+
+
+def _get_delivery_boundaries(entry):
+    boundaries = set()
+    if isinstance(entry, dict):
+        for key in TIMELINE_KEYS:
+            points = entry.get(key)
+            if not isinstance(points, list):
+                continue
+            for point in points:
+                if isinstance(point, dict):
+                    try:
+                        boundaries.add(get_style_timeline_index(point))
+                    except ValueError:
+                        # The dispatcher rejects a reached invalid index at every position.
+                        continue
+    return boundaries
+
+
+def _get_delivery_window(voices, speaker, index, by_name, narrator_boundaries):
+    """The active path cannot change until a reached entry crosses a timeline point."""
+    name = get_voice_config_key(speaker, voices)
+    try:
+        path = iter_dispatch_voice_names(voices, name, index)
+        uses_narrator = any(is_narrator_name(key) for key, _ in path)
+    except (ValueError, TypeError, AttributeError, RecursionError):
+        # Malformed paths still go through the authoritative selector below.
+        uses_narrator = True
+    if uses_narrator:
+        # A narrator can redirect to a focus voice, a sibling alias, or a whole
+        # version entry that carries its own timeline.
+        points = narrator_boundaries
+    else:
+        points = sorted(set().union(*(by_name.get(key, ()) for key, _ in path)))
+    offset = bisect_right(points, index)
+    return (points[offset - 1] if offset else -1,
+            points[offset] if offset < len(points) else float('inf'), uses_narrator)
+
+
+class _EditorDeliveryCast:
+    """A detached, ordered cast and a bounded memo of its last completed view."""
+
+    def __init__(self, voices):
+        self.voices = voices
+        narrator = voices.get(get_configured_narrator_spelling(voices))
+        narrator = narrator if isinstance(narrator, dict) else {}
+        self.dynamic_narrator = narrator.get('narrator_strategy') not in (None, 'global')
+        self.by_name = {name: _get_delivery_boundaries(entry) for name, entry in voices.items()}
+        all_points = set().union(*self.by_name.values())
+        versions = narrator.get('versions')
+        if isinstance(versions, dict):
+            for entry in versions.values():
+                all_points.update(_get_delivery_boundaries(entry))
+        self.narrator_boundaries = sorted(all_points)
+        self.answers = {}
+
+    def ensure_chunk_views(self, chunks):
+        prior_answers = self.answers
+        answers = {}
+        windows = {}
+        views = []
+        for index, chunk in enumerate(chunks):
+            speaker = chunk.get('speaker')
+            if isinstance(speaker, str):
+                window = windows.get(speaker)
+                if window is None or index >= window[1]:
+                    window = windows[speaker] = _get_delivery_window(
+                        self.voices, speaker, index, self.by_name, self.narrator_boundaries)
+                key = (speaker, window[0])
+                if window[2] and self.dynamic_narrator:
+                    context = tuple(map(chunk.get, NARRATOR_GENERATION_FIELDS))
+                    if any(value is not None and not isinstance(value, str) for value in context):
+                        context = json.dumps(context, separators=(',', ':'))
+                    key += (context,)
+                if key not in answers:
+                    answers[key] = (prior_answers[key] if key in prior_answers else
+                                    _is_clone_delivery(self.voices, chunk, index))
+                if answers[key]:
+                    chunk = {**chunk, 'clone_ignores_delivery': True}
+            views.append(chunk)
+        # Concurrent readers share only complete answers for this exact cast.
+        self.answers = answers
+        return views
+
+
+@lru_cache(maxsize=1)
+def _get_script_html_choices(path, version):
+    """Index flagged occurrences once per script revision, not on every poll."""
+    script = safe_load_json(path, [])
+    if not any(isinstance(row, dict) and row.get("html_choice") for row in script):
+        return {}
+    if not all(isinstance(row, dict) for row in script):
+        return {}
+    # Grouping strips angle brackets and can verbalize symbols. Reuse its
+    # source indices instead of guessing how the Editor text was spelled.
+    choices = {}
+    for group in group_into_chunks(script, include_source_indices=True):
+        indices = group["source_entry_indices"]
+        text = group["text"]
+        entry = script[indices[0]] if len(indices) == 1 else {}
+        choice = entry.get("html_choice")
+        flag = None
+        if (isinstance(choice, dict) and choice.get("model") in ("html", "story")
+                and choice.get("role") in ("system", "speech")):
+            flag = {"model": choice["model"], "role": choice["role"]}
+            if choice.get("origin") in ("model", "marks", "paste"):
+                flag["origin"] = choice["origin"]
+            if choice["model"] == "story" and isinstance(entry.get("speaker"), str):
+                flag["speaker"] = entry["speaker"]
+        choices.setdefault(text, []).append(flag)
+    return {text: flags for text, flags in choices.items() if any(flags)}
+
+
+def _get_editor_html_choices(chunks):
+    # Project grouping keeps short tag lines separate. Never switch the
+    # speaker of surrounding prose or guess which duplicate was deleted.
+    try:
+        version = get_chunk_state_file_version(SCRIPT_PATH)
+    except ValueError:
+        return {}
+    choices = _get_script_html_choices(SCRIPT_PATH, version) if version else {}
+    if not choices:
+        return {}
+    positions = {}
+    for index, chunk in enumerate(chunks):
+        text = chunk.get("text")
+        if isinstance(text, str) and text in choices:
+            positions.setdefault(text, []).append(index)
+    return {index: flag for text, flags in choices.items() if len(positions.get(text, ())) == len(flags)
+            for index, flag in zip(positions[text], flags, strict=True) if flag}
 
 
 def _get_editor_chunk_views(chunks, book_token):
-    views = [get_speech_verification_chunk_view(chunk,book_token,project_manager.get_chunk_audio_path)
-             for chunk in chunks]
-    for view in views:
+    views = []
+    choices = _get_editor_html_choices(chunks)
+    for index, chunk in enumerate(chunks):
+        view = get_speech_verification_chunk_view(chunk, book_token, project_manager.get_chunk_audio_path)
+        view.pop('html_choice', None)
+        if index in choices:
+            view['html_choice'] = dict(choices[index])
         view.pop('_retained_take', None)
+        view.pop('clone_ignores_delivery', None)
+        for field in DELIVERY_VIEW_FIELDS:
+            view.pop(field, None)
+        views.append(view)
     return views
+
+
+class _CapturedEditorView(NamedTuple):
+    chunks: list
+    cast: _EditorDeliveryCast
+    polls: EditorPollSnapshots
+
+
+_editor_book_token = None
+_editor_poll_snapshots = EditorPollSnapshots()
+_editor_delivery_cast = (None, None)
+
+
+def _capture_editor_view(chunks, book_token):
+    """Caller holds the book lock. Bind history and cast before releasing it."""
+    global _editor_book_token, _editor_poll_snapshots, _editor_delivery_cast
+    views = _get_editor_chunk_views(chunks, book_token)
+    for index, fields in _get_editor_delivery_clip_views(chunks).items():
+        views[index] = {**views[index], **fields}
+    voices = _get_editor_delivery_voices(chunks)
+    if book_token != _editor_book_token:
+        _editor_book_token = book_token
+        _editor_poll_snapshots = EditorPollSnapshots()
+        _editor_delivery_cast = (None, None)
+    # The order of matching narrator versions affects the selected voice.
+    digest = hashlib.sha256(json.dumps(voices, separators=(',', ':')).encode()).digest()
+    if digest != _editor_delivery_cast[0]:
+        _editor_delivery_cast = (digest, _EditorDeliveryCast(voices))
+    return _CapturedEditorView(views, _editor_delivery_cast[1], _editor_poll_snapshots)
 
 
 def _ensure_editor_selection():
     """Refuse operations against retained chunks from an older selection."""
+    from script_selection_binding import (
+        MalformedSelectionState, SELECTION_STATE_RESTORE_ADVICE, require_published_selection)
+
     try:
-        from script_selection_binding import require_published_selection
         require_published_selection(os.path.dirname(SCRIPT_PATH))
     except (ValueError, OSError, RecursionError) as error:
         fault = get_book_fault_response(error)
+        detail = fault.detail if fault else str(error)
+        if isinstance(error, MalformedSelectionState):
+            detail = f"{detail}. {SELECTION_STATE_RESTORE_ADVICE} before retrying."
         raise HTTPException(status_code=fault.status_code if fault else 409,
-                            detail=fault.detail if fault else str(error)) from error
+                            detail=detail) from error
 
 
 CHUNK_SNAPSHOT_CONFLICT_DETAIL = (
@@ -742,9 +963,6 @@ def get_chunk_audio_durations(chunks):
     return durations, unreadable
 
 
-_editor_poll_snapshots = EditorPollSnapshots()
-
-
 @router.get("/api/chunks/status")
 async def get_chunk_status_snapshot(revision: Annotated[Optional[str], Query(max_length=64)] = None):
     return await asyncio.to_thread(_ensure_chunk_status_snapshot, revision)
@@ -755,8 +973,9 @@ def _ensure_chunk_status_snapshot(revision):
     with ensure_book_state(root):
         chunks = _ensure_editor_chunks()
         identity = get_editor_book_identity(root)
-        chunks = _get_editor_chunk_views(chunks,get_snapshot_digest(identity))
-        return _editor_poll_snapshots.ensure_snapshot(chunks, identity, revision)
+        view = _capture_editor_view(chunks, get_snapshot_digest(identity))
+    chunks = view.cast.ensure_chunk_views(view.chunks)
+    return view.polls.ensure_snapshot(chunks, identity, revision)
 
 
 def get_editor_book_identity(root):
@@ -776,18 +995,21 @@ def _get_editor_quality_sync(expected_book_token):
         identity = get_editor_book_identity(root)
         if get_snapshot_digest(identity) != expected_book_token:
             raise HTTPException(status_code=409, detail="The selected book changed. Refresh Editor before reviewing its lines.")
-        chunks = _get_editor_chunk_views(_ensure_editor_chunks(),expected_book_token)
-        snapshot = _editor_poll_snapshots.ensure_snapshot(chunks, identity, None)
+        view = _capture_editor_view(_ensure_editor_chunks(), expected_book_token)
         outlier_error = None
         try:
             voices = get_outlier_voice_config(project_manager.root_dir)
         except OutlierCheckError as exc:
             voices = None
             outlier_error = str(exc)
-        return {'book_token': snapshot['book_token'], 'revision': snapshot['revision'],
-                'outlier_labels': OUTLIER_LABELS, 'outlier_error': outlier_error,
-                'rows': get_editor_review_facts(chunks, project_manager.get_chunk_audio_path,expected_book_token,
-                    voice_config=voices)}
+        rows = get_editor_review_facts(view.chunks, project_manager.get_chunk_audio_path,
+                                      expected_book_token, voice_config=voices)
+        delivery_clip_orphans = _get_editor_delivery_clip_orphans(view.chunks)
+    chunks = view.cast.ensure_chunk_views(view.chunks)
+    snapshot = view.polls.ensure_snapshot(chunks, identity, None)
+    return {'book_token': snapshot['book_token'], 'revision': snapshot['revision'],
+            'outlier_labels': OUTLIER_LABELS, 'outlier_error': outlier_error, 'rows': rows,
+            'delivery_clip_orphans': delivery_clip_orphans}
 
 
 _DELETED_CHUNK_UNDO_TTL_SECONDS = 1800
@@ -823,6 +1045,7 @@ def check_chunk_identity(index, expected_book_token=None, expected_uid=None):
         chunks = project_manager.load_chunks()
         if not (0 <= index < len(chunks)) or chunks[index].get("uid") != expected_uid:
             raise HTTPException(status_code=409, detail="Editor row changed; reload before saving")
+        return chunks
 
 
 @contextmanager
@@ -858,13 +1081,43 @@ def ensure_audio_generation_requests(indices, expected_book_token=None, expected
                 raise HTTPException(status_code=422, detail="Provide one UID per selected index")
             if any(chunks[index].get("uid") != uid for index, uid in zip(indices, expected_uids)):
                 raise HTTPException(status_code=409, detail="Editor row changed; reload before rendering")
+        _refuse_unusable_delivery_clips(chunks, selected)
         return selected, get_chunk_generation_requests(chunks, selected)
+
+
+def _refuse_unusable_delivery_clips(chunks, selected, voices=None):
+    """Refuse, by line, assigned delivery clips generation could not use (Rule 8).
+
+    A caller that already loaded the voice config passes it as ``voices``.
+    """
+    if voices is None:
+        try:
+            voices = project_manager.get_voice_config_for_update()
+        except (ValueError, OSError):
+            # Unreadable voices fail every line at generation, as before.
+            return
+    problems = get_delivery_clip_problems(voices, chunks, selected)
+    if problems:
+        lines = get_delivery_clip_refused_lines(problems)
+        raise AppError(409, f"Delivery clips cannot be used on {lines}. "
+                            "Fix the clip or clear these assignments, then generate again.",
+                       key="error.generation.delivery_clips_unusable", values={"lines": lines},
+                       data={"delivery_problems": problems})
 
 
 def apply_chunk_update(index, updates, expected_book_token, expected_uid):
     with reuse_book_state(os.path.dirname(SCRIPT_PATH), timeout=0.25):
-        check_chunk_identity(index, expected_book_token, expected_uid)
-        return project_manager.update_chunk(index, updates)
+        chunks = check_chunk_identity(index, expected_book_token, expected_uid)
+        saved = project_manager.update_chunk(index, updates)
+        if saved and 'speaker' in updates:
+            voices = _get_editor_delivery_voices(chunks)
+            view = saved.copy()
+            if _is_clone_delivery(voices, saved, index):
+                view['clone_ignores_delivery'] = True
+            else:
+                view.pop('clone_ignores_delivery', None)
+            return view
+        return saved
 
 
 def apply_editor_gap(index, expected_book_token, expected_uid, expected_revision):
@@ -1024,7 +1277,7 @@ async def drift_check_endpoint(request: DriftCheckRequest, background_tasks: Bac
                 indices=indices, resolve_alias=project_manager._resolve_alias,
                 resolve_asset_path=_resolve_asset_path)
             if report["error"]:
-                state["logs"].append(f"NOT MEASURED: {report['error']}")
+                state["logs"].append(f"NOT MEASURED: {get_path_free_text(report['error'])}")
                 return
             flagged = voice_drift.apply_drift_results(
                 project_manager, report["results"], threshold, expected_chunks=chunks)
@@ -1033,10 +1286,10 @@ async def drift_check_endpoint(request: DriftCheckRequest, background_tasks: Bac
                 f"Checked {scored} chunk(s) at threshold {threshold}: {flagged} flagged.")
             for r in report["results"]:
                 if r["flagged"]:
-                    state["logs"].append(f"  Chunk {r['index']} drifted: {r['score']} vs {r['reference']}")
+                    state["logs"].append(f"  Chunk {r['index']} drifted: {r['score']} vs {get_safe_file_name(r['reference'])}")
         except Exception as e:
-            logger.exception("Voice-drift check error")
-            state["logs"].append(f"Voice-drift check error: {e}")
+            logger.error("Voice-drift check error: %s", get_exception_evidence(e))
+            state["logs"].append(f"Voice-drift check error: {get_safe_error(e)}")
         finally:
             state["running"] = False
 
@@ -1091,12 +1344,12 @@ async def outlier_check_endpoint(request: OutlierCheckRequest, background_tasks:
             state['status'] = 'done'
         except OutlierCheckCancelled as exc:
             state.update(status='cancelled', error=None)
-            state['logs'].append(str(exc))
+            state['logs'].append(get_path_free_text(exc))
         except OutlierCheckError as exc:
             state.update(status='failed', error=str(exc))
-            state['logs'].append(state['error'])
+            state['logs'].append(get_path_free_text(exc))
         except Exception as exc:
-            logger.exception('Outlier check failed')
+            logger.error("Outlier check failed: %s", get_exception_evidence(exc))
             state.update(status='failed', error='Outlier check failed; no results saved. Refresh and try again.')
             state['logs'].append(state['error'])
         finally:
@@ -1125,12 +1378,13 @@ async def update_chunk(index: int, update: ChunkUpdate,
                        expected_book_token: Annotated[str, Query(min_length=64, max_length=64)],
                        expected_uid: Annotated[str, Query(min_length=1, max_length=128)]):
     updates = update.model_dump(exclude_unset=True)
-    logger.info(f"Updating chunk {index} with data: {updates}")
+    fields = {key: len(value) if isinstance(value, str) else None for key, value in updates.items()}
+    logger.info("Updating chunk %s, field lengths: %s", index, fields)
     chunk = await asyncio.to_thread(_apply_chunk_edit, apply_chunk_update, index, updates,
                                     expected_book_token, expected_uid)
     if not chunk:
         raise HTTPException(status_code=404, detail="Chunk not found")
-    logger.info(f"Chunk {index} updated, instruct is now: '{chunk.get('instruct', '')}'")
+    logger.info("Chunk %s updated, instruct chars=%s", index, len(chunk.get("instruct") or ""))
     return chunk
 
 @router.post("/api/chunks/{index}/insert")
@@ -1209,11 +1463,14 @@ async def generate_chunk_endpoint(index: int, background_tasks: BackgroundTasks,
                 _set_audio_task_state(
                     status="cancelled" if cancelled else ("done" if success else "failed"),
                     error=None if success or cancelled else message)
-                log(f"Generation {'complete' if success else 'failed'}: {message}")
+                if success:
+                    log(f"Generation complete: {get_safe_file_name(message)}")
+                else:
+                    log(f"Generation failed: {_get_render_log_reason(message)}")
             except Exception as exc:
-                logger.exception("Single-chunk generation error")
+                logger.error("Single-chunk generation error: %s", get_exception_evidence(exc))
                 _set_audio_task_state(status="failed", error=str(exc))
-                log(f"Generation failed: {exc}")
+                log(f"Generation failed: {type(exc).__name__}")
             finally:
                 _set_audio_task_state(running=False)
 
@@ -1245,7 +1502,7 @@ def _ensure_editor_integrity_locked():
         script_bytes = Path(SCRIPT_PATH).read_bytes()
     except FileNotFoundError:
         script_bytes = b""
-    return get_source_integrity(state, script_bytes, chunks), chunks
+    return get_source_integrity(state, script_bytes, chunks, data_dir=DATA_DIR), chunks
 
 
 def _ensure_editor_integrity():
@@ -1661,7 +1918,7 @@ def _start_merge_audio(background_tasks, request):
             quality_attempt = None
 
             def log(message):
-                _set_audio_task_state(logs_append=message)
+                _set_audio_task_state(logs_append=get_path_free_text(message))
 
             try:
                 with ensure_book_state(DATA_DIR):
@@ -1677,20 +1934,22 @@ def _start_merge_audio(background_tasks, request):
                 quality_attempt.finish(success, msg)
                 if success:
                     _set_audio_task_state(status="done",
-                                              logs_append=f"Merge complete: {msg}")
+                                              logs_append=f"Merge complete: {get_path_free_text(msg)}")
                 elif msg == "Merge cancelled":
                     _set_audio_task_state(status="cancelled",
                                               logs_append="Merge cancelled")
                 else:
                     _set_audio_task_state(status="failed", error=msg,
-                                              logs_append=f"Merge failed: {msg}")
+                                              logs_append=f"Merge failed: {get_path_free_text(msg)}")
             except Exception as e:
                 record_export_quality_error(quality_attempt, e)
                 cancelled = isinstance(e, (ExportCancelled, AudioGenerationCancelled))
                 _set_audio_task_state(
                     status="cancelled" if cancelled else "failed",
                     error=None if cancelled else str(e),
-                    logs_append='Merge cancelled' if cancelled else f"Merge error: {e}")
+                    logs_append='Merge cancelled' if cancelled else f"Merge error: {get_safe_error(e)}")
+                if isinstance(e, WindowsOwnerCleanupError):
+                    raise
             finally:
                 # Release owns running-state removal only for the live claim;
                 # clearing cancel here must not erase a successor's request.
@@ -1699,6 +1958,51 @@ def _start_merge_audio(background_tasks, request):
         # Keep the existing atomic owned GPU/TTS admission after integrity approval.
     schedule_claimed_background_task(background_tasks, "audio", task)
     return {"status": "started"}
+
+# Project returns the formatted TTSFailure message. Recover the category
+# from its fixed action without copying the classifier's wording here.
+_RENDER_ACTIONS = {
+    action: category
+    for category, action in map(get_tts_failure_classification, (
+        UnsupportedVoiceBackendError(), MemoryError(), GeneratedAudioError(),
+        FileNotFoundError(), TimeoutError()))
+    if action
+}
+# Actions tts.py passes to apply_tts_failure explicitly. A test parses tts.py
+# and fails when a literal action is missing here.
+_RENDER_ACTIONS.update({
+    "Assign a voice to this speaker before retrying.": "missing_configuration",
+    "Give this voice a reference clip and its transcript before retrying.": "missing_configuration",
+    "Assign a trained adapter before retrying.": "missing_configuration",
+    "Set both clone reference audio and its transcript before retrying.": "missing_configuration",
+    "Re-run Install on this Apple Silicon Mac to create mlx_env, or switch TTS mode to Local.":
+        "missing_asset",
+    "Restore the clone reference audio before retrying.": "missing_asset",
+    "Check the TTS server logs before retrying.": "invalid_audio",
+})
+# Whole messages that hold no book text or speaker name, logged as written.
+_FIXED_RENDER_REASONS = frozenset({
+    AUDIO_GENERATION_CANCELLED, GENERATION_INPUTS_CHANGED,
+    "TTS engine not initialized", "Invalid chunk index", "Generation returned False",
+    "Batch returned no waveform for this chunk", "Row voice generation failed",
+    "Design voice generation failed", "Internal synthesis window generation failed",
+    "TTS returned no audio. Check the TTS logs and voice settings before retrying.",
+    # Bare literal details, as batch paths report failure.detail alone.
+    "TTS returned no audio.", "LoRA voice has no adapter_path.",
+    "External TTS returned no audio file.", "External TTS returned an empty audio file.",
+})
+
+
+def _get_render_log_reason(message):
+    if message in _FIXED_RENDER_REASONS:
+        return message
+    fingerprint = get_log_safe_value(message, allow_label=False)
+    if isinstance(message, str):
+        for action, category in _RENDER_ACTIONS.items():
+            if message.endswith(" " + action):
+                return f"{category} {fingerprint}"
+    return fingerprint
+
 
 def _set_audio_task_state(*, logs_append=None, **fields):
     """Publish audio worker state only while its exact claim is current.
@@ -1743,18 +2047,18 @@ async def export_audacity_endpoint(background_tasks: BackgroundTasks):
             quality_attempt = get_export_quality_attempt(None, process_state["audacity_export"],
                 audacity=True, expected_token=admission.token)
             success, msg = project_manager.export_audacity(
-                progress_callback=lambda m: process_state["audacity_export"]["logs"].append(m),
+                progress_callback=lambda m: process_state["audacity_export"]["logs"].append(get_path_free_text(m)),
                 **quality_attempt.kwargs)
             quality_attempt.finish(success, msg)
             process_state["audacity_export"]["result"] = get_export_task_result(success, msg)
             if success:
-                process_state["audacity_export"]["logs"].append(f"Export complete: {msg}")
+                process_state["audacity_export"]["logs"].append(f"Export complete: {get_path_free_text(msg)}")
             else:
-                process_state["audacity_export"]["logs"].append(f"Export failed: {msg}")
+                process_state["audacity_export"]["logs"].append(f"Export failed: {get_path_free_text(msg)}")
         except Exception as e:
             record_export_quality_error(quality_attempt, e)
             process_state["audacity_export"]["result"] = get_export_task_error(e)
-            process_state["audacity_export"]["logs"].append(f"Export error: {e}")
+            process_state["audacity_export"]["logs"].append(f"Export error: {get_safe_error(e)}")
         finally:
             process_state["audacity_export"]["running"] = False
 
@@ -1959,25 +2263,28 @@ async def merge_m4b_endpoint(request: M4bExportRequest, background_tasks: Backgr
             success, msg = project_manager.merge_m4b(
                 per_chunk_chapters=request.per_chunk_chapters, metadata=meta,
                 cancel_check=lambda: process_state["m4b_export"].get("cancel", False),
-                progress_callback=lambda message: process_state["m4b_export"]["logs"].append(message),
+                progress_callback=lambda message: process_state["m4b_export"]["logs"].append(get_path_free_text(message)),
                 **ensure_export_mastering_context(request, process_state["m4b_export"]),
                 **publication_options,
                 **quality_attempt.kwargs)
             quality_attempt.finish(success, msg)
             process_state["m4b_export"]["result"] = get_export_task_result(success, msg)
             if success:
-                process_state["m4b_export"]["logs"].append(f"Export complete: {msg}")
+                process_state["m4b_export"]["logs"].append(f"Export complete: {get_path_free_text(msg)}")
             else:
-                process_state["m4b_export"]["logs"].append(f"Export failed: {msg}")
+                process_state["m4b_export"]["logs"].append(f"Export failed: {get_path_free_text(msg)}")
         except Exception as e:
             record_export_quality_error(quality_attempt, e)
             process_state["m4b_export"]["result"] = get_export_task_error(e)
-            process_state["m4b_export"]["logs"].append(f"Export error: {e}")
+            process_state["m4b_export"]["logs"].append(f"Export error: {get_safe_error(e)}")
+            if isinstance(e, WindowsOwnerCleanupError):
+                raise
         finally:
             process_state["m4b_export"]["running"] = False
 
     await asyncio.to_thread(_reserve_export_task, background_tasks,
                             "m4b_export", admission, task)
+    process_state["m4b_export"].pop("status", None)
     process_state["m4b_export"]["result"] = None
     return {"status": "started"}
 
@@ -2056,6 +2363,7 @@ async def export_chapters(request: ChapterExportRequest, background_tasks: Backg
                 state.update(fields)
 
         def log(message):
+            message = get_path_free_text(message)
             if update_claimed_task_state("chapter_export", logs_append=message) is None:
                 state.setdefault("logs", []).append(message)
 
@@ -2084,12 +2392,15 @@ async def export_chapters(request: ChapterExportRequest, background_tasks: Backg
         except Exception as e:
             record_export_quality_error(quality_attempt, e)
             publish(result=get_export_task_error(e))
-            log(f"Export error: {e}")
+            log(f"Export error: {get_safe_error(e)}")
+            if isinstance(e, WindowsOwnerCleanupError):
+                raise
         finally:
             publish(running=False, cancel=False)
 
     await asyncio.to_thread(_reserve_export_task, background_tasks,
                             "chapter_export", admission, task)
+    state.pop("status", None)
     state["result"] = None
     return {"status": "started"}
 
@@ -2273,6 +2584,18 @@ def _save_readaloud_timing_preference(preference):
     return save_readaloud_timing_preference(preference, DATA_DIR)
 
 
+def get_timing_language_unavailable_detail(error):
+    """One 409 detail for a timing-language lookup failure (#2355).
+
+    Some shared refusals already end with their own rebuild advice; appending
+    it again produced "rebuild it. Rebuild it." Keep exactly one.
+    """
+    detail = "EPUB read-aloud timing language is unavailable: %s" % error
+    if "rebuild it" not in detail.lower():
+        detail += " Rebuild it."
+    return detail
+
+
 def _require_readaloud_timing_current(receipt):
     """Fail closed unless the receipt's timing identity is still current.
 
@@ -2351,22 +2674,31 @@ def _require_readaloud_timing_current(receipt):
                 if not isinstance(input_path, str) or not input_path:
                     raise HTTPException(status_code=409, detail=(
                         "EPUB read-aloud source is unavailable. Rebuild it."))
-                from readalong_export import get_retained_epub_candidate_path
-                retained_path = get_retained_epub_candidate_path(input_path)
+                from readalong_export import (get_retained_epub_receipt_sha256,
+                                              get_verified_retained_epub)
+                # resolve_saved_book_origin is lock-free; this runs outside the
+                # book lock. The download caller's identity/provenance fence
+                # re-checks book state afterwards and fails closed on a change.
+                # Parse the hashed bytes, as the build does: reopening the
+                # path would read whatever replaced it after the hash (#2679).
+                _retained_path, retained_bytes = get_verified_retained_epub(
+                    input_path, get_retained_epub_receipt_sha256(receipt),
+                    data_dir=DATA_DIR, uploads_dir=UPLOADS_DIR, read_bytes=True)
+                from io import BytesIO
                 from epub_readaloud import get_epub_language_from_path
                 try:
-                    tag = get_epub_language_from_path(retained_path)
+                    tag = get_epub_language_from_path(BytesIO(retained_bytes))
                     if tag in ("", "und"):
                         raise ValueError("EPUB has no usable dc:language")
                     want_language = get_aligner_language_name(tag, capability.get("languages"))
                 except (ValueError, OSError) as error:
-                    raise HTTPException(status_code=409, detail=(
-                        "EPUB read-aloud timing language is unavailable: %s Rebuild it." % error)) from error
+                    raise HTTPException(
+                        status_code=409, detail=get_timing_language_unavailable_detail(error)) from error
         except HTTPException:
             raise
         except (ValueError, OSError) as error:
-            raise HTTPException(status_code=409, detail=(
-                "EPUB read-aloud timing language is unavailable: %s Rebuild it." % error)) from error
+            raise HTTPException(
+                status_code=409, detail=get_timing_language_unavailable_detail(error)) from error
         if receipt.get("timing_language") != want_language:
             raise HTTPException(status_code=409, detail=(
                 "EPUB read-aloud timing language is no longer current. Rebuild it."))
@@ -2497,6 +2829,7 @@ def _start_readalong_sidecar(background_tasks, request):
         state = process_state["readalong_sidecar"]
         # Initialize BEFORE scheduling: an eager worker that completes
         # during registration must never have its result erased.
+        state.pop("status", None)
         state["result"] = None
         state["logs"] = ["Starting read-along sidecar..."]
         state["readalong_generation"] = int(state.get("readalong_generation") or 0) + 1
@@ -2519,20 +2852,22 @@ def _start_readalong_sidecar(background_tasks, request):
                 success, msg = build_sidecar_export(
                     project_manager,
                     lambda: state.get("cancel", False),
-                    lambda m: state["logs"].append(m) if _is_current_readalong_generation(
+                    lambda m: state["logs"].append(get_path_free_text(m)) if _is_current_readalong_generation(
                         "readalong_sidecar", generation) else None,
                     includes_text=include_text, chunks=chunks)
                 if not _is_current_readalong_generation("readalong_sidecar", generation):
                     return
                 state["result"] = get_export_task_result(success, msg)
-                state["logs"].append(f"Read-along sidecar complete: {msg}" if success else f"Read-along sidecar failed: {msg}")
+                outcome = "complete" if success else "failed"
+                state["logs"].append(f"Read-along sidecar {outcome}: {get_path_free_text(msg)}")
             except Exception as e:
-                if not _is_current_readalong_generation("readalong_sidecar", generation):
-                    return
-                state["result"] = _readalong_task_error(e)
-                state["logs"].append('Read-along sidecar cancelled' if isinstance(
-                    e, (ExportCancelled, AudioGenerationCancelled))
-                    else f"Read-along sidecar error: {e}")
+                if _is_current_readalong_generation("readalong_sidecar", generation):
+                    state["result"] = _readalong_task_error(e)
+                    state["logs"].append('Read-along sidecar cancelled' if isinstance(
+                        e, (ExportCancelled, AudioGenerationCancelled))
+                        else f"Read-along sidecar error: {get_safe_error(e)}")
+                if isinstance(e, WindowsOwnerCleanupError):
+                    raise
             finally:
                 if _is_current_readalong_generation("readalong_sidecar", generation):
                     state["running"] = False
@@ -2894,6 +3229,7 @@ def _start_readaloud_epub(background_tasks, request):
                     "Verify the timing settings before retrying." % (type(error).__name__, str(error)[:300]))) from error
             state = process_state["readaloud_epub"]
             # Initialize BEFORE scheduling (see _start_readalong_sidecar).
+            state.pop("status", None)  # Clear the previous Windows cleanup failure.
             state["result"] = None
             state["logs"] = ["Starting EPUB read-aloud export..."]
             state["readalong_generation"] = int(state.get("readalong_generation") or 0) + 1
@@ -2958,7 +3294,7 @@ def _start_readaloud_epub(background_tasks, request):
                     success, msg = build_epub_export(
                         project_manager,
                         lambda: state.get("cancel", False),
-                        lambda m: state["logs"].append(m) if _is_current_readalong_generation(
+                        lambda m: state["logs"].append(get_path_free_text(m)) if _is_current_readalong_generation(
                             "readaloud_epub", generation) else None,
                         chunks=chunks, timing=active_timing)
                     if not _is_current_readalong_generation("readaloud_epub", generation):
@@ -2969,14 +3305,15 @@ def _start_readaloud_epub(background_tasks, request):
                     elif msg == "Export cancelled":
                         state["logs"].append("EPUB read-aloud cancelled: Export cancelled")
                     else:
-                        state["logs"].append(f"EPUB read-aloud failed: {msg}")
+                        state["logs"].append(f"EPUB read-aloud failed: {get_path_free_text(msg)}")
                 except Exception as e:
-                    if not _is_current_readalong_generation("readaloud_epub", generation):
-                        return
-                    state["result"] = _readalong_task_error(e)
-                    state["logs"].append('EPUB read-aloud cancelled' if isinstance(
-                        e, (ExportCancelled, AudioGenerationCancelled))
-                        else f"EPUB read-aloud error: {e}")
+                    if _is_current_readalong_generation("readaloud_epub", generation):
+                        state["result"] = _readalong_task_error(e)
+                        state["logs"].append('EPUB read-aloud cancelled' if isinstance(
+                            e, (ExportCancelled, AudioGenerationCancelled))
+                            else f"EPUB read-aloud error: {get_safe_error(e)}")
+                    if isinstance(e, WindowsOwnerCleanupError):
+                        raise
                 finally:
                     if _is_current_readalong_generation("readaloud_epub", generation):
                         _save_readaloud_log(state)
@@ -3045,6 +3382,10 @@ async def cancel_readaloud_epub(request: Optional[ReadalongCancelRequest] = None
         expected_claim_id=claim_id, expected_book_token=book_token)
 
 
+def _raise_epub_size_limit(error):
+    raise AppError(409, "EPUB grew beyond its size limit.", key="error.epub.size_limit") from error
+
+
 def _validated_epub_bytes():
     """Read, scope-fence and receipt-check the EPUB; return (receipt, raw)."""
     from readalong_export import (get_epub_output_path, get_epub_receipt_output_path,
@@ -3065,17 +3406,19 @@ def _validated_epub_bytes():
     except (ValueError, OSError) as error:
         raise HTTPException(status_code=409, detail=f"EPUB read-aloud receipt is invalid: {error}") from error
     from export_quality import ensure_export_file
-    from audio_source_io import read_bounded_audio_hash
+    from audio_source_io import EpubSizeLimitError, read_bounded_audio_hash
     try:
         with ensure_export_file(path) as (stream, version):
             require_scope_export_current(DATA_DIR, path, expected_version=list(version))
-            digest, size = read_bounded_audio_hash(stream, version[2], lambda: None)
+            digest, size = read_bounded_audio_hash(stream, version[2], lambda: None, epub=True)
             if size != version[2] or digest != receipt["epub_sha256"]:
                 raise HTTPException(status_code=409, detail="EPUB read-aloud does not match its receipt. Rebuild the EPUB read-aloud.")
             stream.seek(0)
             raw = stream.read(version[2] + 1)
             if len(raw) != version[2]:
                 raise ValueError("Finished EPUB changed while reading.")
+    except EpubSizeLimitError as error:
+        _raise_epub_size_limit(error)
     except (ValueError, OSError) as error:
         raise HTTPException(status_code=409, detail=f"EPUB read-aloud is invalid: {error}") from error
     if hashlib.sha256(raw).hexdigest() != receipt["epub_sha256"]:
@@ -3120,19 +3463,19 @@ def _validated_epub_bytes():
             "EPUB read-aloud timing settings changed during download; rebuild it."))
     # Resolve/hash outside the book lock; the final identity and provenance
     # fence below rejects concurrent book or source-publication changes.
-    from readalong_export import get_retained_epub_candidate_path, get_retained_epub_sha256
+    # resolve_saved_book_origin is lock-free; the receipt hash, not the binding,
+    # remains the authority (the binding only supplies a candidate), and a
+    # mismatch falls back to the bounded scan inside the shared lookup.
+    from readalong_export import (get_retained_epub_receipt_sha256,
+                                  get_verified_retained_epub)
     try:
-        retained_path = get_retained_epub_candidate_path(input_path)
+        get_verified_retained_epub(
+            input_path, get_retained_epub_receipt_sha256(receipt),
+            data_dir=DATA_DIR, uploads_dir=UPLOADS_DIR)
+    except EpubSizeLimitError as error:
+        _raise_epub_size_limit(error)
     except (ValueError, OSError) as error:
         raise HTTPException(status_code=409, detail="EPUB read-aloud retained source is unavailable: %s" % error) from error
-    if not os.path.isfile(retained_path):
-        raise HTTPException(status_code=409, detail="EPUB read-aloud retained source is missing. Re-upload the EPUB and rebuild.")
-    try:
-        retained_sha = get_retained_epub_sha256(retained_path)
-    except (ValueError, OSError) as error:
-        raise HTTPException(status_code=409, detail="EPUB read-aloud retained source is unavailable.") from error
-    if retained_sha != receipt["retained_epub_sha256"]:
-        raise HTTPException(status_code=409, detail="EPUB read-aloud does not match its retained source. Re-upload the EPUB and rebuild.")
     with ensure_book_state(DATA_DIR):
         _require_readalong_identity_current(receipt, "EPUB read-aloud")
         if _get_readaloud_timing_preference() != _timing_preference_after:
@@ -3271,11 +3614,11 @@ async def generate_batch_endpoint(request: BatchGenerateRequest, background_task
                                           logs_append=msg)
                 if results["failed"]:
                     for idx, err in results["failed"]:
-                        _set_audio_task_state(logs_append=f"  Chunk {idx} failed: {err}")
+                        _set_audio_task_state(logs_append=f"  Chunk {idx} failed: {_get_render_log_reason(err)}")
             except Exception as e:
-                logger.exception("Batch generation error")
+                logger.error("Batch generation error: %s", get_exception_evidence(e))
                 _set_audio_task_state(status="failed", error=str(e),
-                                          logs_append=f"Batch generation error: {e}")
+                                          logs_append=f"Batch generation error: {type(e).__name__}")
             finally:
                 _set_audio_task_state(running=False, cancel=False)
 
@@ -3341,11 +3684,11 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
                                           logs_append=msg)
                 if results["failed"]:
                     for idx, err in results["failed"]:
-                        _set_audio_task_state(logs_append=f"  Chunk {idx} failed: {err}")
+                        _set_audio_task_state(logs_append=f"  Chunk {idx} failed: {_get_render_log_reason(err)}")
             except Exception as e:
-                logger.exception("Batch generation error")
+                logger.error("Batch generation error: %s", get_exception_evidence(e))
                 _set_audio_task_state(status="failed", error=str(e),
-                                          logs_append=f"Batch generation error: {e}")
+                                          logs_append=f"Batch generation error: {type(e).__name__}")
             finally:
                 _set_audio_task_state(running=False, cancel=False)
 
@@ -3511,7 +3854,7 @@ async def explain_report(filename: str, background_tasks: BackgroundTasks):
         except Exception as exc:
             state["status"] = "failed"
             state["error"] = str(exc)
-            state["logs"].append(str(exc))
+            state["logs"].append(f"Report explanation failed: {type(exc).__name__}")
 
     run_id = schedule_claimed_background_task(background_tasks, "report_explanation", run)
     process_state["report_explanation"].update(run_id=run_id, filename=filename,

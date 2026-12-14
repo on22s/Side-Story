@@ -41,6 +41,7 @@ def _get_windows_file_cache_api():
 
 
 def _get_windows_file_cache_token(path, descriptor):
+    assert sys.platform == 'win32'
     import ctypes
     import msvcrt
 
@@ -388,7 +389,8 @@ def secure_filename(filename: str) -> str:
         filename = "_" + filename
     encoded = filename.encode("utf-8")
     if len(encoded) > 150:
-        suffix = hashlib.sha1(original.encode("utf-8")).hexdigest()[:8]
+        suffix = hashlib.sha1(
+            original.encode("utf-8"), usedforsecurity=False).hexdigest()[:8]
         filename = encoded[:150 - len(suffix) - 1].decode("utf-8", errors="ignore") + "_" + suffix
     if not filename:
         return ""
@@ -640,7 +642,7 @@ def atomic_json_write_pair(first_data, first_path, second_data, second_path):
                 fd, backup = tempfile.mkstemp(prefix=".pair-backup-", suffix=".json", dir=directory)
                 os.close(fd)
             backups.append((path, backup, existed))
-            if existed:
+            if backup is not None:
                 shutil.copy2(path, backup)
         for index, (path, _backup, _existed) in enumerate(backups):
             os.replace(staged[index], path)
@@ -680,7 +682,15 @@ def get_timestamped_backup_path(path):
 def backup_file_with_timestamp(path):
     """Copy ``path`` to a collision-resistant timestamped sibling backup."""
     backup = get_timestamped_backup_path(path)
-    shutil.copy2(path, backup)
+    # A short write must never expose a timestamped backup with partial bytes.
+    with tempfile.TemporaryDirectory(prefix=".backup-", dir=os.path.dirname(backup) or ".") as stage:
+        staged = os.path.join(stage, "copy")
+        with open(path, "rb") as source, open(staged, "wb") as target:
+            shutil.copyfileobj(source, target)
+            target.flush()
+            os.fsync(target.fileno())
+        shutil.copystat(path, staged)
+        os.replace(staged, backup)
     return backup
 
 

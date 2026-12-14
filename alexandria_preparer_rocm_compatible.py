@@ -631,9 +631,11 @@ def transcribe_with_wav2vec2(audio_16k: np.ndarray, language: str = "en", limit:
         # supposed to be loud (see resolve_cuda_device).
         device_str = resolve_cuda_device(torch_module)
 
-        processor = Wav2Vec2Processor.from_pretrained(
+        # revision pinned to a 40-hex SHA constant.
+        processor = Wav2Vec2Processor.from_pretrained(  # nosec B615
             "facebook/wav2vec2-large-960h", revision=WAV2VEC2_MODEL_REVISION)
-        model = Wav2Vec2ForCTC.from_pretrained(
+        # revision pinned to a 40-hex SHA constant.
+        model = Wav2Vec2ForCTC.from_pretrained(  # nosec B615
             "facebook/wav2vec2-large-960h", revision=WAV2VEC2_MODEL_REVISION)
         model = model.to(device_str)
         model.eval()
@@ -1367,7 +1369,13 @@ def _build_source_state(source_path: str,
     them to the prologue's first real sentence.
     """
     logger.info(f"▶ Loading source for guided chunking: {source_path}")
-    source_text = alignment.load_source(source_path)
+    try:
+        source_text = alignment.load_source(source_path)
+    except alignment.EpubMarkupRefusal as error:
+        # A source EPUB with markup the pipeline refuses (a UTF-32 member, or
+        # a document starting with U+0000) cannot guide chunking (#2448).
+        # Name it and exit non-zero instead of a traceback.
+        sys.exit(f"Source EPUB cannot be used for guided chunking: {error}")
     source_text = alignment.clean_source_text(source_text)
     logger.info(f"  ├─ Source: {len(source_text):,} characters")
 
@@ -2997,7 +3005,8 @@ def extract_metadata_for_naming(source_path: str) -> tuple[Optional[str], Option
     if not getattr(alignment, "EPUB_AVAILABLE", False):
         return None, None
     try:
-        book = alignment.epub.read_epub(source_path, options={"ignore_ncx": True})
+        book = alignment.read_epub_book(source_path, options={"ignore_ncx": True},
+                                        validate_recovered_naming=True)
         title_md = book.get_metadata("DC", "title")
         author_md = book.get_metadata("DC", "creator")
         title = title_md[0][0] if title_md else None

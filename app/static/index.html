@@ -1695,6 +1695,7 @@
                             <select class="form-select" id="llm-reasoning-effort">
                                 <option value="" data-i18n="setup.llm.llm-reasoning-effort.option.server-default">Server default</option>
                                 <option value="none" data-i18n="setup.llm.llm-reasoning-effort.option.none">none — answer directly</option>
+                                <option value="off" data-i18n="setup.llm.llm-reasoning-effort.option.off">off (for servers that require off)</option>
                                 <option value="low">low</option>
                                 <option value="medium">medium</option>
                                 <option value="high">high</option>
@@ -1704,6 +1705,10 @@
                             <label data-i18n="setup.llm.llm-provider-extra-body.label" class="form-label mt-2" for="llm-provider-extra-body">Custom request body (JSON object)</label>
                             <textarea class="form-control font-monospace" id="llm-provider-extra-body" rows="3" placeholder='{"top_k": 40}'></textarea>
                         </details>
+                        <div id="llm-gpu-placement-notice" class="alert alert-warning py-2 small mb-3" role="status" hidden>
+                            <i class="fas fa-exclamation-triangle me-1" aria-hidden="true"></i>
+                            <span data-i18n="setup.llm.gpu-placement-notice">Saved setting: "Runs on this machine's GPU?" is No, but the Base URL is an address on this computer. With No, script generation, review and persona suggestions can run at the same time as audio generation. If this model uses this machine's GPU, open Provider request options, choose Auto or Yes, and save, so they wait for the card. Keep No for a CPU-only server or a tunnel to another machine.</span>
+                        </div>
                         <div class="form-check mb-3">
                             <input class="form-check-input" type="checkbox" id="llm-failover">
                             <label data-i18n="setup.llm.llm-failover.label" class="form-check-label" for="llm-failover">Fail over to the other profile when this one gives up</label>
@@ -2142,6 +2147,16 @@
                                         </select>
                                         <div data-i18n="setup.strategy.tp-delivery-direction.help" class="form-text">The experimental modes ask the model to direct how each line answers the one before it and to mark pauses (a beat, a cut-off, trailing off) that become silence between lines. They are being evaluated in a blind listening test and are off by default. They need the default Step 3 prompt preset. Changing this restarts an unfinished book instead of resuming it.</div>
                                     </div>
+                                    <fieldset id="tp-bracket-roles" data-field-help class="col-md-4" disabled>
+                                        <legend class="form-label small mb-1" data-i18n="setup.strategy.tp-bracket-roles.label">Bracketed paragraphs</legend>
+                                        <div id="tp-bracket-fields"></div>
+                                        <div id="tp-bracket-help" class="form-text" data-i18n="setup.strategy.tp-bracket-roles.help">A paragraph that is only a bracketed line. Narration keeps today's behaviour. Speech sends it to Step 2 to find the speaker. System voice gives it the SYSTEM voice in the Voices tab. Brackets inside a sentence or a quotation are not changed. Changing this restarts an unfinished book instead of resuming it.</div>
+                                        <div class="form-check form-switch mt-2">
+                                            <input class="form-check-input" type="checkbox" id="tp-bracket-model-system" aria-describedby="tp-bracket-model-system-help">
+                                            <label data-i18n="setup.strategy.tp-bracket-model-system.label" class="form-check-label" for="tp-bracket-model-system">Let the Step 1 model label any line SYSTEM</label>
+                                            <div id="tp-bracket-model-system-help" data-i18n="setup.strategy.tp-bracket-model-system.help" class="form-text">Use the SYSTEM voice for game windows, status screens and announcements, with or without brackets. This book will send every chunk to the model unless you select Quote marks only.</div>
+                                        </div>
+                                    </fieldset>
                                     <div class="col-md-4">
                                         <label data-i18n="setup.strategy.label" class="form-label small mb-1">Fidelity gate controls</label>
                                         <div class="form-check form-switch">
@@ -4320,7 +4335,7 @@
                                    <dl class="mb-0">
                                        <dt><span data-i18n="editor.field.speaker">Speaker</span> <button type="button" class="btn btn-link btn-sm" onclick="focusEditorReviewField('speaker')" data-i18n="editor.field.edit-speaker">Edit speaker</button></dt><dd id="editor-line-speaker"></dd>
                                        <dt><span data-i18n="editor.field.text">Text</span> <button type="button" class="btn btn-link btn-sm" onclick="focusEditorReviewField('text')" data-i18n="editor.field.edit-text">Edit text</button></dt><dd id="editor-line-text" class="editor-line-text"></dd>
-                                       <dt><span data-i18n="editor.field.delivery">Delivery</span> <button type="button" class="btn btn-link btn-sm" onclick="focusEditorReviewField('instruct')" data-i18n="editor.field.edit-delivery">Edit delivery</button></dt><dd id="editor-line-instruct" class="editor-line-text"></dd>
+                                       <dt><span data-i18n="editor.field.delivery">Delivery</span> <button type="button" class="btn btn-link btn-sm" onclick="focusEditorReviewField('instruct')" data-i18n="editor.field.edit-delivery">Edit delivery</button></dt><dd><span id="editor-line-instruct" class="editor-line-text"></span><div id="editor-line-clone-delivery" class="small text-muted" data-i18n="voice.card.clone-delivery-note" hidden>Clone voices ignore per-line delivery instructions.</div></dd>
                                        <dt><span data-i18n="editor.field.pause-after">Pause after</span> <button type="button" class="btn btn-link btn-sm" onclick="focusEditorReviewField('pause_after')" data-i18n="editor.field.edit-pause">Edit pause</button></dt><dd id="editor-line-pause"></dd>
                                        <dt data-i18n="editor.field.pause-markup">Pause markup</dt><dd><details id="editor-line-markup">
                                            <summary data-i18n="editor.markup.title">Opt-in pause markup</summary>
@@ -4871,6 +4886,7 @@
     <script src="/static/js/app-i18n.js?v=__APP_BUILD__"></script>
     <script src="/static/js/app-advanced-intros.js?v=__APP_BUILD__"></script>
     <script src="/static/js/app-casting-labels.js?v=__APP_BUILD__"></script>
+    <script src="/static/js/app-script-recovery.js?v=__APP_BUILD__"></script>
     <script src="/static/js/app-core.js?v=__APP_BUILD__"></script>
     <script src="/static/js/app-ui-followups.js?v=__APP_BUILD__"></script>
     <script src="/static/js/app-scripts.js?v=__APP_BUILD__"></script>

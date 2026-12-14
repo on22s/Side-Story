@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 import tempfile
 import uuid
 
@@ -20,6 +21,11 @@ from adapter_publication import (CHECKPOINT_SWAP_JOURNAL, get_adapter_bundle_sha
 from lora_evidence import GENERATION_FILES, get_adapter_generation_sha256, get_file_sha256
 from utils import file_lock
 from voice_manifest import get_resolved_adapter_path_locked
+
+
+class AdapterReferenceError(ValueError):
+    """A fixed reference refusal safe to include in the profiler log."""
+
 
 def get_adapter_checkpoint_journal(adapter_dir):
     return get_adapter_checkpoint_generation_journal(adapter_dir)
@@ -205,10 +211,10 @@ def get_adapter_serving_metadata(adapter_dir, max_metadata_bytes=None):
     adapter = Path(adapter_dir)
     with (adapter / 'training_meta.json').open('rb') as handle:
         if max_metadata_bytes is not None and os.fstat(handle.fileno()).st_size > max_metadata_bytes:
-            raise ValueError('Adapter metadata exceeds the byte limit')
+            raise AdapterReferenceError('Adapter metadata exceeds the byte limit')
         content = handle.read() if max_metadata_bytes is None else handle.read(max_metadata_bytes + 1)
     if max_metadata_bytes is not None and len(content) > max_metadata_bytes:
-        raise ValueError('Adapter metadata exceeds the byte limit')
+        raise AdapterReferenceError('Adapter metadata exceeds the byte limit')
     meta = json.loads(content.decode('utf-8'))
     if not isinstance(meta, dict) or not isinstance(meta.get('ref_sample_text'), str) or not meta['ref_sample_text'].strip():
         raise ValueError('ref_sample_text missing from training_meta.json')
@@ -310,7 +316,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--recover-output', required=True)
     args = parser.parse_args()
-    with ensure_adapter_checkpoint(args.recover_output):
+    adapter = Path(os.path.abspath(args.recover_output))
+    if not (adapter.parent / 'manifest.json').is_file() and not os.path.lexists(get_adapter_checkpoint_journal(adapter)):
+        print('No recovery pending. No manifest or checkpoint journal for this output. Check --recover-output.',
+              file=sys.stderr)
+        return 1
+    with ensure_adapter_checkpoint(adapter):
         print('Adapter checkpoint recovery finished')
     return 0
 

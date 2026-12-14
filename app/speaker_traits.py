@@ -20,6 +20,8 @@ import collections
 import hashlib
 import json
 
+from speaker_identity import get_normalized_speaker_label
+
 GENDERS = ("male", "female", "genderless", "unknown")
 AGE_GROUPS = (("infant", "0-1"), ("toddler", "1-3"), ("young_child", "3-5"), ("child", "6-11"),
               ("teen", "12-17"), ("young_adult", "18-29"), ("adult", "30-39"),
@@ -30,7 +32,7 @@ AGE_GROUP_NAMES = tuple(name for name, _ in AGE_GROUPS)
 STATE_CHANGE_BANDS = 2
 # A new state counts only after this many consecutive lines show it, so one
 # stray label never changes a voice while a real time skip still does. Set
-# after Mushoku Tensei Vol 1 (time_skip_traits.json): per-line age followed
+# after local_book_b Vol 1 (time_skip_traits.json): per-line age followed
 # the time skip in every chapter, but single batches flipped Roxy (an adult who
 # looks young) and gave Paul and Rudeus stray infant/teen lines.
 PERSIST_LINES = 10
@@ -38,6 +40,9 @@ PERSIST_LINES = 10
 # volume, and an anchor fought the text - with "toddler" on the roster,
 # Rudeus's labels swung toddler <-> child through ages 3-5 (time_skip_traits_v2).
 UNANCHORED_AGES = ("infant", "toddler", "young_child", "child")
+# Bands whose designed shout clip needs an explicit confirmation (#2688). Teens
+# count as adults here (#2688 owner decision 5). Same values as above, other meaning.
+CHILD_AGE_GROUPS = ("infant", "toddler", "young_child", "child")
 
 TRAITS_FIELDS = '{"n", "speaker", "gender", "age_group", "ageless"}'
 TRAITS_RULE = (
@@ -187,6 +192,8 @@ def get_state_timeline(script_entries, *, exact_speakers=False):
     for index, entry in enumerate(script_entries):
         if isinstance(entry, dict) and "speaker_gender" in entry and entry.get("speaker"):
             speaker = str(entry["speaker"]).strip()
+            if not get_normalized_speaker_label(speaker):
+                continue
             by_speaker[speaker if exact_speakers else speaker.upper()].append((index, entry))
     out = {}
     for speaker, rows in by_speaker.items():
@@ -204,7 +211,7 @@ def get_entry_speaker(entry):
     if not isinstance(entry, dict):
         return ""
     value = entry.get("speaker") or entry.get("type") or ""
-    return value.strip() if isinstance(value, str) else ""
+    return value.strip() if isinstance(value, str) and get_normalized_speaker_label(value) else ""
 
 
 def get_segment_sha256(script_entries, speaker, start, end):
@@ -388,7 +395,8 @@ def get_established_traits(named_entries):
     attributed so far. Speakers with nothing settled are left out."""
     by_speaker = collections.defaultdict(list)
     for entry in named_entries:
-        if entry and "speaker_gender" in entry and entry.get("speaker"):
+        if (entry and "speaker_gender" in entry and entry.get("speaker")
+                and get_normalized_speaker_label(entry["speaker"])):
             by_speaker[str(entry["speaker"]).strip().upper()].append(entry)
     out = {}
     for speaker, lines in by_speaker.items():

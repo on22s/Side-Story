@@ -19,13 +19,15 @@ import gc
 import math
 import unicodedata
 import uuid
+from review_startup import get_safe_error, get_safe_file_name
 from pronunciation import (ensure_pronunciation_snapshot, ensure_occurrence_pronunciation_context,
                            get_occurrence_pronunciation_inputs, get_pronunciation_text_digest,
                            is_pronunciation_settings_dependent)
 from speech_text import get_speech_normalization
 from script_repair import EXPLICIT_SILENCE_MS
 from speech_policy import (get_spoken_symbol, get_spoken_word_text,
-                           get_spoken_text_spacing, get_scene_break_text, is_sentence_terminated)
+                           get_spoken_text_spacing, get_scene_break_text,
+                           has_scene_break, is_sentence_terminated)
 from verbalization import (SET_APART_HINT, classify,
                            extract_delivery_cues, is_pictographic_kana,
                            split_bracketed_spans)
@@ -525,7 +527,8 @@ def get_leading_heading(text):
     return None, text
 
 
-def split_on_unspeakable(entry, scene_break_pause_ms):
+def split_on_unspeakable(entry, scene_break_pause_ms, *, previous_part=None,
+                         coalesce_scene_breaks=True):
     """Split one entry into speakable parts, handling each glyph by class.
 
     A scene break inside prose becomes a boundary carrying pause_after rather
@@ -533,13 +536,18 @@ def split_on_unspeakable(entry, scene_break_pause_ms):
     Delivery cues move into instruct. Anything unmapped is left in place and
     reported, so an unknown glyph stays visible instead of being silently voiced.
 
-    Returns (parts, review_chars). Never mutates the entry it is given.
+    Returns (parts, review_chars). A leading break can extend the pause on
+    ``previous_part``, an already prepared copy owned by the caller. The source
+    entry is never mutated. Saved chunk matching can opt into the old break
+    behavior to keep the stored boundaries and audio.
     """
     # A run of repeated emoji is a section divider, the same role as a row of
     # box-drawing characters, so it is folded to a scene-break glyph before
     # classification. Done first because each emoji is category So on its own
     # and would otherwise be reported for review one character at a time.
     original_text = str(entry.get("text") or "")
+    if not coalesce_scene_breaks:
+        previous_part = None
     if str(get_speaker(entry)).upper() == "NARRATOR" and entry.get("spoken") is True:
         # Annotation can return a chapter heading as the first paragraph of a
         # narrator entry it marked spoken because later paragraphs quote speech
@@ -552,10 +560,15 @@ def split_on_unspeakable(entry, scene_break_pause_ms):
             first = {key: value for key, value in entry.items()
                      if key not in whole_entry_facts and (rest.strip() == "" or key != "pause_after")}
             first.update(text=heading, spoken=False)
-            head_parts, head_review = split_on_unspeakable(first, scene_break_pause_ms)
+            head_parts, head_review = split_on_unspeakable(
+                first, scene_break_pause_ms, previous_part=previous_part,
+                coalesce_scene_breaks=coalesce_scene_breaks)
             if not rest.strip():
                 return head_parts, head_review
-            rest_parts, rest_review = split_on_unspeakable(dict(entry, text=rest), scene_break_pause_ms)
+            rest_parts, rest_review = split_on_unspeakable(
+                dict(entry, text=rest), scene_break_pause_ms,
+                previous_part=head_parts[-1] if head_parts else previous_part,
+                coalesce_scene_breaks=coalesce_scene_breaks)
             return head_parts + rest_parts, head_review + rest_review
     split_chapters = (str(get_speaker(entry)).upper() == "NARRATOR"
                       and entry.get("spoken") is not True
@@ -583,6 +596,7 @@ def split_on_unspeakable(entry, scene_break_pause_ms):
     parts, plain_indices = [], set()
     for index, segment in enumerate(segments):
         segment_parts = []
+        plain_segment_indices = []
         # A bracketed span is delivered differently from the prose around it,
         # so it becomes its own part rather than inheriting the entry's
         # instruct. These boundaries are NOT scene breaks and carry no pause.
@@ -601,14 +615,18 @@ def split_on_unspeakable(entry, scene_break_pause_ms):
                 part["instruct"] = " ".join(filter(None, [existing] + hints))
             segment_parts.append(part)
             if not set_apart:
-                plain_indices.add(len(parts) + len(segment_parts) - 1)
+                plain_segment_indices.append(len(parts) + len(segment_parts) - 1)
 
-        if not segment_parts:
-            # A scene break with nothing before it has no audio anchor to
-            # attach a pause to, mirroring the leading-nonverbal rule below.
-            if parts:
-                parts[-1]["pause_after"] = max(
-                    int(parts[-1].get("pause_after") or 0), scene_break_pause_ms)
+        if not segment_parts or (coalesce_scene_breaks and len(segments) > 1 and all(
+                is_nonverbal_text(part["text"]) for part in segment_parts)):
+            # Silent glyphs beside a scene break do not make a TTS part. A
+            # break at an entry's leading edge belongs to the prior audible
+            # part, just as it does when both are in one entry (#2521).
+            anchor = parts[-1] if parts else previous_part
+            if anchor is not None and (not coalesce_scene_breaks
+                                       or index < len(segments) - 1):
+                anchor["pause_after"] = max(
+                    int(anchor.get("pause_after") or 0), scene_break_pause_ms)
             continue
         # The gap between segments is the scene break, so the pause goes on the
         # last part of every segment except the final one.
@@ -617,6 +635,7 @@ def split_on_unspeakable(entry, scene_break_pause_ms):
                 int(segment_parts[-1].get("pause_after") or 0),
                 scene_break_pause_ms)
         parts.extend(segment_parts)
+        plain_indices.update(plain_segment_indices)
 
     if parts and entry.get("pause_after") is not None:
         parts[-1]["pause_after"] = max(int(parts[-1].get("pause_after") or 0),
@@ -711,7 +730,7 @@ def get_chapter_text_parts(text, unnumbered_labels=UNNUMBERED_CHAPTER_HEADINGS):
     return joined
 
 
-def get_speakable_entries(script_entries, review_sink=None):
+def get_speakable_entries(script_entries, review_sink=None, *, coalesce_scene_breaks=True):
     """Return copied TTS entries, converting nonverbal marks into a pause.
 
     Punctuation-only and block-glyph dialogue remains in annotated_script.json
@@ -729,7 +748,10 @@ def get_speakable_entries(script_entries, review_sink=None):
             previous["pause_after"] = max(
                 int(previous.get("pause_after") or 0), DEFAULT_PAUSE_MS)
         else:
-            parts, review = split_on_unspeakable(entry, EXPLICIT_SILENCE_MS)
+            parts, review = split_on_unspeakable(
+                entry, EXPLICIT_SILENCE_MS,
+                previous_part=speakable[-1] if speakable else None,
+                coalesce_scene_breaks=coalesce_scene_breaks)
             if review_sink is not None:
                 review_sink.extend({"entry_index": entry_index,
                                     "character": character}
@@ -744,6 +766,10 @@ def get_speakable_entries(script_entries, review_sink=None):
 # "Ugh" at the other 3; without the comma, 5 of 5 rendered clean (#1121, #1122).
 LEADING_SEPARATORS = re.compile(r"^[\s,;:]+")
 JOINS_WITHOUT_SPACE = re.compile(r"^[,;:.!?]")
+# The same separators anywhere in a chunk. Merging adds only a space and
+# splitting only moves these characters to a later piece's start, so removing
+# them leaves a key that every grouping profile reproduces (#2496).
+CHUNK_CONTENT_SEPARATORS = re.compile(r"[\s,;:]")
 
 
 def get_tts_chunk_text(text):
@@ -773,6 +799,173 @@ def is_kana_letter(ch):
     return unicodedata.name(ch, "").startswith(KANA_NAME_PREFIXES)
 
 
+# How far past a candidate sentence end the boundary walk may read. It must
+# cover a realistic closing-mark run and the next word the dotted-acronym rule
+# inspects, but never the whole remaining suffix (#2476 F3).
+SENTENCE_CUT_LOOKAHEAD = 256
+
+# A sentence cut shorter than this is too small to be a useful voiceline on
+# its own. The reproductions in #2476 F5 were "Yes. " (5 characters) and
+# "fire. " (6). When the following sentence also has to be split, such a piece
+# earns nothing and the existing bounded fallback applies; at 8 characters or
+# more the whole short sentence is kept so the next sentence can stay intact.
+MIN_SENTENCE_CHUNK_CHARS = 8
+
+
+def get_sentence_chunk_cut(text, limit, accept_terminal_abbreviations=True):
+    """Return the last sentence boundary cut at or before ``limit``, or None.
+
+    Reuses the aligner's abbreviation-aware splitter (Rule 15) so chunk
+    boundaries land between sentences instead of at the last space (#2465).
+    ``accept_terminal_abbreviations=False`` reproduces the #2465 policy for a
+    saved layout, before terminal clock marks and company suffixes were
+    accepted (#2495); new builds use the default.
+    Only a bounded window (``limit`` plus SENTENCE_CUT_LOOKAHEAD) is scanned,
+    so chunking a long entry costs the entry's length once across its pieces
+    instead of rescanning the shrinking suffix for every piece.
+
+    The cut consumes the whitespace after the current sentence up to ``limit``.
+    A sentence that ends before the cap is usable even when its separator run
+    continues past it; the next piece then starts inside that run and the
+    normal leading-separator normalization removes it. ``None`` means no
+    sentence ends within the budget; the caller has to make a bounded word or
+    hard cut, because a chunk cannot be unbounded.
+    """
+    from qwen_align import split_sentences
+
+    cut = None
+    for _start, end in split_sentences(
+            text[:limit + SENTENCE_CUT_LOOKAHEAD],
+            accept_ambiguous_starts=True,
+            accept_terminal_abbreviations=accept_terminal_abbreviations):
+        if end > limit:
+            break
+        boundary = end
+        while boundary < limit and boundary < len(text) and text[boundary].isspace():
+            boundary += 1
+        cut = boundary
+    return cut
+
+
+def get_legacy_chunk_cut(text, limit):
+    """Return the pre-#2465 chunk cut, for layouts saved before sentence cuts.
+
+    This is the ONE implementation of the old boundary. It is used only by
+    ``group_into_chunks(sentence_cuts=False)``, so delivery retry and scope
+    changes can reconstruct an exact ``chunks.json`` written by an older build
+    (Rule 15 / #2476 F2). New builds never take this path.
+    """
+    boundaries = list(re.finditer(r"\s+|[.!?。！？]", text[:limit]))
+    cut = boundaries[-1].end() if boundaries else limit
+    if cut < max(1, limit // 2):
+        cut = limit
+    return cut
+
+
+def get_bounded_word_chunk_cut(text, limit):
+    """Return a word-edge cut for one sentence that is longer than the budget.
+
+    The existing minimum-size guard is part of the fallback: a word edge under
+    half the limit becomes a hard cut. This is not the legacy layout: a stored
+    chunk from before #2465 goes through ``get_legacy_chunk_cut`` so its
+    punctuation boundaries are reproduced exactly.
+    """
+    boundaries = list(re.finditer(r"\s+", text[:limit]))
+    cut = boundaries[-1].end() if boundaries else limit
+    if cut < max(1, limit // 2):
+        cut = limit
+    return cut
+
+
+def get_chunk_grouping_profiles(script_entries=None):
+    """Ordered grouping parameters, current rules first.
+
+    A stored ``chunks.json`` is reconstructed by the first profile that matches
+    it. Delivery retry and scope partition share this order, so both recognise
+    a layout written before #2465 (``sentence_cuts`` False), a #2465 sentence
+    layout before terminal abbreviations were accepted (#2495), the CJK limits
+    (#1353) or narration coalescing.
+
+    Given ``script_entries``, profiles that cannot change this script's result
+    are dropped. A reduced CJK limit needs a Han or kana letter. Coalescing
+    cannot change grouping when the raw spoken flags are all missing or all
+    booleans. Retain both coalescing profiles for other legacy flags (#2496).
+    """
+    cjk_limits_values = (True, False)
+    coalesce_values = (True, False)
+    if script_entries is not None:
+        entries = [entry for entry in script_entries if isinstance(entry, dict)]
+        if not any(isinstance(entry.get("text"), str)
+                   and not entry["text"].isascii()
+                   and any(not char.isascii() and is_han_or_kana_letter(char)
+                           for char in entry["text"])
+                   for entry in entries):
+            cjk_limits_values = (True,)
+        # Heading splits can turn True into False. Older non-boolean flags
+        # need strict equality, including null versus an absent key.
+        if (all("spoken" not in entry for entry in entries)
+                or all(type(entry.get("spoken")) is bool for entry in entries)):
+            coalesce_values = (True,)
+    for sentence_cuts, terminal_abbreviations in (
+            (True, True), (True, False), (False, True)):
+        for cjk_limits in cjk_limits_values:
+            for coalesce_unlocated in coalesce_values:
+                yield {"cjk_limits": cjk_limits,
+                       "coalesce_unlocated": coalesce_unlocated,
+                       "sentence_cuts": sentence_cuts,
+                       "terminal_abbreviations": terminal_abbreviations}
+
+
+def get_chunk_content_key(rows):
+    """Ordered chunk text with separators removed, or None if unmeasurable.
+
+    A merge may add a space. A split piece may drop leading ``,;:`` and
+    whitespace. These changes leave the same key for every chunk cut with
+    the same speech preparation policy.
+    """
+    if not rows:
+        return None
+    parts = []
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("text"), str):
+            return None
+        parts.append(CHUNK_CONTENT_SEPARATORS.sub("", row["text"]))
+    return "".join(parts)
+
+
+def find_stored_chunk_grouping(script_entries, chunks, matches):
+    """First distinct grouping profile that reconstructs ``chunks``, or None.
+
+    ``matches(groups, chunks)`` applies the caller's authored fields. For each
+    speech preparation policy, a different content key rules out all other
+    ways of splitting or merging that prepared text (#2496). Layouts with
+    scene breaks can still match under the previous preparation policy.
+
+    Returns ``(profile, groups)`` or ``(None, None)``.
+    """
+    for coalesce_scene_breaks in (True, False):
+        if not coalesce_scene_breaks and not any(
+                has_scene_break(str(entry.get("text") or ""))
+                for entry in script_entries):
+            break
+        # The content key is invariant across chunk cuts for each scene-break
+        # policy. An older policy may leave standalone glyphs in the text.
+        for index, profile in enumerate(get_chunk_grouping_profiles(script_entries)):
+            if not coalesce_scene_breaks:
+                profile = {**profile, "coalesce_scene_breaks": False}
+            groups = group_into_chunks(script_entries, include_source_indices=True,
+                                       **profile)
+            if matches(groups, chunks):
+                return profile, groups
+            if index == 0:
+                stored_key = get_chunk_content_key(chunks)
+                grouped_key = get_chunk_content_key(groups)
+                if (stored_key is not None and grouped_key is not None
+                        and stored_key != grouped_key):
+                    break
+    return None, None
+
+
 def get_chunk_char_limit(text, base=MAX_CHUNK_CHARS):
     """Return the TTS chunk character limit, reduced for Chinese and Japanese.
 
@@ -791,13 +984,19 @@ def get_chunk_char_limit(text, base=MAX_CHUNK_CHARS):
 
 def group_into_chunks(script_entries, max_chars=MAX_CHUNK_CHARS,
                       review_sink=None, include_source_indices=False, cjk_limits=True,
-                      coalesce_unlocated=True):
+                      coalesce_unlocated=True, sentence_cuts=True,
+                      terminal_abbreviations=True, *, coalesce_scene_breaks=True):
     """Group consecutive entries by same speaker into chunks up to max_chars
 
     cjk_limits=False reproduces grouping from before the Chinese/Japanese
     limits (#1353), so chunks made then can still be recognised.
     coalesce_unlocated=False preserves the older missing/False spoken-context
-    boundaries for delivery retry. Rebuilds keep the current defaults.
+    boundaries for delivery retry. sentence_cuts=False reproduces the bounded
+    word/punctuation cut saved before #2465. terminal_abbreviations=False
+    reproduces the #2465 sentence cuts saved before clock marks and company
+    suffixes were accepted (#2495). coalesce_scene_breaks=False retains
+    layouts saved before #2521. Rebuilds keep the current defaults (see
+    get_chunk_grouping_profiles for the recognition order).
     """
     if not isinstance(max_chars, int) or isinstance(max_chars, bool) or max_chars < 1:
         raise ValueError("max_chars must be a positive integer")
@@ -806,7 +1005,8 @@ def group_into_chunks(script_entries, max_chars=MAX_CHUNK_CHARS,
         script_entries = [{**entry, "_source_entry_indices": [index]}
                           for index, entry in enumerate(script_entries)]
     script_entries = get_speakable_entries(script_entries,
-                                           review_sink=review_sink)
+                                           review_sink=review_sink,
+                                           coalesce_scene_breaks=coalesce_scene_breaks)
     if not script_entries:
         return []
 
@@ -867,10 +1067,29 @@ def group_into_chunks(script_entries, max_chars=MAX_CHUNK_CHARS,
         remaining = chunk["text"]
         limit = get_chunk_char_limit(chunk["text"], max_chars) if cjk_limits else max_chars
         while len(remaining) > limit:
-            boundaries = list(re.finditer(r"\s+|[.!?。！？]", remaining[:limit]))
-            cut = boundaries[-1].end() if boundaries else limit
-            if cut < max(1, limit // 2):
-                cut = limit
+            if sentence_cuts:
+                cut = get_sentence_chunk_cut(
+                    remaining, limit,
+                    accept_terminal_abbreviations=terminal_abbreviations)
+                if (cut is not None and limit >= MIN_SENTENCE_CHUNK_CHARS
+                        and cut < MIN_SENTENCE_CHUNK_CHARS):
+                    # A tiny leading sentence earns its own chunk only when
+                    # the next sentence can then stay intact. If that sentence
+                    # is itself over the budget, the tiny piece buys nothing
+                    # and the bounded fallback with its minimum-size guard
+                    # applies (#F5). At limits this small a sentence cut is
+                    # already the best available piece.
+                    if get_sentence_chunk_cut(
+                            remaining[cut:], limit,
+                            accept_terminal_abbreviations=terminal_abbreviations) is None:
+                        cut = None
+                if cut is None:
+                    # A single sentence exceeds the budget. Keep the existing
+                    # bounded word split as the last resort; punctuation and
+                    # clause separators are not boundaries on their own.
+                    cut = get_bounded_word_chunk_cut(remaining, limit)
+            else:
+                cut = get_legacy_chunk_cut(remaining, limit)
             piece = {**chunk, "text": remaining[:cut]}
             piece.pop("pause_after", None)
             bounded.append(piece)
@@ -981,7 +1200,7 @@ def _reclaim_export_staging(root_dir):
     result = reclaim_export_staging((root_dir, os.path.join(root_dir, CHAPTER_EXPORT_DIR),
                                      os.path.join(root_dir, 'voicelines')))
     for error in result['errors']:
-        logging.getLogger('AlexandriaUI').warning('Export staging recovery: %s', error)
+        logging.getLogger('AlexandriaUI').warning('Export staging recovery failed (%s diagnostic chars)', len(error))
     return result
 DEFAULT_CHAPTER_TEMPLATE = "{chapter_number} - {chapter_name}"
 CHAPTER_TEMPLATE_FIELDS = ("chapter_number", "chapter_name", "book_name",
@@ -1087,14 +1306,20 @@ def build_chapter_filename(template, number, title, ext, padding=2, book_name=""
 
 def build_chapter_filenames(groups, template, ext, padding=2, book_name="",
                             series_name="", volume_number="", numbers=None):
-    """Build one unique filename per chapter group or reject the template.
+    """Build one unique filename per chapter group with aligned chapter numbers.
 
     A custom template may omit ``{chapter_number}``, and chapter titles may
     repeat. Writing both groups to one path silently replaces the earlier
     chapter, so uniqueness is an export precondition rather than a best-effort
     cleanup after audio has already been rendered.
     """
-    numbers = list(numbers) if numbers is not None else range(1, len(groups) + 1)
+    if numbers is None:
+        numbers = range(1, len(groups) + 1)
+    else:
+        numbers = list(numbers)
+        groups = list(groups)
+        if len(numbers) != len(groups):
+            raise ValueError("Chapter groups and numbers must have the same length.")
     filenames = [build_chapter_filename(
         template, number, title, ext, padding=padding,
         book_name=book_name, series_name=series_name,
@@ -1218,7 +1443,7 @@ class ProjectManager:
                 print(f"TTS engine initialized (mode={self.engine.mode})")
                 return self.engine
             except Exception as e:
-                print(f"Failed to initialize TTS engine: {e}")
+                print(f"Failed to initialize TTS engine: {type(e).__name__}")
                 return None
 
     def _load_tts_config(self):
@@ -1472,7 +1697,7 @@ class ProjectManager:
                     break
                 suffix += 1
                 backup = self.chunks_path + f".corrupt.{suffix}"
-            logger.warning("chunks.json is corrupted; backing it up to %s and regenerating.", backup)
+            logger.warning("chunks.json is corrupted; backing it up to %s and regenerating.", get_safe_file_name(backup))
             try:
                 os.replace(self.chunks_path, backup)
             except OSError as error:
@@ -2566,7 +2791,8 @@ class ProjectManager:
             text = chunk["text"]
             instruct = chunk.get("instruct", "")
 
-            print(f"Generating chunk {index}: speaker={speaker}, instruct='{instruct}', text='{text[:50]}...'")
+            print(f"Generating chunk {index}: speaker={speaker}, "
+                  f"instruct={len(instruct or '')} chars, text={len(text)} chars")
 
             # Pass canonical speaker to the TTS engine so it uses the aliased config;
             # the identity anchor in force at this line (a character can change
@@ -2675,7 +2901,7 @@ class ProjectManager:
                 self._restore_cancelled_generation(chunk)
                 return False, AUDIO_GENERATION_CANCELLED
             except Exception as update_err:
-                print(f"Warning: Failed to update chunk {index} status to error: {update_err}")
+                print(f"Warning: Failed to update chunk {index} status to error: {type(update_err).__name__}")
             return False, str(e)
         finally:
             # Registered scratch retires only through its owner/identity proof;
@@ -2751,7 +2977,7 @@ class ProjectManager:
                     if isinstance(refusal, AudioGenerationCancelled) or is_audio_generation_cancelled():
                         return self._finish_speech_retry_failure(working_chunk, retry_budget, refusal)
                     print(f"Warning: Could not evaluate speech-retry eligibility for "
-                          f"{working_chunk.get('uid')}: {refusal}")
+                          f"{working_chunk.get('uid')}: {type(refusal).__name__}")
                     return self._finish_speech_retry_failure(working_chunk, retry_budget, mismatch_error)
             except Exception as error:
                 return self._finish_speech_retry_failure(working_chunk, retry_budget, error, record_attempt=attempt_started)
@@ -2851,7 +3077,7 @@ class ProjectManager:
                     load_kwargs["codec"] = extension
             return _load_audio_segment(full_path, **load_kwargs)
         except Exception as error:
-            print(f"Error loading audio segment {path}: {error}")
+            print(f"Error loading audio segment {get_safe_file_name(path)}: {type(error).__name__}")
             return None
 
     def _load_chunks_with_audio(self, cancel_check=None, progress_callback=None, chunks=None,
@@ -2962,7 +3188,7 @@ class ProjectManager:
                     mastering_callback({**mastering_report, "file": output_filename})
                 except Exception:
                     logging.getLogger('AlexandriaUI').warning(
-                        'MP3 was published, but its mastering callback failed.', exc_info=True)
+                        'MP3 was published, but its mastering callback failed.')
         except ExportCancelled:
             return False, "Merge cancelled"
         finally:
@@ -2971,7 +3197,7 @@ class ProjectManager:
                 staging.finish(remove=True)
             except OSError as error:
                 logging.getLogger('AlexandriaUI').warning(
-                    'MP3 export staging cleanup failed: %s', error)
+                    'MP3 export staging cleanup failed: %s', type(error).__name__)
         if skipped:
             return True, f"{output_filename} ({skipped} chunk(s) skipped — missing/corrupt audio)"
         return True, output_filename
@@ -3119,7 +3345,7 @@ class ProjectManager:
                         staging.finish(remove=True)
                     except OSError as error:
                         logging.getLogger('AlexandriaUI').warning(
-                            'Audacity export staging cleanup failed: %s', error)
+                            'Audacity export staging cleanup failed: %s', type(error).__name__)
 
                 if skipped:
                     return True, f"{zip_path} ({skipped} chunk(s) skipped — missing/corrupt audio)"
@@ -3264,8 +3490,8 @@ class ProjectManager:
                 timeout=export_timeout)
             if result != 0:
                 if progress_callback:
-                    progress_callback("FFmpeg stderr: " + stderr[-500:])
-                print(f"FFmpeg stderr: {stderr[-500:]}")
+                    progress_callback(f"FFmpeg failed (exit {result}, {len(stderr)} stderr chars)")
+                print(f"FFmpeg failed (exit {result}, {len(stderr)} stderr chars)")
                 return False, f"FFmpeg failed (exit {result})"
             mastering_report = None
             if mastering_before is not None:
@@ -3299,7 +3525,7 @@ class ProjectManager:
                     mastering_callback({**mastering_report, 'file': 'audiobook.m4b'})
                 except Exception:
                     logging.getLogger('AlexandriaUI').warning(
-                        'M4B was published, but its mastering callback failed.', exc_info=True)
+                        'M4B was published, but its mastering callback failed.')
 
         except ExportCancelled:
             return False, "Export cancelled"
@@ -3319,13 +3545,13 @@ class ProjectManager:
                         staging.finish(remove=True)
                     except OSError as error:
                         logging.getLogger('AlexandriaUI').warning(
-                            'M4B export staging cleanup failed: %s', error)
+                            'M4B export staging cleanup failed: %s', type(error).__name__)
             finally:
                 try:
                     publication.close()
                 except OSError:
                     logging.getLogger('AlexandriaUI').warning(
-                        'M4B source-cover temporary files could not be removed.', exc_info=True)
+                        'M4B source-cover temporary files could not be removed.')
 
         if skipped:
             return True, f"audiobook.m4b ({skipped} chunk(s) skipped — missing/corrupt audio)"
@@ -3610,7 +3836,7 @@ class ProjectManager:
                     staging.finish(remove=not retain_backup)
                 except OSError as error:
                     logging.getLogger('AlexandriaUI').warning(
-                        'Chapter export staging cleanup failed: %s', error)
+                        'Chapter export staging cleanup failed: %s', type(error).__name__)
 
     def _stage_chapter_export_plans(self, plans, chunks, options, pause_defaults,
                                     previous, chapters, changed_only, get_pairs,
@@ -3702,7 +3928,7 @@ class ProjectManager:
                     duration = get_chapter_plan_duration_ms(quality_plan)
                     if progress_callback:
                         progress_callback(
-                            f"Writing chapter {plan['number']} ({position + 1}/{len(plans)}): {plan['title'][:60]}")
+                            f"Writing chapter {plan['number']} ({position + 1}/{len(plans)})")
                     kwargs = {"bitrate": MP3_BITRATE} if options["format"] == "mp3" else {}
                     quality_reports = []
                     mastering_report = _export_audio_segment(
@@ -3810,7 +4036,7 @@ class ProjectManager:
                     try:
                         mastering_callback({**report, 'file': filename})
                     except Exception:
-                        logger.warning('Chapters were published, but their mastering callback failed.', exc_info=True)
+                        logger.warning('Chapters were published, but their mastering callback failed.')
         return result
 
     def _export_chapters(self, fmt="mp3", per_chunk_chapters=False,
@@ -4168,23 +4394,23 @@ class ProjectManager:
                         success, msg = future.result()
                         if success:
                             completed.append(idx)
-                            print(f"Chunk {idx} completed: {msg}")
+                            print(f"Chunk {idx} completed: {get_safe_file_name(msg)}")
                         elif (audio_owner is not None or idx in speech_retry_budgets) and msg == AUDIO_GENERATION_CANCELLED:
                             was_cancelled = True
                         elif is_oom_failure(msg) and (speech_retry_budgets.get(idx) is None
                                 or speech_retry_budgets[idx].allows_memory_stepdown()):
                             retryable_oom = workers > 1
                             oom_failed.append((idx, msg))
-                            print(f"Chunk {idx} failed (VRAM): {msg}")
+                            print(f"Chunk {idx} failed (VRAM)")
                         else:
                             hard_failed.append((idx, msg))
-                            print(f"Chunk {idx} failed: {msg}")
+                            print(f"Chunk {idx} failed")
                     except Exception as e:
                         oom_failure = is_oom_failure(e) and (speech_retry_budgets.get(idx) is None
                             or speech_retry_budgets[idx].allows_memory_stepdown())
                         retryable_oom = oom_failure and workers > 1
                         (oom_failed if oom_failure else hard_failed).append((idx, str(e)))
-                        print(f"Chunk {idx} error: {e}")
+                        print(f"Chunk {idx} error: {type(e).__name__}")
                     if not retryable_oom:
                         speech_retry_budgets.pop(idx, None)
                     if progress_callback:
@@ -4275,7 +4501,7 @@ class ProjectManager:
 
         reordered = []
         for key, group_indices in groups.items():
-            print(f"  Voice group '{key}': {len(group_indices)} chunks")
+            print(f"  Voice group '{get_safe_file_name(key)}': {len(group_indices)} chunks")
             reordered.extend(group_indices)
 
         return reordered
@@ -4319,7 +4545,7 @@ class ProjectManager:
             except Exception as error:
                 if isinstance(error, (AudioGenerationCancelled, SynthesisWorkspaceUnavailable)):
                     raise
-                print(f'MP3 conversion failed: {error}')
+                print(f'MP3 conversion failed: {type(error).__name__}')
                 path = workspace.copy_wav()
             workspace.check_completed(path)
             return os.path.relpath(path, workspace.directory.parent.parent)
@@ -4353,7 +4579,7 @@ class ProjectManager:
             if isinstance(e, AudioGenerationCancelled):
                 raise
             if "invalid file" not in str(e).lower():
-                print(f"MP3 conversion failed: {e}")
+                print(f"MP3 conversion failed: {type(e).__name__}")
             wav_filename = f"{filename_base}.wav"
             wav_filepath = os.path.join(self.voicelines_dir, wav_filename)
             fd, staged_wav = tempfile.mkstemp(prefix=".chunk-", suffix=".wav",
@@ -4381,7 +4607,7 @@ class ProjectManager:
                 if attempt < 2:
                     time.sleep(0.1 * (attempt + 1))
                 else:
-                    print(f"Warning: Could not delete temp file {temp_path}")
+                    print(f"Warning: Could not delete temp file {get_safe_file_name(temp_path)}")
 
     def _remove_batch_temp_file(self, idx):
         # Registered paths, including deferred/substituted ones, belong only to
@@ -4409,13 +4635,13 @@ class ProjectManager:
                 **({'recovery_parent': recovery_parent}
                        if recovery_parent is not None and chunk.get('_synthesis_receipt') is not None else {}),
                 **({'publication_admission': publication_admission} if publication_admission is not None else {}))
-            print(f"Chunk {idx} completed: {audio_path}")
+            print(f"Chunk {idx} completed: {get_safe_file_name(audio_path)}")
             return "completed", idx, audio_path
         except Exception as e:
             if isinstance(e, AudioGenerationCancelled) or is_audio_generation_cancelled():
                 self._restore_cancelled_generation(chunk)
                 return "cancelled", idx, AUDIO_GENERATION_CANCELLED
-            print(f"Error processing chunk {idx}: {e}")
+            print(f"Error processing chunk {idx}: {type(e).__name__}")
             try:
                 from speech_verification_receipt import get_speech_verification_error_fields
                 updated = self._update_generation_fields(chunk, status="error", error=str(e),
@@ -4677,7 +4903,7 @@ class ProjectManager:
                         # cancellation, and never unlink or reset under failed
                         # admission. Stages stay deferred; the original error
                         # is re-raised below with a secondary warning.
-                        logger.warning("Warning: audio generation admission failed during failed batch cleanup; deferring legacy temp retirement and state reset: %s: %s", type(admission_error).__name__, admission_error)
+                        logger.warning("Warning: audio generation admission failed during failed batch cleanup; deferring legacy temp retirement and state reset: %s", get_safe_error(admission_error))
                         cancelled = None
                     if cancelled:
                         for idx in batch_indices:
@@ -4695,12 +4921,12 @@ class ProjectManager:
                             try:
                                 self._remove_batch_temp_file(idx)
                             except Exception as cleanup_error:
-                                logger.warning("Warning: could not retire failed batch temp file for chunk %s: %s: %s", idx, type(cleanup_error).__name__, cleanup_error)
+                                logger.warning("Warning: could not retire failed batch temp file for chunk %s: %s", idx, get_safe_error(cleanup_error))
                                 continue
                         try:
                             self._reset_captured_generations(captured, indices, set())
                         except Exception as reset_error:
-                            logger.warning("Warning: could not reset generating state after failed batch: %s: %s", type(reset_error).__name__, reset_error)
+                            logger.warning("Warning: could not reset generating state after failed batch: %s", get_safe_error(reset_error))
                     raise
                 if is_audio_generation_cancelled():
                     for idx in batch_indices:

@@ -33,7 +33,6 @@ from core import (
     _get_saved_book_id,
     _gpu_lock, ensure_book_switch_allowed, ensure_saved_book_destination_available,
     _require_safe_filename,
-    _save_active_book_id,
     _saved_book_meta_path,
     get_active_book_id,
     process_state, is_task_running,
@@ -63,9 +62,11 @@ from utils import (atomic_json_write, backup_file_with_timestamp, file_lock,
                    get_timestamped_backup_path, is_generic_speaker, safe_load_json)
 from sound_design_registry import (ACTIVE_CUES, get_saved_sound_design_path,
                                    MAX_REGISTRY_BYTES)
-from project_scope_files import capture_scope_file, MAX_SCRIPT_BYTES
+from project_scope_files import capture_scope_file, MAX_SCOPE_METADATA_BYTES, MAX_SCRIPT_BYTES
 from collection_overview import MAX_OVERVIEW_BOOKS
+from voice_storage import translate_voice_storage_errors
 from speech_numbers import STATE_KEY as DATE_ORDER_KEY, DATE_ORDER_CHOICES
+from bracket_roles import BRACKET_ROLES_KEY, MODEL_SYSTEM_KEY, get_book_bracket_roles, is_model_system_allowed
 from sound_design_renditions import (ACTIVE_RENDITIONS, get_saved_sound_renditions_path,
                                      capture_sound_design_companions, MAX_RENDITION_BYTES)
 
@@ -155,9 +156,10 @@ def _saved_mutation_admission():
     """Book locks then the task mutex: never wait on a journal under the GPU lock."""
     with contextlib.ExitStack() as admission:
         try:
-            admission.enter_context(ensure_book_state(DATA_DIR, timeout=0.25))
-            admission.enter_context(ensure_saved_book_state(DATA_DIR, SCRIPTS_DIR, timeout=0.25))
-            admission.enter_context(_gpu_lock)
+            with translate_voice_storage_errors(book=True):
+                admission.enter_context(ensure_book_state(DATA_DIR, timeout=0.25))
+                admission.enter_context(ensure_saved_book_state(DATA_DIR, SCRIPTS_DIR, timeout=0.25))
+                admission.enter_context(_gpu_lock)
         except (TimeoutError, OSError, ValueError) as error:
             _raise_book_fault(error, 'Book is busy; try again.')
         yield
@@ -413,6 +415,23 @@ def _saved_repair_binding(path, old_bytes, new_bytes):
         raise HTTPException(status_code=409, detail='Saved script identity requires inspection; repair was not applied.') from error
 
 
+def _get_normalization_meta_replacement(path, new_script_bytes):
+    """Refresh a rewritten saved script's ``.meta.json`` records (Rule 15).
+
+    The companion keeps the book's other metadata; only the shared
+    normalization fields are rebound to the new script bytes. A companion that
+    is absent or cannot be parsed leaves no replacement (the read path already
+    fails closed on it), so the repair itself is not blocked. The refresh
+    reports read and parse failures through its return value and log, so this
+    repair path and the saved-review path call it the same way.
+    """
+    from readalong_export import get_refreshed_saved_script_metadata
+    meta_bytes = get_refreshed_saved_script_metadata(path, new_script_bytes)
+    if meta_bytes is None:
+        return {}
+    return {os.path.splitext(os.path.basename(path))[0] + ".meta.json": meta_bytes}
+
+
 def _publish_saved_repair(path, entries):
     if saved_script_is_active_source(DATA_DIR, path):
         raise HTTPException(status_code=409, detail=(
@@ -431,10 +450,77 @@ def _publish_saved_repair(path, entries):
     if os.path.lexists(backup):
         raise HTTPException(status_code=409, detail='Repair backup already exists; retry the repair.')
     replacements = {os.path.basename(path):new, os.path.basename(backup):old}
+    replacements.update(_get_normalization_meta_replacement(path, new))
     if binding is not None:
         replacements[os.path.basename(os.path.splitext(path)[0] + '.selection_binding.json')] = binding
     apply_book_state_locked(SCRIPTS_DIR, replacements, [])
     return backup
+
+
+def _published_run_strip_front_matter(active_state, source_path):
+    """The published run's recorded preparation choice, or None.
+
+    Admission writes script_generation_options before a run and cancellation
+    never reverts them, so state alone can describe a run that never published.
+    The run-spec receipt is accepted only when it is the attempt that published
+    the script; otherwise nothing is recorded and the comparison tries both.
+    """
+    import run_spec_receipt
+    from script_selection_binding import _path_digest
+    if not isinstance(active_state, dict):
+        return None
+    run_id = active_state.get('script_generation_published_run_id')
+    if not isinstance(run_id, str) or not run_id:
+        return None
+    try:
+        receipt = run_spec_receipt.load_receipt(DATA_DIR)
+        if (not isinstance(receipt, dict) or receipt.get('run_id') != run_id
+                or receipt.get('sha256') != active_state.get(run_spec_receipt.STATE_DIGEST)
+                or receipt.get('source_path_sha256') != _path_digest(source_path)):
+            return None
+    except (OSError, ValueError):
+        return None
+    options = receipt.get('options')
+    if isinstance(options, dict) and type(options.get('strip_front_matter')) is bool:
+        return options['strip_front_matter']
+    return None
+
+
+def _saved_book_strip_front_matter(active_state, script_bytes, source_path):
+    """Capture the book's own strip_front_matter policy for .meta.json."""
+    from literal_policy import get_literal_policy
+    try:
+        entries = json.loads(script_bytes)
+        policy = get_literal_policy(entries)
+    except (ValueError, TypeError, UnicodeError, RecursionError):
+        entries, policy = None, None
+    if isinstance(policy, dict) and type(policy.get('strip_front_matter')) is bool:
+        return policy['strip_front_matter']
+    if not isinstance(source_path, str) or not source_path:
+        return None
+    if Path(source_path).suffix.lower() == '.json':
+        # Carry the loaded saved book's recorded preparation choice across Save
+        # As without borrowing unrelated active-run script_generation_options.
+        # A book saved before the choice was recorded derives it from the
+        # script being saved, so re-saving records the preparation it matched.
+        try:
+            from script_selection_binding import _validate_saved_book_member
+            _, _, _, member_name = _validate_saved_book_member(
+                DATA_DIR, source_path, saved_books_root=SCRIPTS_DIR)
+            _, raw_meta = capture_scope_file(
+                SCRIPTS_DIR, f'{Path(member_name).stem}.meta.json',
+                limit=MAX_SCOPE_METADATA_BYTES, include_bytes=True)
+            if raw_meta is not None:
+                loaded_meta = json.loads(raw_meta)
+                if isinstance(loaded_meta, dict) and type(loaded_meta.get('strip_front_matter')) is bool:
+                    return loaded_meta['strip_front_matter']
+        except (OSError, ValueError, TypeError, RecursionError):
+            return None
+        if entries is None:
+            return None
+        from merge_integrity import get_saved_book_strip_front_matter
+        return get_saved_book_strip_front_matter(DATA_DIR, source_path, entries)
+    return _published_run_strip_front_matter(active_state, source_path)
 
 
 def _save_script_sync(request):
@@ -458,6 +544,8 @@ def _save_script_sync(request):
         validate_book_json_bytes(script_bytes, list, 422, "Active script")
         try:
             active_state = _read_selection_state(DATA_DIR, required=False)
+            bracket_roles = get_book_bracket_roles(active_state)
+            model_system = is_model_system_allowed(active_state)
         except (OSError, ValueError, TypeError, RecursionError) as error:
             raise HTTPException(status_code=409, detail=(
                 'Book state requires inspection; existing files were preserved.')) from error
@@ -494,6 +582,22 @@ def _save_script_sync(request):
         meta = {"book_id": book_id}
         if isinstance(active_state, dict) and active_state.get(DATE_ORDER_KEY) in DATE_ORDER_CHOICES:
             meta[DATE_ORDER_KEY] = active_state[DATE_ORDER_KEY]
+        # The book's bracket choice travels with it (#2808); absent means narration.
+        if bracket_roles:
+            meta[BRACKET_ROLES_KEY] = bracket_roles
+        if model_system:
+            meta[MODEL_SYSTEM_KEY] = True
+        strip_front_matter = _saved_book_strip_front_matter(
+            active_state, script_bytes, active_state.get('input_file_path'))
+        if strip_front_matter is not None:
+            meta['strip_front_matter'] = strip_front_matter
+        from readalong_export import (get_recorded_source_normalizations,
+                                      get_saved_script_normalization_metadata)
+        meta.update(get_saved_script_normalization_metadata(
+            get_recorded_source_normalizations(
+                SCRIPT_PATH, active_state.get('input_file_path'),
+                strip_front_matter=strip_front_matter),
+            script_bytes))
         replacements = {os.path.basename(dest): script_bytes,
             f"{safe_name}.meta.json": json.dumps(meta).encode("utf-8")}
         if binding_raw is not None:
@@ -585,10 +689,8 @@ def _save_script_sync(request):
 @router.post("/api/scripts/save")
 async def save_script(request: ScriptSaveRequest):
     """Save the current annotated_script.json (and voice_config.json) under a name."""
-    try:
+    with translate_voice_storage_errors(book=True):
         return await asyncio.to_thread(_save_script_sync, request)
-    except TimeoutError as exc:
-        raise HTTPException(status_code=409, detail="Book is busy; try saving again.") from exc
 
 
 class ScriptLoadRequest(BaseModel):
@@ -602,10 +704,8 @@ def _refuse_inspection(detail):
 @router.post("/api/scripts/load")
 async def load_script(request: ScriptLoadRequest):
     'Load a saved script, replacing the current annotated_script.json and chunks.'
-    try:
+    with translate_voice_storage_errors(book=True):
         return await asyncio.to_thread(_load_script_sync, request)
-    except TimeoutError as exc:
-        raise HTTPException(status_code=409, detail="Book is busy; try loading again.") from exc
 
 
 def _load_script_sync(request: ScriptLoadRequest):
@@ -736,6 +836,20 @@ def _load_script_sync(request: ScriptLoadRequest):
             state[DATE_ORDER_KEY] = saved_order
         else:
             state.pop(DATE_ORDER_KEY, None)
+        # So does its bracket choice (#2808); absent means narration.
+        try:
+            metadata = safe_load_json(_saved_book_meta_path(safe_name), default={})
+            bracket_roles = get_book_bracket_roles(metadata)
+            model_system = is_model_system_allowed(metadata)
+        except ValueError:
+            _refuse_inspection('The saved book metadata requires inspection; existing files were preserved.')
+        if bracket_roles:
+            state[BRACKET_ROLES_KEY] = bracket_roles
+        else:
+            state.pop(BRACKET_ROLES_KEY, None)
+        state.pop(MODEL_SYSTEM_KEY, None)
+        if model_system:
+            state[MODEL_SYSTEM_KEY] = True
         replacements = {os.path.relpath(SCRIPT_PATH, DATA_DIR): script_bytes,
                         "state.json": json.dumps(state, ensure_ascii=False, indent=2).encode("utf-8")}
         if _ledger_raw is not None:
@@ -1006,7 +1120,7 @@ def _apply_speaker_repair_sync(name: str, request: SpeakerRepairRequest):
             raise HTTPException(status_code=400, detail="expected_sha256 from preview is required.")
         safe_name = _require_saved_book_name(name)
         path = os.path.join(SCRIPTS_DIR, f"{safe_name}.json")
-        try:
+        with translate_voice_storage_errors(book=True):
             with file_lock(path, timeout=0.25), contextlib.ExitStack() as locks:
                 for companion in _get_saved_book_companions(path):
                     locks.enter_context(file_lock(companion, timeout=0.25))
@@ -1036,6 +1150,8 @@ def _apply_speaker_repair_sync(name: str, request: SpeakerRepairRequest):
                     os.path.basename(path): json.dumps(repair["entries"], ensure_ascii=False, indent=2).encode("utf-8"),
                     os.path.basename(backup): script_bytes,
                 }
+                replacements.update(_get_normalization_meta_replacement(
+                    path, replacements[os.path.basename(path)]))
                 binding = _saved_repair_binding(path, script_bytes, replacements[os.path.basename(path)])
                 if binding is not None:
                     replacements[os.path.basename(os.path.splitext(path)[0] + '.selection_binding.json')] = binding
@@ -1060,8 +1176,6 @@ def _apply_speaker_repair_sync(name: str, request: SpeakerRepairRequest):
                                                  get_saved_sound_design_path(path),
                                                  get_saved_sound_renditions_path(path))]
                 apply_book_state_locked(SCRIPTS_DIR, replacements, removals)
-        except TimeoutError as exc:
-            raise HTTPException(status_code=409, detail="Script is busy; preview it again.") from exc
         return {"status": "repaired", "backup": os.path.basename(backup),
                 "changes": repair["changes"],
                 "voice_config_invalidated": bool(voice_backup),
@@ -1140,7 +1254,5 @@ def _delete_script_sync(name):
 @router.delete("/api/scripts/{name}")
 async def delete_script(name: str):
     """Delete a saved script."""
-    try:
+    with translate_voice_storage_errors(book=True):
         return await asyncio.to_thread(_delete_script_sync, name)
-    except TimeoutError as exc:
-        raise HTTPException(status_code=409, detail="Book is busy; try deleting again.") from exc

@@ -93,7 +93,7 @@ SUNG_HINT = "Sung rather than spoken."
 SET_APART_HINT = "Set apart from the surrounding narration - a distinct voice."
 
 # Angle brackets wrap a span that is delivered differently: a precognition
-# vision in mushoku16 ("<I saw the figure of a person.>"), a public
+# vision in seriesa16 ("<I saw the figure of a person.>"), a public
 # announcement elsewhere in the library ("<Today's temperature stands at
 # -7C...>"). The brackets themselves are never spoken. Requires real content
 # between them so a stray comparison or an emoticon is not mistaken for a span.
@@ -204,6 +204,11 @@ def strip_emoji_dividers(text):
 _SCENE_BREAK_RE = re.compile(
     r"\s*(?:[" + re.escape(SPEECH_BREAKS.replace("*", "").replace("_", ""))
     + r"]+|(?<![\w*_])[*_]+(?![\w*_]))\s*")
+
+
+def has_scene_break(text):
+    """Whether the scene-break fold would find a divider in text."""
+    return bool(_SCENE_BREAK_RE.search(text) or _EMOJI_RUN.search(text))
 
 
 def get_scene_break_text(text):

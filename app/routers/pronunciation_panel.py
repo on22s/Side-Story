@@ -20,13 +20,14 @@ from book_state_transaction import ensure_book_state, get_book_operation_token
 from core import (project_manager, run_claimed_task_worker, process_state, ensure_book_switch_allowed,
                   is_task_running, _gpu_lock)
 from routers.editor import (check_chunk_identity, SCRIPT_PATH, _ensure_editor_chunks,
-                            get_editor_book_identity, get_snapshot_digest)
+                            _refuse_unusable_delivery_clips, get_editor_book_identity, get_snapshot_digest)
 from project import get_speaker, get_occurrence_speech_projection
 from speech_numbers import STATE_KEY as DATE_ORDER_KEY, get_book_date_order_status
 from speech_text import get_prelexicon_speech_normalization
 from tts import (is_voice_config_present, get_chunk_render_voice_selection)
 from timeline_anchors import resolve_timeline_anchors
 from utils import atomic_json_write, file_lock, safe_load_json
+from voice_storage import translate_book_storage_errors
 
 router = APIRouter()
 MAX_DOCUMENT_BYTES = 1024 * 1024
@@ -160,6 +161,8 @@ def generate_pronunciation_audition(request):
                 raise HTTPException(status_code=422, detail='Repair invalid voice configuration before auditioning.') from error
             if not isinstance(voices, dict):
                 raise HTTPException(status_code=422, detail='Voice configuration must contain an object.')
+            # A line whose delivery clip cannot be used is refused, as generation refuses it.
+            _refuse_unusable_delivery_clips(chunks, [request.index], voices=voices)
             voices = resolve_timeline_anchors(voices, chunks)
             speaker, voices, _ = get_chunk_render_voice_selection(
                 voices, get_speaker(row), row, request.index)
@@ -465,7 +468,7 @@ def get_date_order_view():
     data_dir = os.path.dirname(SCRIPT_PATH)
     # A book switch between reading the status and the token would pair one book's
     # order with another's token, and a save against that token would then succeed.
-    with ensure_book_state(data_dir):
+    with translate_book_storage_errors(), ensure_book_state(data_dir):
         return _get_date_order_view_locked(data_dir)
 
 
@@ -487,7 +490,7 @@ def save_date_order(request):
     """
     data_dir = os.path.dirname(SCRIPT_PATH)
     state_path = os.path.join(data_dir, 'state.json')
-    with ensure_book_state(data_dir), file_lock(state_path):
+    with translate_book_storage_errors(), ensure_book_state(data_dir), file_lock(state_path):
         if _get_date_order_view_locked(data_dir)['book_token'] != request.expected_book_token:
             raise HTTPException(status_code=409, detail='Active book changed; reload before choosing a date order.')
         # Preparation must not change under a render that already prepared its text.

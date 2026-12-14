@@ -10,24 +10,39 @@ review pass then loads that file and applies the mappings deterministically, so 
 can "re-run review with the nicknames in mind". The file is plain JSON and meant to
 be human-editable before you re-run the review.
 """
+if __name__ == '__main__':
+    from review_startup import install_path_free_excepthook
+    install_path_free_excepthook()
+
 import os
-from core import llm_timeout_seconds
+from core import llm_timeout_seconds, NICKNAME_EVIDENCE_MARKER
+from alias_registry_apply import get_nickname_book_key, save_alias_reasons
+from book_state_transaction import ensure_book_state
 import sys
 import json
 import re
 import time
+import unicodedata
 import argparse
+from contextlib import ExitStack
 from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
-from config_settings import load_app_config
+from config_settings import load_app_config, get_llm_retry_delay_settings
 from llm_provider import get_effective_authorization, make_run_client
 from generate_script import LLMGenParams, call_llm_for_object, ensure_run_request_params
 from utils import safe_load_json, file_lock, atomic_json_write, extract_json_object, warn_unparseable_llm_json, get_runtime_data_dir, get_app_config_path
 from llm_bench import ensure_cached_or_benchmarked_concurrency
+from review_startup import get_safe_file_name, get_safe_load_error, get_safe_model_name
 from lmstudio_settings import ensure_ideal_settings, get_active_llm_config, TokenBudgetError
+from silent_word_characters import (ZERO_WIDTH_JOINER, ZERO_WIDTH_NON_JOINER,
+                                    remove_silent_word_characters)
 
 # Reuse the group/narrator guards so we never propose collapsing two characters.
-from speaker_identity import (is_speaker_merge_allowed, get_validated_alias_graph,
+from speaker_identity import (get_case_folded,
+                              get_normalized_speaker_label,
+                              is_abugida_character,
+                              is_speaker_merge_allowed,
+                              get_validated_alias_graph,
                               get_safe_alias_proposals)
 
 # Reuse the codebase's one near-miss-label similarity check (Rule 15) — here it
@@ -74,10 +89,56 @@ def _entry_text(e):
     return (e.get("text") or "").strip()
 
 
+def _fold_name_words(text):
+    """Lower-case `text` for name matching, without the characters that change no word.
+
+    Besides soft hyphens and word joiners, a ZWJ or ZWNJ after an abugida
+    character goes: there it only picks a glyph form, so `क्‍ष` and `क्ष` are one
+    name, as they are one identity key. Elsewhere it stays, so a Persian ZWNJ
+    still separates words here exactly as before.
+
+    The text is NFC-normalised, so decomposed accents match composed ones. A
+    combining mark NFC leaves outside an abugida goes too: Arabic harakat,
+    Hebrew niqqud and other optional marks, which the identity key also drops
+    (#2705). Abugida marks stay; `_mask_abugida_marks` keeps them in the word.
+    """
+    text = unicodedata.normalize("NFC", get_case_folded(remove_silent_word_characters(text)))
+    kept = []
+    for char in text:
+        if (unicodedata.category(char) in ("Mn", "Mc")
+                and not is_abugida_character(char)):
+            continue
+        if (char in (ZERO_WIDTH_JOINER, ZERO_WIDTH_NON_JOINER)
+                and kept and is_abugida_character(kept[-1])):
+            continue
+        kept.append(char)
+    return "".join(kept)
+
+
+def _mask_abugida_marks(text):
+    """`text` with each abugida mark as `a`.
+
+    `\\w` does not match combining marks, so a Devanagari, Bengali, Thai, ...
+    name was cut at every vowel sign and virama and its fragments matched inside
+    other words (#2666). Masking keeps those marks inside their word for the
+    token and word-boundary tests; the result has the same length, so its spans
+    index `text`. `_fold_name_words` has already dropped other scripts' marks.
+    """
+    masked = []
+    for char in text:
+        if unicodedata.category(char) in ("Mn", "Mc") and is_abugida_character(char):
+            masked.append("a")
+        else:
+            masked.append(char)
+    return "".join(masked)
+
+
 def _name_tokens(name):
     """Lowercased word tokens of a name, ignoring parenthetical qualifiers and short stopwords."""
     base = re.sub(r"\(.*?\)", " ", name)  # drop "(INTERNAL)" etc.
-    toks = re.findall(r"[^\W\d_]+(?:'[^\W\d_]*)*", base.lower())
+    low = _fold_name_words(base)
+    toks = [low[m.start():m.end()] for m in re.finditer(
+        r"[^\W\d_]+(?:'[^\W\d_]*)*", _mask_abugida_marks(low))]
     return [t for t in toks if (len(t) >= 3 or not t.isascii())
             and t not in {"the", "and", "voice", "echo"}]
 
@@ -91,7 +152,7 @@ def collect_context(entries, max_per_speaker=6, max_cooccur=300):
     samples = {}
     for e in entries:
         sp, txt = _entry_speaker(e), _entry_text(e)
-        if not sp or not txt:
+        if not get_normalized_speaker_label(sp) or not txt:
             continue
         lines = samples.setdefault(sp, [])
         if len(lines) < max_per_speaker:
@@ -123,15 +184,16 @@ def collect_context(entries, max_per_speaker=6, max_cooccur=300):
         txt = _entry_text(e)
         if not txt or len(txt) > 600:
             continue
-        low = txt.lower()
+        low = _fold_name_words(txt)
+        masked = _mask_abugida_marks(low)
         hits = set()
-        for start in word_starts.finditer(low):
+        for start in word_starts.finditer(masked):
             node = token_tree
             for offset in range(start.start(), len(low)):
                 node = node.get(low[offset])
                 if node is None:
                     break
-                following = low[offset + 1:offset + 2]
+                following = masked[offset + 1:offset + 2]
                 if None in node and (not following or not (following.isalnum() or following == "_")):
                     hits.add(node[None])
             if len(hits) >= 2:
@@ -184,7 +246,7 @@ def _parse_alias_response(raw, speakers, existing_aliases=None):
         if not isinstance(variant, str) or not isinstance(canonical, str):
             continue
         variant, canonical = variant.strip(), canonical.strip()
-        if not variant or not canonical:
+        if not get_normalized_speaker_label(variant) or not get_normalized_speaker_label(canonical):
             continue
         actual_variant = resolve_speaker_label(variant, speakers)
         if not actual_variant:  # only aliases that actually appear as a label
@@ -270,9 +332,9 @@ def find_nicknames(client, model_name, entries, existing_aliases=None,
     # from another book in the series is dead weight - and with a multi-book shared
     # registry (--append across a whole batch) that dead weight is what was blowing
     # the context budget below, since it's otherwise dumped into every chunk uncounted.
-    speaker_set = {sp.strip().lower() for sp in speakers}
+    speaker_set = {get_case_folded(sp.strip()) for sp in speakers}
     existing_aliases = {k: v for k, v in (existing_aliases or {}).items()
-                        if k.strip().lower() in speaker_set}
+                        if get_case_folded(k.strip()) in speaker_set}
     budget = _prompt_char_budget(context_length, max_tokens, len(NICKNAME_SYSTEM_PROMPT))
 
     def get_prompt(roster, snapshot, ev_lines):
@@ -409,7 +471,7 @@ def get_existing_aliases(path):
     return current
 
 
-def save_discovered_aliases(path, aliases, roster=()):
+def save_discovered_aliases(path, aliases, roster=(), *, book_key=None, evidence=None):
     """Merge discovery into the latest registry without replacing human edits."""
     with file_lock(path):
         current = get_existing_aliases(path)
@@ -418,6 +480,10 @@ def save_discovered_aliases(path, aliases, roster=()):
         merged.update(safe)
         if safe or not os.path.exists(path):
             atomic_json_write(merged, path, allow_nonatomic_fallback=False)
+            if book_key:
+                reasons = {variant: reason for variant, reason in (evidence or {}).items()
+                           if variant in safe and aliases.get(variant) == safe[variant]}
+                save_alias_reasons(path, merged, book_key=book_key, discoveries=reasons)
     return merged
 
 
@@ -435,7 +501,7 @@ def main():
     aliases_path = args.aliases_file or os.path.join(data_dir, "character_aliases.json")
 
     if not os.path.exists(script_path):
-        print(f"Error: script not found: {script_path}")
+        print(f"Error: script not found: {get_safe_file_name(script_path)}")
         sys.exit(1)
 
     with open(script_path, "r", encoding="utf-8") as f:
@@ -450,12 +516,12 @@ def main():
             with open(aliases_path, "r", encoding="utf-8") as f:
                 existing = get_validated_alias_map(json.load(f))
         except (OSError, ValueError) as error:
-            print(f"Error: invalid alias registry: {error}")
+            print(f"Error: invalid alias registry: {get_safe_load_error(error)}")
             sys.exit(1)
     try:
         get_existing_aliases(aliases_path)
     except (OSError, ValueError) as error:
-        print(f"Error: invalid alias registry: {error}")
+        print(f"Error: invalid alias registry: {get_safe_load_error(error)}")
         sys.exit(1)
 
     config_path = get_app_config_path(data_dir, root, base)
@@ -464,7 +530,7 @@ def main():
     base_url = llm.get("base_url", "")
     model_name = llm.get("model_name", "local-model")
     llm_mode = config.get("llm_mode", "local")
-    print(f"Using model: {model_name}")
+    print(f"Using model: {get_safe_model_name(model_name)}")
 
     # Self-heal LM Studio's load settings every run before deciding what
     # context_length is safe to chunk evidence against - covers the case
@@ -499,10 +565,7 @@ def main():
         provider_extra_body=llm.get("provider_extra_body"),
         structured_output=llm.get("structured_output", "auto"),
         api_retry_limit=llm.get("api_retry_limit"),
-        retry_initial_delay_seconds=llm.get("retry_initial_delay_seconds", 1),
-        retry_multiplier=llm.get("retry_multiplier", 2),
-        retry_max_delay_seconds=llm.get("retry_max_delay_seconds", 30),
-        retry_jitter=llm.get("retry_jitter", 0.2),
+        **get_llm_retry_delay_settings(llm),
         on_api_exhaustion=llm.get("on_api_exhaustion", "fail"))
     existing = get_existing_aliases(aliases_path)
 
@@ -511,17 +574,31 @@ def main():
                                        context_length=context_length,
                                        concurrency=concurrency, params=params)
 
+    reasons = {variant: str(evidence[variant]) for variant in aliases if evidence.get(variant)}
     if aliases:
         print(f"\nFound {len(aliases)} nickname/alias mapping(s):")
         for variant, canonical in aliases.items():
-            why = evidence.get(variant, "")
-            print(f"  '{variant}' -> '{canonical}'" + (f"   ({why})" if why else ""))
+            print(f"  '{variant}' -> '{canonical}'")
+        # The evidence often quotes the book. This marker line stays out of
+        # the task log; batch review's report shows it (#2868). ASCII JSON,
+        # so it prints on any stdout encoding (#2062).
+        if reasons:
+            print(f"{NICKNAME_EVIDENCE_MARKER}: {json.dumps(reasons)}")
     else:
         print("\nNo new nicknames found.")
 
-    merged = save_discovered_aliases(aliases_path, aliases,
-                                     roster=collect_context(entries, max_cooccur=0)[0])
-    print(f"\nAlias file saved to: {aliases_path} ({len(merged)} total entries)")
+    roster = collect_context(entries, max_cooccur=0)[0]
+    with ExitStack() as locks:
+        try:
+            locks.enter_context(ensure_book_state(data_dir, recover=False))
+            book_key = get_nickname_book_key(data_dir, script_path, entries)
+        except (OSError, ValueError, RecursionError):
+            # The registry is shared. Only the evidence needs a verified book.
+            book_key = None
+            print("WARNING: Book unavailable. Saving aliases without nickname reasons.")
+        merged = save_discovered_aliases(aliases_path, aliases, roster=roster,
+                                         book_key=book_key, evidence=reasons)
+    print(f"\nAlias file saved to: {get_safe_file_name(aliases_path)} ({len(merged)} total entries)")
     print("Task find_nicknames completed successfully.")
 
 

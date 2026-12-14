@@ -30,7 +30,8 @@ from fastapi import HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 
 from character_evidence import aliases_for
-from speaker_identity import is_speaker_merge_allowed
+from speaker_identity import (get_case_folded, get_look_alike_key, get_normalized_speaker_label,
+                              is_speaker_merge_allowed)
 from audio_generation_owner import (AUDIO_GENERATION_CANCELLED, AudioGenerationCancelled, AudioGenerationOwner,
                                     ensure_audio_generation_owner, get_audio_generation_owner)
 from project import ProjectManager
@@ -46,7 +47,8 @@ from run_history import finish_run, prune_runs, record_artifact, start_run
 from experiments.gpu_guard import acquire_gpu_lock, release_gpu_lock
 from task_ownership import (acquire_task_lease, ensure_startup_recovery, get_task_resource_path,
                             ensure_task_resources_available, TaskOwnershipBusy)
-from review_startup import record_failure
+from review_startup import (get_exception_evidence, get_safe_command_line, get_safe_error,
+                            get_safe_file_name, record_failure)
 from windows_subprocess_owner import WindowsOwnerCleanupError
 
 
@@ -58,20 +60,25 @@ class AppError(HTTPException):
 
     ``message_key`` (and optional ``message_values``) travel beside ``detail`` so
     the browser can translate the sentence without changing what tests, logs and
-    non-browser clients still read. Plain ``HTTPException`` keeps FastAPI's
-    default handler, so unconverted raise sites behave exactly as before.
+    non-browser clients still read. ``data`` carries structured facts the
+    browser formats itself, such as the changed Setup settings (#2798); it is
+    not a placeholder set. Plain ``HTTPException`` keeps FastAPI's default
+    handler, so unconverted raise sites behave exactly as before.
     """
 
-    def __init__(self, status_code, message, *, key, values=None, headers=None):
+    def __init__(self, status_code, message, *, key, values=None, headers=None, data=None):
         super().__init__(status_code=status_code, detail=message, headers=headers)
         self.message_key = key
         self.message_values = values or {}
+        self.data = data or {}
 
 
 async def handle_app_error(_request, exc: AppError):
     body = {"detail": exc.detail, "message_key": exc.message_key}
     if exc.message_values:
         body["message_values"] = exc.message_values
+    if exc.data:
+        body["data"] = exc.data
     return JSONResponse(status_code=exc.status_code, content=body, headers=exc.headers)
 
 
@@ -91,7 +98,8 @@ def _warn_corrupted_json(kind: str, path: str, action: str, e: Exception) -> Non
     falling back to some default. Shared by every site that catches a JSON
     parse failure on a config/state/manifest file - keeps the message format
     in one place instead of over a dozen independently-written copies."""
-    logger.warning(f"Corrupted {kind} at {path}, {action}: {e}")
+    reason = get_safe_error(e) if isinstance(e, (OSError, json.JSONDecodeError)) else type(e).__name__
+    logger.warning(f"Corrupted {kind} at {get_safe_file_name(path)}, {action}: {reason}")
 
 
 def _load_manifest(path, *, for_update=False, record_diagnostics=True):
@@ -108,7 +116,7 @@ def _load_manifest(path, *, for_update=False, record_diagnostics=True):
         entries = safe_load_json(path, default=[], record_diagnostics=record_diagnostics)
     valid = [entry for entry in entries if isinstance(entry, dict)]
     if len(valid) != len(entries):
-        logger.warning("Ignoring malformed entries in manifest %s", path)
+        logger.warning("Ignoring malformed entries in manifest %s", get_safe_file_name(path))
     return valid
 
 
@@ -168,7 +176,7 @@ def check_disk_space(path, required_gb):
         free_gb = stat.free / (1024 ** 3)
         return free_gb >= required_gb, free_gb
     except (OSError, ValueError) as e:
-        logger.warning(f"Could not check disk space for {path}: {e}")
+        logger.warning(f"Could not check disk space for {get_safe_file_name(path)}: {get_safe_error(e)}")
         return False, 0.0
 
 
@@ -239,11 +247,6 @@ def get_active_book_id(*, state=None) -> Optional[str]:
     return secure_filename(stem) or None
 
 
-def _save_active_book_id(book_id: str, input_path: Optional[str] = None) -> None:
-    from book_state_transaction import apply_book_input_selection
-    apply_book_input_selection(DATA_DIR, input_path, secure_filename(book_id))
-
-
 def _saved_book_meta_path(name: str) -> str:
     return os.path.join(SCRIPTS_DIR, f"{name}.meta.json")
 
@@ -258,16 +261,92 @@ CAST_MAJOR_LINE_THRESHOLD = 25
 
 
 def _norm_name(name: str) -> str:
-    """Normalize a character name for matching: lowercase, trimmed, collapsed spaces."""
-    return re.sub(r"\s+", " ", (name or "").strip().lower())
+    """Normalize a character name for matching: case-folded, trimmed, collapsed spaces."""
+    return re.sub(r"\s+", " ", get_case_folded((name or "").strip()))
+
+
+def get_cast_member_identity(key: str) -> str:
+    """Return the speaker a stored member key names: its name part folded as
+    `_norm_name` folds, a generic key's book scope kept exact (#2665)."""
+    name, scope, book = key.partition("::")
+    return get_case_folded(name) + scope + book
+
+
+_MAX_SHOWN_MEMBER_CHARS = 80
+_MAX_SHOWN_CODE_POINTS = 32
+_MAX_LISTED_MEMBERS = 8
+
+
+def _get_code_point_text(name: str, first_difference: int) -> str:
+    """At most `_MAX_SHOWN_CODE_POINTS` code points of `name`. A longer name
+    starts at `first_difference`, so the window holds the code point that sets
+    it apart from its look-alike. `…` marks the code points left out."""
+    start = 0
+    if len(name) > _MAX_SHOWN_CODE_POINTS:
+        start = min(first_difference, len(name) - _MAX_SHOWN_CODE_POINTS)
+    end = start + _MAX_SHOWN_CODE_POINTS
+    points = [f"U+{ord(char):04X}" for char in name[start:end]]
+    return " ".join((["…"] if start else []) + points + (["…"] if end < len(name) else []))
+
+
+def get_member_spelling_list(names: list) -> str:
+    """The `{members}` value of the doubled-member 409 (#2717).
+
+    Each name is in double quotes, so a name that holds `, ` stays one name in
+    the joined list. A name over `_MAX_SHOWN_MEMBER_CHARS` is cut, and `…`
+    after the closing quote marks the cut. Code points are added only to names
+    that would otherwise look like another listed name (`get_look_alike_key`),
+    such as the two Malayalam chillu encodings. Names past
+    `_MAX_LISTED_MEMBERS` are counted as `… +N`. Every part is a symbol or a
+    name, so the value reads the same in each catalog language."""
+    shown = [name[:_MAX_SHOWN_MEMBER_CHARS] for name in names]
+    alike = {}
+    for name, text in zip(names, shown):
+        alike.setdefault(get_look_alike_key(text), set()).add(name)
+    labels = []
+    for name, text in zip(names[:_MAX_LISTED_MEMBERS], shown):
+        label = json.dumps(text, ensure_ascii=False) + ("…" if text != name else "")
+        group = alike[get_look_alike_key(text)]
+        if len(group) > 1:
+            first_difference = len(os.path.commonprefix(sorted(group)))
+            points = _get_code_point_text(name, first_difference)
+            peers = [peer for peer in names[:_MAX_LISTED_MEMBERS]
+                     if peer != name and peer in group]
+            if any(points == _get_code_point_text(peer, first_difference) for peer in peers):
+                # Equal windows can hide a later difference or a repeated
+                # suffix. Show each first mismatch, numbered from 1. An
+                # empty set marks a name that ends before that position.
+                offsets = sorted({len(os.path.commonprefix([name, peer])) for peer in peers})
+                points = " ".join(f"{i + 1}=U+{ord(name[i]):04X}" if i < len(name)
+                                  else f"{i + 1}=∅" for i in offsets)
+            label += " (" + points + ")"
+        labels.append(label)
+    if len(names) > _MAX_LISTED_MEMBERS:
+        labels.append(f"… +{len(names) - _MAX_LISTED_MEMBERS}")
+    return ", ".join(labels)
+
+
+def get_stored_member_key(pool: dict, key: str) -> str:
+    """Return the key of the one member of `pool` that is the same speaker as
+    `key`, or `key` itself when there is none. Several such members (saved
+    apart before #2665 merged their spellings) are refused with a 409 that
+    names them, because choosing one would silently drop the other's voice."""
+    identity = get_cast_member_identity(key)
+    found = sorted(k for k in pool if get_cast_member_identity(k) == identity)
+    if len(found) > 1:
+        members = get_member_spelling_list([str(pool[k].get("name", k)) for k in found])
+        raise AppError(409, f"These cast members are now one speaker: {members}. "
+                            "Remove the ones you do not want from the cast, then try again.",
+                       key="error.voice.cast_members_one_speaker", values={"members": members})
+    return found[0] if found else key
 
 
 def add_known_label(known_as, name: str) -> list:
     """Return `known_as` with `name` appended unless an equivalent spelling is
     already there (compared with _norm_name). Generic labels ("Man 1") are not
     identities and are never remembered."""
-    labels = [str(x) for x in (known_as or []) if str(x).strip()]
-    if not name or not name.strip() or is_generic_speaker(name):
+    labels = [str(x) for x in (known_as or []) if get_normalized_speaker_label(x)]
+    if not name or not get_normalized_speaker_label(name) or is_generic_speaker(name):
         return labels
     if _norm_name(name) in {_norm_name(x) for x in labels}:
         return labels
@@ -291,8 +370,12 @@ def get_member_labels(entry: dict, aliases: Optional[dict] = None) -> list:
 
 
 def get_cast_member_key(name: str, book_id: Optional[str]) -> str:
-    """Return a cross-book key, scoping generic labels to one book."""
-    key = _norm_name(name)
+    """Return a cross-book key, scoping generic labels to one book.
+
+    The key is stored in voice_library.json, so it keeps main's `lower()`
+    bytes: a library saved before #2665 keeps every key. Find an existing
+    member with `get_stored_member_key`, which compares the shared fold."""
+    key = re.sub(r"\s+", " ", (name or "").strip().lower())
     if is_generic_speaker(name):
         if not book_id:
             raise ValueError(f"Book identity is required for generic character '{name}'.")
@@ -403,7 +486,7 @@ def get_script_line_counts(script):
                 logger.warning("Ignoring malformed script entry when counting lines")
                 continue
             speaker = (entry.get("speaker") or entry.get("type") or "").strip()
-            if speaker and (entry.get("text") or "").strip():
+            if get_normalized_speaker_label(speaker) and (entry.get("text") or "").strip():
                 counts[speaker] = counts.get(speaker, 0) + 1
     return counts
 
@@ -427,13 +510,14 @@ def get_trait_assignment_metadata(source):
 
 def get_portable_voice_config(config):
     """-> a copy of a character's voice config without what belongs to one
-    book: its alias, its voice/style timelines (chunk indices), and character-state
-    versions (bound to that book's script). Manual versions travel with the
-    cast. The one definition for saving and applying casts (#1040 review C9)."""
+    book: its alias, its voice/style timelines and delivery-clip lines (chunk
+    indices), and character-state versions (bound to that book's script).
+    Manual versions travel with the cast. The one definition for saving and applying casts (#1040 review C9)."""
     cfg = dict(config or {})
     cfg.pop("alias_of", None)
     cfg.pop("version_timeline", None)
     cfg.pop("style_timeline", None)
+    cfg.pop("delivery_lines", None)
     versions = {key: value for key, value in (cfg.get("versions") or {}).items()
                 if not (isinstance(value, dict) and "persona_state" in value)}
     if "versions" in cfg:
@@ -480,6 +564,11 @@ def _task_log_path(task_name: str) -> str:
     return os.path.join(API_LOG_DIR, f"{safe}-latest.log")
 
 
+# How many task logs this process has started, by task. A batch appends its
+# run_end only to a log it started itself, never to the previous run's (#2743).
+_started_task_logs = {}
+
+
 def _init_task_log(task_name: str, extra_header: str = "") -> str:
     """Start a fresh on-disk log for a task run with a header banner, swallowing
     any OSError (e.g. read-only filesystem). Returns the log path regardless."""
@@ -487,6 +576,7 @@ def _init_task_log(task_name: str, extra_header: str = "") -> str:
     try:
         with open(log_path, "w", encoding="utf-8") as f:
             f.write(f"# {task_name} log — {time.strftime('%Y-%m-%d %H:%M:%S')}\n{extra_header}")
+        _started_task_logs[task_name] = _started_task_logs.get(task_name, 0) + 1
     except OSError as error:
         record_failure('task_log_create_failed', error, task=task_name, resource=log_path)
     return log_path
@@ -688,6 +778,23 @@ def is_llm_on_this_gpu(config) -> bool:
         return True
 
 
+def is_local_llm_marked_off_gpu(profile) -> bool:
+    """Whether this profile's explicit No is what lets its LLM work overlap audio.
+
+    True when an HTTP profile has `on_this_gpu` set false and a base URL that
+    Auto would treat as on this GPU. Admission honours that No for a CPU-only
+    server or a tunnel to another machine (#1193); Setup uses this answer to
+    explain the overlap (#2119). Read-only; it changes no admission decision.
+    """
+    if not isinstance(profile, dict) or profile.get("transport") == "manual":
+        return False
+    explicit = profile.get("on_this_gpu")
+    base_url = profile.get("base_url", "")
+    if explicit is None or explicit or not isinstance(base_url, str):
+        return False
+    return is_local_llm_endpoint(base_url)
+
+
 def llm_is_on_this_gpu() -> bool:
     """Read the active config through the shared local-GPU dispatch policy."""
     try:
@@ -887,6 +994,8 @@ _AUDIO_LIFECYCLE_FIELDS = ('status', 'error')
 def _publish_task_claim_state(task_name, cpu_only, owner=None):
     """Initialize the live task entry while holding the admission mutex."""
     state = process_state[task_name]
+    if task_name == 'nicknames':
+        state.pop('discovered_aliases', None)
     if "cancel" in state:
         state["cancel"] = False
     if task_name == "script":
@@ -1325,6 +1434,10 @@ def _init_batch_state(state: dict, logs: list, tasks: list) -> None:
 # producers (review_script.py) and every reader (_compute_eta here,
 # routers/script.py's stage hint, static/js/app-core.js's ACTIVITY_MARKER).
 SPEAKER_MERGE_MARKER = "Merging duplicate names:"
+# find_nicknames.py prints each alias's evidence on one line with this marker.
+# The evidence often quotes the book, so the line stays out of the task log
+# and goes to the alias editor or batch review report (#2868, #2897).
+NICKNAME_EVIDENCE_MARKER = "NICKNAME_EVIDENCE_JSON"
 
 _PROGRESS_RE = re.compile(r'(\d+)\s*/\s*(\d+)')
 # The three-pass pipeline prints its own estimate after every finished unit
@@ -1461,6 +1574,8 @@ def _compute_eta(state: dict) -> dict:
 def run_process(command: List[str], task_name: str, cwd: str = None):
     """Run a subprocess and stream its output into process_state logs."""
     state = process_state[task_name]
+    if task_name == 'nicknames':
+        state.pop('discovered_aliases', None)
     if task_name == 'script':
         state.pop('_script_published_cleanup_stop', None)
 
@@ -1488,17 +1603,21 @@ def run_process(command: List[str], task_name: str, cwd: str = None):
     elif "start_time" in state:
         state["start_time"] = time.time()
 
-    logger.info(f"Starting task {task_name}: {' '.join(command)}")
+    safe_command = get_safe_command_line(command)
+    logger.info("Starting task %s: %s", task_name, safe_command)
 
-    # Start a fresh on-disk log for this run (full history; in-memory list is a capped tail)
-    log_path = _init_task_log(task_name, extra_header=f"# {' '.join(command)}\n")
+    # Start a fresh on-disk log for this run (full history; in-memory list is a capped tail).
+    # Users post this log publicly, so its command line names no path or URL (#2729).
+    log_path = _init_task_log(task_name, extra_header=f"# {safe_command}\n")
 
     return_code = None
+    run_started = time.monotonic()
+    run_end = 'failed'
     try:
         env = os.environ.copy()
         if state.get("run_id"):
             env["ALEXANDRIA_RUN_ID"] = state["run_id"]
-        return_code, _ = _stream_subprocess_to_logs(
+        return_code, own_lines = _stream_subprocess_to_logs(
             command, cwd or BASE_DIR, state, log_file=log_path, env=env)
 
         if task_name == "review":
@@ -1513,18 +1632,24 @@ def run_process(command: List[str], task_name: str, cwd: str = None):
             state['logs'].append('The worker was stopped after script publication.')
             state['logs'].append('Task script completed successfully.')
             if 'status' in state: state['status'] = 'done'
+            run_end = 'finished'
         elif state.get("cancel"):
             state["logs"].append(f"Task {task_name} cancelled.")
             if "status" in state: state["status"] = "cancelled"
+            run_end = 'cancelled'
         elif return_code == 0:
             if "status" in state: state["status"] = "done"
+            run_end = 'finished'
             completion_note = f"Task {task_name} completed successfully."
             report_path = None
+            if task_name == "nicknames":
+                state["discovered_aliases"] = _extract_new_aliases(own_lines)
             if task_name == "review":
                 stats = _extract_review_stats(state["logs"])
                 failures = _extract_failed_sections(state["logs"])
                 if _review_is_incomplete(stats):
                     if "status" in state: state["status"] = "incomplete"
+                    run_end = 'waiting'  # saved progress waits for a re-run
                 if stats is None:
                     completion_note = (
                         f"Task {task_name} ended without a review summary. "
@@ -1563,7 +1688,7 @@ def run_process(command: List[str], task_name: str, cwd: str = None):
                             f"section(s) were skipped because the GPU ran low on memory. "
                             f"Re-run the review to finish the rest."
                         )
-                    highlights = _extract_diff_highlights(state["logs"])
+                    highlights = _extract_diff_highlights(own_lines)
                     report_path = _write_single_review_report(stats, highlights, failures)
             state["logs"].append(completion_note)
             if report_path:
@@ -1587,16 +1712,19 @@ def run_process(command: List[str], task_name: str, cwd: str = None):
     except Exception as e:
         # Catch-all so we always clean up the task state even if the exception
         # is unexpected (e.g. AttributeError, KeyError from internal bugs).
-        logger.exception(f"Error running {task_name}: {e}")
-        state["logs"].append(f"Error: {str(e)}")
+        logger.error("Error running %s: %s", task_name, get_exception_evidence(e))
+        state["logs"].append(f"Error: {get_safe_error(e)}")
         if (task_name == 'script' and state.get('_script_published_cleanup_stop')
                 and not state.get('_windows_cleanup_failed')):
             state['logs'].append('The script was published; worker cleanup reported an error.')
             state['logs'].append('Task script completed successfully.')
             if 'status' in state: state['status'] = 'done'
+            run_end = 'finished'
         elif "status" in state:
             state["status"] = "failed"
     finally:
+        if task_name in RUN_END_TASKS:
+            record_task_run_end(task_name, run_end, time.monotonic() - run_started, log_path)
         if not state.get('_windows_cleanup_failed'):
             if "process" in state: state["process"] = None
             if "pid" in state: state["pid"] = None
@@ -1707,11 +1835,44 @@ def apply_cancel_escalation(process, terminate_requested_at: Optional[float],
     return terminate_requested_at, kill_sent
 
 
+# Generation and review runs end their task log with one run_end line (#2729).
+# run_process writes it for single runs and _run_claimed_background_task for batches.
+RUN_END_TASKS = ('script', 'review')
+BATCH_RUN_END_TASKS = ('batch_script', 'batch_review')
+_RUN_END_STATES = {'completed': 'finished', 'failed': 'failed', 'cancelled': 'cancelled',
+                   'incomplete': 'waiting'}
+
+
+def record_task_run_end(task_name, status, elapsed_seconds, log_path):
+    """Append the run_end line to the task log file and write its diagnostics record.
+
+    `log_path` None writes the record only. Best-effort: the callers run it
+    ahead of their state cleanup, so no failure here may escape (#2743).
+    """
+    def report(line):
+        if not log_path:
+            return
+        try:
+            with open(log_path, 'a', encoding='utf-8') as handle:
+                handle.write(line + '\n')
+        except OSError as error:
+            record_failure('task_log_write_failed', error, task=task_name, resource=log_path)
+    try:
+        from review_startup import record_run_event
+        record_run_event('run_end', {'task': task_name, 'status': status,
+                                     'elapsed_seconds': round(elapsed_seconds, 1)},
+                         report=report, one_line=True)
+    except Exception as error:
+        record_failure('task_run_end_failed', error, task=task_name, resource=log_path)
+
+
 def _run_claimed_background_task(task_name: str, callback) -> None:
     """Run a claimed callback and always release its process-state slot."""
     state = process_state[task_name]
     run_id = None
     error = None
+    run_started = time.monotonic()
+    logs_started = _started_task_logs.get(task_name, 0)
     with _gpu_lock:
         owner = _task_claims.get(task_name)
         direct_claim = owner["id"] if owner is not None and owner["phase"] == "claimed" else None
@@ -1720,15 +1881,15 @@ def _run_claimed_background_task(task_name: str, callback) -> None:
             prune_runs(RUN_HISTORY_DIR)
             run_id = start_run(RUN_HISTORY_DIR, task_name)
             state["run_id"] = run_id
-        except Exception:
-            logger.exception("Could not start run history for %s", task_name)
+        except Exception as exc:
+            logger.error("Could not start run history for %s: %s", task_name, get_exception_evidence(exc))
         callback()
     except Exception as e:
         error = str(e)
         if isinstance(e, WindowsOwnerCleanupError):
             _retain_windows_owner_failure(state, e)
         record_failure('background_task_failed', e, task=task_name, resource=run_id)
-        state.setdefault("logs", []).append(f"Error: {e}")
+        state.setdefault("logs", []).append(f"Error: {get_safe_error(e)}")
         if "status" in state:
             state["status"] = "failed"
     finally:
@@ -1739,6 +1900,14 @@ def _run_claimed_background_task(task_name: str, callback) -> None:
                 state["process"] = None
             if "pid" in state:
                 state["pid"] = None
+        if task_name in BATCH_RUN_END_TASKS:
+            # A batch refused before it started its log records run_end in
+            # diagnostics only; the file on disk is the previous run's.
+            log_started = _started_task_logs.get(task_name, 0) != logs_started
+            record_task_run_end(task_name,
+                                _RUN_END_STATES[_run_history_final_status(state, task_name, error)],
+                                time.monotonic() - run_started,
+                                _task_log_path(task_name) if log_started else None)
         state["running"] = False
         state.pop("run_id", None)
         if run_id:
@@ -1746,13 +1915,13 @@ def _run_claimed_background_task(task_name: str, callback) -> None:
                 try:
                     record_artifact(
                         RUN_HISTORY_DIR, run_id, data_dir=DATA_DIR, **artifact)
-                except Exception:
-                    logger.exception("Could not record artifact for run %s", run_id)
+                except Exception as exc:
+                    logger.error("Could not record artifact for run %s: %s", run_id, get_exception_evidence(exc))
             final_status = _run_history_final_status(state, task_name, error)
             try:
                 finish_run(RUN_HISTORY_DIR, run_id, final_status, error=error)
-            except Exception:
-                logger.exception("Could not finish run history record %s", run_id)
+            except Exception as exc:
+                logger.error("Could not finish run history record %s: %s", run_id, get_exception_evidence(exc))
         if direct_claim is not None:
             release_gpu_task_claim(task_name, direct_claim)
 
@@ -1931,6 +2100,20 @@ def _stream_subprocess_to_logs(command: List[str], cwd: str, state: dict, log_pr
         max_idle_cycles = 600  # Max consecutive Empty polls before assuming reader died (600 * 0.2s = 120s)
         idle_cycles = 0
 
+        def publish_logs(log_entries):
+            # Preserve the shared list and publish the exact bounded tail once
+            # per queued burst instead of shifting it for every emitted line.
+            logs = state["logs"]
+            entries = log_entries[-max_logs:] if max_logs > 0 else []
+            overflow = max(0, len(logs) + len(entries) - max_logs)
+            if overflow:
+                del logs[:overflow]
+            logs.extend(entries)
+            # Another control path may append while this burst is published.
+            overflow = max(0, len(logs) - max_logs)
+            if overflow:
+                del logs[:overflow]
+
         def _honor_cancel():
             # Graceful group termination first; force-kill the same group if a child
             # or grandchild ignores SIGTERM and keeps the output pipe open.
@@ -1953,6 +2136,23 @@ def _stream_subprocess_to_logs(command: List[str], cwd: str, state: dict, log_pr
                 line = log_queue.get(timeout=0.2)  # Increased from 0.05 to reduce CPU spinning
                 idle_cycles = 0  # Reset on successful get
             except queue.Empty:
+                if log_fh and log_lines_since_flush:
+                    # The worker went quiet, e.g. waiting for a Manual reply.
+                    # Write out what it printed so the log does not look dead (#2736).
+                    try:
+                        log_fh.flush()
+                    except OSError as e:
+                        record_failure('worker_log_write_failed', e, task=task_name, resource=log_file)
+                        # As on the write path below: warn once, close, stop writing to disk.
+                        publish_logs([f"WARNING: Log file write failed ({type(e).__name__}). "
+                                      "Subsequent logs will only appear in memory."])
+                        try:
+                            log_fh.close()
+                        except OSError:
+                            pass
+                        log_fh = None
+                    log_lines_since_flush = 0
+                    last_flush_time = time.time()
                 if not state.get("paused"):
                     idle_cycles += 1
                 else:
@@ -1986,6 +2186,10 @@ def _stream_subprocess_to_logs(command: List[str], cwd: str, state: dict, log_pr
                 if log_line:
                     entry = f"{log_prefix}{log_line}" if log_prefix else log_line
                     own_lines.append(entry)
+                    if log_line.startswith(_RUN_ONLY_MARKERS):
+                        # Parsed from the returned lines; it quotes book
+                        # text, so it stays out of the posted log (#2744).
+                        continue
                     log_entries.append(entry)
                     # The child froze itself (generate_script.pause_for_operator) after
                     # exhausting API retries. Mirror that here so the UI shows Paused
@@ -2016,18 +2220,7 @@ def _stream_subprocess_to_logs(command: List[str], cwd: str, state: dict, log_pr
                             log_fh = None  # Stop trying to write to disk
 
             if log_entries:
-                # Preserve the shared list and publish the exact bounded tail once
-                # per queued burst instead of shifting it for every emitted line.
-                logs = state["logs"]
-                entries = log_entries[-max_logs:] if max_logs > 0 else []
-                overflow = max(0, len(logs) + len(entries) - max_logs)
-                if overflow:
-                    del logs[:overflow]
-                logs.extend(entries)
-                # Another control path may append while this burst is published.
-                overflow = max(0, len(logs) - max_logs)
-                if overflow:
-                    del logs[:overflow]
+                publish_logs(log_entries)
             if pending_lines[-1] is None:
                 break
 
@@ -2067,8 +2260,8 @@ def _stream_subprocess_to_logs(command: List[str], cwd: str, state: dict, log_pr
             except WindowsOwnerCleanupError as cleanup_error:
                 _retain_windows_owner_failure(state, cleanup_error)
                 raise
-            except BaseException:
-                logger.exception("Failed to stop subprocess after stream failure")
+            except BaseException as exc:
+                logger.error("Failed to stop subprocess after stream failure: %s", get_exception_evidence(exc))
         raise
     finally:
         if process is not None:
@@ -2120,8 +2313,13 @@ _REVIEW_SUMMARY_PATTERNS = {
     "total_changes": re.compile(r'Total changes:\s*(\d+)'),
 }
 _ALIAS_HEADER_RE = re.compile(r'Found \d+ nickname/alias mapping')
-_ALIAS_LINE_RE = re.compile(r"'(.+?)'\s*->\s*'(.+?)'(?:\s*\((.*)\))?\s*$")
+_ALIAS_LINE_RE = re.compile(r"'(.+?)'\s*->\s*'(.+?)'\s*$")
+_NICKNAME_EVIDENCE_RE = re.compile(NICKNAME_EVIDENCE_MARKER + r':\s*(\{.*\})\s*$')
 _DIFF_PREVIEW_RE = re.compile(r'DIFF_PREVIEW_JSON:\s*(\{.*\})\s*$')
+# Worker lines the parent reads from a run's returned lines only. The review
+# diff preview and the nickname evidence carry book text, and users post task
+# logs.
+_RUN_ONLY_MARKERS = ('DIFF_PREVIEW_JSON:', NICKNAME_EVIDENCE_MARKER + ':')
 _FAILED_SECTIONS_RE = re.compile(r'FAILED_SECTIONS_JSON:\s*(\{.*\})\s*$')
 _REVIEW_FAILURE_RE = re.compile(r'REVIEW_FAILURE_JSON:\s*(\{.*\})\s*$')
 _REVIEW_DISPOSITION_RE = re.compile(r'REVIEW_DISPOSITION_JSON:\s*(\{.*\})\s*$')
@@ -2269,20 +2467,33 @@ def _combine_pass_totals(state: dict) -> dict:
 
 
 def _extract_new_aliases(lines: List[str]) -> List[dict]:
-    """Parse the "Found N nickname/alias mapping(s): 'X' -> 'Y' (evidence)" block that
-    find_nicknames.py prints when it discovers new aliases for a book."""
+    """Parse the "Found N nickname/alias mapping(s): 'X' -> 'Y'" block that
+    find_nicknames.py prints when it discovers new aliases for a book, with
+    each alias's evidence from the run-only NICKNAME_EVIDENCE_JSON line."""
     aliases = []
+    evidence = {}
     capturing = False
     for line in lines:
+        marker = _NICKNAME_EVIDENCE_RE.search(line)
+        if marker:
+            try:
+                evidence = json.loads(marker.group(1))
+            except json.JSONDecodeError as e:
+                logger.warning(f"Malformed {NICKNAME_EVIDENCE_MARKER} line, keeping aliases without evidence: {e}")
+            capturing = False
+            continue
         if _ALIAS_HEADER_RE.search(line):
             capturing = True
             continue
         if capturing:
             m = _ALIAS_LINE_RE.search(line)
             if m:
-                aliases.append({"variant": m.group(1), "canonical": m.group(2), "evidence": m.group(3) or ""})
+                aliases.append({"variant": m.group(1), "canonical": m.group(2)})
             else:
                 capturing = False
+    for alias in aliases:
+        why = evidence.get(alias["variant"]) if isinstance(evidence, dict) else None
+        alias["evidence"] = why if isinstance(why, str) else ""
     return aliases
 
 
@@ -2446,9 +2657,9 @@ def _format_pass_summary(label: str, totals: dict, aliases: List[dict], show_ali
     if show_aliases:
         if aliases:
             lines.append(f"  New alias(es) found ({len(aliases)}):")
+            # No evidence here: it quotes the book, and this goes to the task log (#2868).
             for a in aliases:
-                ev = f"  ({a['evidence']})" if a.get("evidence") else ""
-                lines.append(f"    '{a['variant']}' -> '{a['canonical']}'  [{a['book']}]{ev}")
+                lines.append(f"    '{a['variant']}' -> '{a['canonical']}'  [{a['book']}]")
         else:
             lines.append("  New aliases found: none")
     return "\n".join(lines)
@@ -2782,7 +2993,7 @@ def _llm_summarize_report(markdown_body: str) -> Optional[str]:
     except ManualRequestCancelled:
         raise
     except Exception as e:
-        logger.warning(f"LLM report summary failed, continuing without it: {e}")
+        logger.warning(f"LLM report summary failed, continuing without it: {type(e).__name__}")
         return None
 
 

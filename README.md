@@ -64,6 +64,18 @@ Remote LLMs receive annotation text; external TTS receives synthesis inputs. Use
 - [M4B, chapters, and Audacity export](https://github.com/on22s/Side-Story/wiki/Rendering-and-Export)
 - [Designer, Dataset, Training, Preparer, Voice Lab, and Reports](https://github.com/on22s/Side-Story/wiki/Optional-Voice-Tools)
 
+## What's new
+
+These user-visible features were added since the previous port:
+
+- **Bracketed paragraphs:** Open **Setup → Expert settings → Script strategy → Bracketed paragraphs** after selecting a book. You can choose how standalone bracketed lines (`[ ]`, `< >`, `《 》`, `【 】`) are handled: **Narration** (default, saved per book), **Speech** (sent to Step 2 for speaker attribution), or **System voice** (assigned to `SYSTEM` in **Voices**). Brackets inside a sentence or quotation stay unchanged, and recovery lets you classify ambiguous angle-bracket lines as HTML or story text.
+- **Step 1 SYSTEM voice option:** Under **Setup → Expert settings → Script strategy → Bracketed paragraphs**, enable **Let the Step 1 model label any line SYSTEM** for isekai and LitRPG books with game windows, status screens, or announcements, with or without brackets. This option is off by default, assigns lines to the `SYSTEM` voice in **Voices**, and sends every chunk to the model unless you choose **Quote marks only**.
+- **Reasoning effort `off`:** **Setup → Provider request options → Reasoning effort** adds `off` alongside **Server default**, `none`, `low`, `medium`, and `high` for servers that require `off` to disable reasoning. **Server default** remains the default, and generation stops with the server's supported levels when a chosen level is rejected.
+- **Local GPU lock warning:** **Setup** displays a warning if **Runs on this machine's GPU?** is saved as `No` while the Base URL points to this computer. Choose `Auto` or `Yes` if the LLM shares the local GPU so script tasks wait for audio generation.
+- **Speaker identity warnings and alias reasons:** In **Script**, Cast List and **Speaker-label suggestions** flag names and aliases that collapse to one identity after accent folding instead of merging them silently. Auto-discovered aliases also keep and display the reason each alias was suggested alongside the book.
+- **Setup-change recovery and kept audio takes:** When a saved script run cannot resume because Setup changed, **Script** lists the changed settings so you can restore them or click **Start over** without losing the checkpoint. Re-publishing a script keeps finished audio takes for unchanged lines.
+- **Clone delivery notes and API delivery clips:** **Editor** and **Voices** remind you that clone voices ignore per-line delivery instructions. Through the API (no Web UI controls yet), clone voices also support per-line delivery reference clips, including whisper and shout clips designed from a Voice Designer voice.
+
 <details>
 <summary>Detailed features</summary>
 

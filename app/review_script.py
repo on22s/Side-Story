@@ -3,17 +3,18 @@ if __name__ == '__main__':
     import sys as _startup_sys
     from pathlib import Path as _StartupPath
     from utils import get_runtime_data_dir as _startup_data_dir
-    from review_startup import ReviewStartupTrace, CURRENT as _STARTUP_CURRENT, ENV_ID, ENV_PATH
+    from review_startup import (ReviewStartupTrace, CURRENT as _STARTUP_CURRENT, ENV_ID, ENV_PATH,
+                                get_path_free_traceback as _startup_traceback)
     _startup_path = _startup_os.environ.get(ENV_PATH) or str(_StartupPath(_startup_data_dir(str(_StartupPath(__file__).resolve().parent.parent))) / 'logs' / 'api' / 'review-startup.log')
     _startup_trace = ReviewStartupTrace(_startup_path, _startup_os.environ.get(ENV_ID))
     _STARTUP_CURRENT.set(_startup_trace)
     _startup_trace.event('cli_imports_started')
     def _startup_exception(kind, error, traceback):
         _startup_trace.event('cli_failed', error=error)
-        _startup_sys.__excepthook__(kind, error, traceback)
+        # The task log gets file names, not the folders above them (#2869).
+        _startup_sys.stderr.write(_startup_traceback(error))
     _startup_sys.excepthook = _startup_exception
 
-from chunk_status_journal import remove_chunk_snapshot
 import bisect
 import errno
 import os
@@ -33,7 +34,8 @@ import unicodedata
 from dataclasses import fields, replace
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from config_settings import load_app_config, get_review_labels_only
+from config_settings import (load_app_config, get_review_labels_only, validate_review_batch_size,
+                             get_llm_retry_delay_settings)
 from llm_provider import (make_llm_client, make_run_client, get_run_model_binding,
                           get_run_fingerprint_identity, get_effective_authorization,
                           get_explicit_authorization, has_unresolved_authorization_reference,
@@ -50,7 +52,9 @@ from llm_bench import ensure_cached_or_benchmarked_concurrency
 from review_prompts import (REVIEW_SYSTEM_PROMPT, REVIEW_USER_PROMPT,
                             REVIEW_TEMPLATE_FIELDS, validate_active_review_user_prompt)
 from generate_script import LLMGenParams, call_llm_for_entries, call_llm_for_object
+from script_selection_binding import MAX_SOURCE_BINDING_HOPS, get_bound_source_path
 from literal_policy import (get_literal_policy, get_literal_policy_identity,
+                            get_strip_front_matter_choices,
                             ensure_literal_narration, retain_literal_policy,
                             get_word_identity, get_scope_coverage_digest,
                             get_scope_coverage_intervals, is_scope_cut_proof, get_scope_identity,
@@ -62,13 +66,19 @@ from lmstudio_settings import get_failover_llm_config
 from generation_checkpoint_deltas import GenerationCheckpointDeltas, load_generation_checkpoint_document
 from generation_checkpoint_shards import remove_generation_shard_checkpoint, get_generation_checkpoint_artifacts
 from utils import file_lock, atomic_json_write, safe_load_json, run_rocm_smi_json, get_runtime_data_dir, get_app_config_path
-from speaker_identity import (resolve_speaker_label, get_validated_alias_map,
+from speaker_identity import (get_case_folded,
+                              get_normalized_speaker_label,
+                              resolve_alias_source,
+                              resolve_speaker_label, get_validated_alias_map,
                               is_group_speaker_label as _is_group_label,
                               is_speaker_merge_allowed, get_resolved_speaker_merge_map,
                               get_validated_alias_graph, get_safe_alias_proposals)
 
 
-from review_startup import event as startup_event, bind_current as bind_startup_trace, record_failure
+from review_startup import (event as startup_event, bind_current as bind_startup_trace, record_failure,
+                            record_run_info, record_run_refusal, bind_run_context, get_provider_mode,
+                            get_safe_model_name, get_safe_file_name, get_safe_error,
+                            get_path_free_text)
 from dialogue_spans import get_source_span_fragments, SourceSpanError
 
 # ── GPU VRAM watchdog ────────────────────────────────────────────────────────
@@ -345,11 +355,11 @@ def get_review_batching(generation_config):
     Every reader of review batching (the checkpoint identity, both request
     loops and the call-count estimate in the review route) goes through here,
     so they cannot disagree about how a config chunks entries. The packing
-    itself is delegated to three_pass_generate.iter_entry_windows.
+    itself is delegated to three_pass_generate.iter_entry_windows. The
+    batch-size rule is config_settings.validate_review_batch_size, which
+    GenerationConfig also applies, so a save and a review cannot disagree.
     """
-    batch_size = generation_config.get("review_batch_size", 25)
-    if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size < 1:
-        raise ValueError("generation.review_batch_size must be a positive integer")
+    batch_size = validate_review_batch_size(generation_config.get("review_batch_size", 25))
     target_chars = generation_config.get("review_target_chars", 0)
     if (isinstance(target_chars, bool) or not isinstance(target_chars, int)
             or not 0 <= target_chars <= 1000000):
@@ -580,18 +590,6 @@ def get_published_companion_identity(args, dedupe_map, registry_staging, proof=N
     return get_review_companion_identity(args)
 
 
-def get_current_output_fingerprint(output_path):
-    """Digest of the bytes currently published at the output path."""
-    try:
-        with open(output_path, encoding='utf-8') as stream:
-            published = json.load(stream)
-        if isinstance(published, list) and published:
-            return get_review_entries_fingerprint(published)
-    except (OSError, ValueError, TypeError):
-        pass
-    return None
-
-
 def get_coherent_output_snapshot(output_path, expected_sha256=None):
     """Return (digest, count, exact bytes) from one read of the current output.
 
@@ -614,18 +612,6 @@ def get_coherent_output_snapshot(output_path, expected_sha256=None):
     if expected_sha256 is not None and digest != expected_sha256:
         return None
     return digest, len(published), raw
-
-
-def get_current_output_entry_count(output_path):
-    """Entry count of the currently published output, for layout validation."""
-    try:
-        with open(output_path, encoding='utf-8') as stream:
-            published = json.load(stream)
-        if isinstance(published, list):
-            return len(published)
-    except (OSError, ValueError, TypeError):
-        pass
-    return None
 
 
 def get_reusable_review_completion(input_path, output_path, input_sha256, output_sha256,
@@ -878,6 +864,7 @@ def is_review_checkpoint_evidence_valid(data, *, source_rows=None, published_row
             recorded_sha = data.get('output_sha256')
             if not is_sha256(recorded_sha):
                 return False
+            assert source_rows is not None
             assembled = corrected + source_rows[offsets[-1]:]
             if get_review_entries_fingerprint(assembled) != recorded_sha:
                 return False
@@ -1242,6 +1229,8 @@ def load_checkpoint(output_path, total_batches, batch_size, context_window, entr
         data["total_stats"]["batches_failed"] = max(
             0, data["total_stats"].get("batches_failed", 0) - len(failed_batches))
         data["failed_batches"] = []
+        # Not persisted: tells this run's record it retries failures (#2729).
+        data["rewound_failed_batches"] = len(failed_batches)
         plural = "es" if len(failed_batches) != 1 else ""
         print(f"Found {len(failed_batches)} previously-failed batch{plural} - "
               f"rewinding checkpoint to retry starting at batch {retry_from}.")
@@ -1316,13 +1305,13 @@ def save_checkpoint(output_path, completed_batches, total_batches, batch_size,
             record_failure('review_checkpoint_write_exdev', e, task='review',
                            resource=path, operation='save_checkpoint')
             raise OSError(errno.EXDEV,
-                f"Review stopped: the checkpoint could not be written atomically at {path} "
+                f"Review stopped: the checkpoint could not be written atomically at {get_safe_file_name(path)} "
                 f"(errno {errno.EXDEV}, EXDEV cross-device link). Keep the data directory "
                 "on one filesystem, then retry. No output was published; the last good "
                 "checkpoint is retained for resume.") from e
         # If checkpoint save fails (e.g., disk full, permission denied),
         # log the error but don't crash the review process
-        print(f"WARNING: Failed to save checkpoint: {e}. Review will continue but resume may not work.")
+        print(f"WARNING: Failed to save checkpoint: {get_safe_error(e)}. Review will continue but resume may not work.")
     # Advance the attempted boundary even on I/O failure, since review continues.
     return updated_accounting
 
@@ -1340,7 +1329,7 @@ def clear_checkpoint(output_path):
             # contention or e.g. permission error) - warn, since a stale
             # checkpoint can make the next run resume from the wrong place.
             if os.path.exists(path) or len(get_generation_checkpoint_artifacts(path)) > 1:
-                print(f"WARNING: Failed to clear checkpoint {path}: {e}. "
+                print(f"WARNING: Failed to clear checkpoint {get_safe_file_name(path)}: {get_safe_error(e)}. "
                       "Stale checkpoint artifacts may remain.")
 
 
@@ -1480,7 +1469,7 @@ def _collect_speaker_samples(entries, max_per_speaker=4):
     for e in entries:
         sp = (e.get("speaker") or e.get("type") or "").strip()
         txt = (e.get("text") or "").strip()
-        if not sp or not txt:
+        if not get_normalized_speaker_label(sp) or not txt:
             continue
         lines = samples.setdefault(sp, [])
         if len(lines) < max_per_speaker:
@@ -1528,9 +1517,9 @@ def publish_standalone_review(script_path, output_path, output_entries, companio
             wanted = identity.get('sha256')
             if is_sha256(wanted):
                 if not observed or observed.get('sha256') != wanted:
-                    raise ValueError(f'Review companion changed during review: {path}')
+                    raise ValueError(f'Review companion changed during review: {get_safe_file_name(path)}')
             elif wanted is None and observed and observed.get('sha256') is not None:
-                raise ValueError(f'Review companion was created during review: {path}')
+                raise ValueError(f'Review companion was created during review: {get_safe_file_name(path)}')
         def read_original(path):
             if not path or not os.path.exists(path):
                 return None
@@ -1623,6 +1612,10 @@ def get_locked_sidecar_identity(path):
 class DedupeResult(tuple):
     """The usual three-tuple plus the alias identity this operation committed."""
 
+    alias_identity: dict[str, str | None] | None
+    alias_bytes: dict | None
+    alias_expected: dict[str, str | None] | None
+
     def __new__(cls, mapping, renamed, changes, alias_identity=None, alias_bytes=None,
                 alias_expected=None):
         result = super().__new__(cls, (mapping, renamed, changes))
@@ -1672,7 +1665,7 @@ def dedupe_speakers(client, model_name, entries, registry_path=None,
             get_validated_alias_graph(current)
             return current
         except (ValueError, OSError) as e:
-            raise ValueError(f"Invalid alias registry at {registry_path}: {e}") from e
+            raise ValueError(f"Invalid alias registry at {get_safe_file_name(registry_path)}: {e}") from e
 
     initial_registry = get_current_registry()
     registry = get_resolved_speaker_merge_map(initial_registry)
@@ -1686,7 +1679,7 @@ def dedupe_speakers(client, model_name, entries, registry_path=None,
     # Pre-seed forced merges from the alias file for labels present in this script
     forced_map = {}
     for actual in speakers:
-        variant = resolve_speaker_label(actual, registry)
+        variant = resolve_alias_source(actual, registry, speakers)
         canonical = registry.get(variant)
         if canonical and actual != canonical and is_speaker_merge_allowed(actual, canonical):
             forced_map[actual] = canonical
@@ -1748,13 +1741,13 @@ def dedupe_speakers(client, model_name, entries, registry_path=None,
         if not isinstance(variant, str) or not isinstance(canonical, str):
             continue
         variant, canonical = variant.strip(), canonical.strip()
-        if not variant or not canonical:
+        if not get_normalized_speaker_label(variant) or not get_normalized_speaker_label(canonical):
             continue
         actual = _resolve_label(variant)
         if not actual or actual == canonical:
             continue
         # A removed human alias must not be restored by the in-flight model.
-        if resolve_speaker_label(actual, initial_registry) is not None:
+        if resolve_alias_source(actual, initial_registry, speakers) is not None:
             continue
         proposals.append({actual: canonical})
 
@@ -1765,7 +1758,7 @@ def dedupe_speakers(client, model_name, entries, registry_path=None,
         resolved = get_resolved_speaker_merge_map(updated)
         clean = {}
         for actual in speakers:
-            variant = resolve_speaker_label(actual, resolved)
+            variant = resolve_alias_source(actual, resolved, speakers)
             canonical = resolved.get(variant)
             if canonical and actual != canonical and is_speaker_merge_allowed(actual, canonical):
                 clean[actual] = canonical
@@ -1916,12 +1909,12 @@ def _remap_voice_config(voice_config_path, mapping, *, return_identity=False, st
                     if expected_sha256 is None:
                         return result(0, get_review_sidecar_identity(voice_config_path))
                     raise OSError(
-                        f"Review stopped: the required voice config {voice_config_path} "
+                        f"Review stopped: the required voice config {get_safe_file_name(voice_config_path)} "
                         "disappeared before remapping. The old script was kept; retry.")
                 with open(voice_config_path, 'rb') as stream:
                     cfg = json.loads(stream.read())
                 if not isinstance(cfg, dict):
-                    raise ValueError(f"Invalid voice configuration at {voice_config_path}")
+                    raise ValueError(f"Invalid voice configuration at {get_safe_file_name(voice_config_path)}")
             else:
                 cfg = safe_load_json(voice_config_path)
             if cfg is None:
@@ -1943,7 +1936,7 @@ def _remap_voice_config(voice_config_path, mapping, *, return_identity=False, st
                                        resource=voice_config_path, operation='remap_voice_config')
                         raise OSError(errno.EXDEV,
                             f"Review stopped: the voice config could not be written atomically "
-                            f"at {voice_config_path} (errno {errno.EXDEV}, EXDEV cross-device "
+                            f"at {get_safe_file_name(voice_config_path)} (errno {errno.EXDEV}, EXDEV cross-device "
                             "link). Keep the data directory on one filesystem, then retry. "
                             "The voice config on disk is unchanged.") from e
                     if moved and strict:
@@ -1952,9 +1945,9 @@ def _remap_voice_config(voice_config_path, mapping, *, return_identity=False, st
                         # voice keys were left behind.
                         raise OSError(
                             f"Review stopped: the required voice remap could not be "
-                            f"written to {voice_config_path} ({e}). The old voice file "
+                            f"written to {get_safe_file_name(voice_config_path)} ({get_safe_error(e)}). The old voice file "
                             "was kept; retry after the storage error is resolved.") from e
-                    print(f"  Warning: failed to write {voice_config_path}: {e}")
+                    print(f"  Warning: failed to write {get_safe_file_name(voice_config_path)}: {get_safe_error(e)}")
                     moved = 0
                     staged = None
             if stage_only:
@@ -1968,9 +1961,9 @@ def _remap_voice_config(voice_config_path, mapping, *, return_identity=False, st
         if mapping and strict:
             raise OSError(
                 f"Review stopped: the required voice remap could not lock "
-                f"{voice_config_path} ({e}). The old voice file was kept; retry "
+                f"{get_safe_file_name(voice_config_path)} ({get_safe_error(e)}). The old voice file was kept; retry "
                 "after the competing writer finishes.") from e
-        print(f"  Warning: could not lock {voice_config_path} for speaker remap ({e}); skipping.")
+        print(f"  Warning: could not lock {get_safe_file_name(voice_config_path)} for speaker remap ({get_safe_error(e)}); skipping.")
         return result(0, get_review_sidecar_identity(voice_config_path))
 
 
@@ -2293,22 +2286,6 @@ def get_review_source_prefix_entries(target, index, lengths, single_length=None)
         for entry in entries:
             if get_review_token_prefix_equal(target, length, entry.key):
                 yield length, entry.positions, entry.layouts
-
-
-def get_review_source_prefix_positions(target, index, lengths):
-    """Yield ``(length, positions)`` for source rows prefixing ``target``.
-
-    Retained as the stable ``(length, positions)`` view of the prefix query for
-    callers and probes that do not need the precomputed duplicate layouts.
-    """
-    single_length = None
-    if len(lengths) == 1:
-        bucket = index[lengths[0]]
-        if bucket and isinstance(next(iter(bucket)), tuple):
-            single_length = lengths[0]
-    for length, positions, _layouts in get_review_source_prefix_entries(
-            target, index, lengths, single_length):
-        yield length, positions
 
 
 def get_review_lineage_z_array(pattern, text):
@@ -2820,7 +2797,7 @@ def get_review_label_binding(batch_entries, entries):
                                  "message": "Return n, speaker, instruct and only the documented editable annotations."})
             for key in ("speaker", "instruct"):
                 if (not isinstance(row.get(key), str)
-                        or (key == "speaker" and not row[key].strip())):
+                        or (key == "speaker" and not get_normalized_speaker_label(row[key]))):
                     findings.append({"code": "review_label_value", "entry_number": i + 1,
                                      "message": "Labels must be strings; speaker must be nonempty."})
     return ordered, {"passed": not findings, "findings": findings}
@@ -2842,8 +2819,10 @@ def get_review_field_report(entries, *, validate_annotations=True):
                              "fields": missing,
                              "message": "Review entry is missing required fields."})
         for key in ('speaker', 'text', 'instruct'):
-            if key in entry and (not isinstance(entry[key], str)
-                                 or (key != 'instruct' and not entry[key].strip())):
+            if key in entry and (
+                    not isinstance(entry[key], str)
+                    or (key == 'speaker' and not get_normalized_speaker_label(entry[key]))
+                    or (key == 'text' and not entry[key].strip())):
                 findings.append({'code': 'invalid_field', 'entry_number': number,
                                  'field': key, 'message': 'Review labels and text must be strings; speaker and text must be nonempty.'})
     return {"passed": not findings, "findings": findings}
@@ -2875,13 +2854,13 @@ def get_review_speaker_bound_entry(entry, original_entries, reference_entries, b
     (#2036): they are the model's evidence, so the unresolved warning is only
     for a changed speaker that carries stale attributes and no explicit ones.
     """
-    target = entry['speaker'].strip().casefold()
-    if all(str(original.get('speaker', '')).strip().casefold() == target
+    target = get_case_folded(entry['speaker'].strip())
+    if all(get_case_folded(str(original.get('speaker', '')).strip()) == target
            for original in original_entries):
         return entry, None
     def matching(rows):
         return [row for row in rows
-                if str(row.get('speaker', '')).strip().casefold() == target]
+                if get_case_folded(str(row.get('speaker', '')).strip()) == target]
     donors = matching(reference_entries) or matching(batch_entries)
     states = [{key: copy.deepcopy(row[key]) for key in REVIEW_SPEAKER_FIELDS if key in row}
               for row in donors]
@@ -3067,41 +3046,6 @@ def _retained_parent_rows(text, scope, entries, parent_entries, parent_policy, a
     return retained
 
 
-def _retained_leading_region(text, scope, entries):
-    """Unique raw region of wordless rows before the first retained word."""
-    from dialogue_spans import _normalize, _normalize_with_offsets
-    if not scope['start_word']:
-        return None
-    first = next((index for index, entry in enumerate(entries)
-                  if any(True for _ in iter_literal_words(entry['text']))), None)
-    if first is None or not first:
-        return None
-    anchor = entries[first].get('source_span')
-    if (not isinstance(anchor, (list, tuple)) or len(anchor) != 2
-            or any(type(value) is not int for value in anchor)):
-        raise ValueError('First retained row has no verified span')
-    leading = entries[:first + 1]
-    pieces = [leading[0]['text']]
-    for previous, current in zip(leading, leading[1:]):
-        gap = text[previous['source_span'][1]:current['source_span'][0]]
-        pieces.append(('' if not gap else ' ') + current['text'])
-    needle = _normalize(''.join(pieces))
-    normalized, offsets = _normalize_with_offsets(text)
-    matches = []
-    cursor = 0
-    while True:
-        position = normalized.find(needle, cursor)
-        if position < 0:
-            break
-        raw_start = offsets[position]
-        if _normalize(text[raw_start:anchor[1]]) == needle:
-            matches.append((raw_start, anchor[1]))
-        cursor = position + 1
-    if len(matches) != 1:
-        raise ValueError('Retained leading sequence is not uniquely located')
-    return matches[0]
-
-
 def _get_scoped_row_span(entry, source_length):
     span = entry.get('source_span')
     if (not isinstance(span, (list, tuple)) or len(span) != 2
@@ -3274,7 +3218,7 @@ def _resolve_source_ambiguity(candidates, entries, policy):
 
 
 # Loading a saved script adds one link to the same budget as saved copies.
-MAX_REVIEW_SAVED_SOURCE_HOPS = 8
+MAX_REVIEW_SAVED_SOURCE_HOPS = MAX_SOURCE_BINDING_HOPS
 
 
 def get_review_source_snapshot(data_dir, script_path, script_bytes, entries, *, _saved_ancestors=()):
@@ -3284,16 +3228,14 @@ def get_review_source_snapshot(data_dir, script_path, script_bytes, entries, *, 
     import hashlib
     from pathlib import Path
     from book_state_transaction import reuse_book_state, get_book_operation_token
-    from core import BASE_DIR, ROOT_DIR
     from project_scope_files import capture_scope_file
     from script_selection_binding import (_read_selection_state, _read_source_snapshot,
-        _path_digest, _validated_script_entries, parse_script_binding, saved_binding_matches,
+        _validated_script_entries, parse_script_binding, saved_binding_matches,
         check_binding_source, is_script_selection_pending, BINDING_NAME, MAX_BINDING_BYTES,
         get_scope_cut_from_binding)
     from source_encoding import get_decoded_source_text, get_normalized_source_newlines
     from generate_script import get_preprocessed_source
     from three_pass_generate import prepare_source_text
-    from utils import get_app_storage_path
     try:
         active = os.path.abspath(script_path) == os.path.abspath(os.path.join(data_dir, 'annotated_script.json'))
         directory = data_dir if active else os.path.dirname(os.path.abspath(script_path))
@@ -3307,33 +3249,9 @@ def get_review_source_snapshot(data_dir, script_path, script_bytes, entries, *, 
                                          entries=entries):
                 raise ValueError('Review script has no matching source binding')
             selected = state.get('input_file_path')
-            if active:
-                if is_script_selection_pending(state) or not isinstance(selected, str):
-                    raise ValueError('Review source selection is unavailable')
-                candidates = [selected]
-            else:
-                candidates = [selected] if isinstance(selected, str) else []
-                uploads = get_app_storage_path(data_dir, ROOT_DIR, BASE_DIR, 'uploads')
-                if os.path.isdir(uploads):
-                    for path in Path(uploads).iterdir():
-                        candidates.extend((str(path), path.as_posix(),
-                                           os.path.join(uploads, path.name)))
-            paths = {path for path in candidates if _path_digest(path) == binding['source_path_sha256']}
-            if not paths and not active:
-                from direct_path_admission import is_plain_path
-                from routers.scripts_library import _is_saved_book_filename
-
-                # Save As copies the active binding, whose source can be another
-                # saved book. Existing bindings contain only a path hash. Match
-                # direct library names before opening any candidate's bytes.
-                library = Path(os.path.abspath(data_dir), 'scripts')
-                if is_plain_path(library) and library.is_dir():
-                    paths = {str(path) for path in library.iterdir()
-                             if _is_saved_book_filename(path.name)
-                             and _path_digest(str(path)) == binding['source_path_sha256']}
-            if len(paths) != 1:
-                raise ValueError('Review source path cannot be verified')
-            source_path = paths.pop()
+            if active and (is_script_selection_pending(state) or not isinstance(selected, str)):
+                raise ValueError('Review source selection is unavailable')
+            source_path = get_bound_source_path(data_dir, binding, active=active, selected=selected)
             saved_source = Path(source_path).suffix.lower() == '.json'
             if saved_source:
                 ancestors = (*_saved_ancestors, os.path.normcase(os.path.abspath(script_path)))
@@ -3425,8 +3343,9 @@ def get_review_source_snapshot(data_dir, script_path, script_bytes, entries, *, 
             raise ValueError('Literal source identity differs from the captured source')
         decoded, _encoding = get_decoded_source_text(raw)
         decoded = get_normalized_source_newlines(decoded)
-        strip_choices = ((policy['strip_front_matter'],) if policy
-                         and 'strip_front_matter' in policy else (False, True))
+        strip_choices = get_strip_front_matter_choices(
+            policy['strip_front_matter'] if policy
+            and 'strip_front_matter' in policy else None)
         sources, valid_choices = set(), set()
         for strip_front_matter in strip_choices:
             try:
@@ -4020,8 +3939,17 @@ RESUME_MISALIGNED_KIND = 'resume_misaligned'
 
 
 def get_review_failure_message(error):
-    """Return the first line of a fatal error as plain, user-facing text."""
-    return (str(error).strip().splitlines() or [''])[0]
+    """Return the first line of a fatal error as plain, user-facing text.
+
+    The marker goes to the task log, so no directory reaches it (#2869). An
+    OSError gives its type, reason and file name; any other message keeps
+    its first line with each path cut to its file name.
+    """
+    if isinstance(error, OSError):
+        names = [get_safe_file_name(name) for name in (error.filename, error.filename2)
+                 if name is not None]
+        return get_safe_error(error) + (': ' + ' -> '.join(names) if names else '')
+    return get_path_free_text((str(error).strip().splitlines() or [''])[0])
 
 
 def emit_review_failure(error):
@@ -4039,6 +3967,7 @@ def emit_review_failure(error):
     _emit_json_marker(REVIEW_FAILURE_MARKER, payload)
 
 
+@record_run_refusal
 def main():
     ensure_review_not_cancelled()
     parser = argparse.ArgumentParser(description="Review and fix annotated audiobook script")
@@ -4083,6 +4012,7 @@ def main():
         raise ValueError('Review book destinations must use their direct path, not an alias')
     active_review = (os.path.abspath(script_path) == os.path.abspath(default_script)
                      and os.path.abspath(output_path) == os.path.abspath(default_script))
+    bind_run_context('review' if active_review else 'batch_review')
     saved_review = (os.path.abspath(os.path.dirname(output_path)) == os.path.abspath(saved_dir)
                     and os.path.abspath(script_path) == os.path.abspath(output_path))
     from three_pass_generate import three_pass_checkpoint_path
@@ -4150,7 +4080,7 @@ def main():
             if saved_script_is_active_source(data_dir, output_path):
                 raise ValueError('This saved book is currently loaded; switch books before reviewing it')
     if not os.path.exists(script_path):
-        print(f"Error: script not found: {script_path}. Generate a script first.")
+        print(f"Error: script not found: {get_safe_file_name(script_path)}. Generate a script first.")
         sys.exit(1)
 
     original_script_bytes = _read_review_script_bytes(script_path)
@@ -4180,6 +4110,7 @@ def main():
     startup_event('config_loaded', entries=len(entries))
 
     llm_config = get_active_llm_config(config)
+    bind_run_context(config=config, llm=llm_config)
     base_url = llm_config.get("base_url", "http://localhost:11434/v1")
     api_key = llm_config.get("api_key", "local")
     model_name = llm_config.get("model_name", "local-model")
@@ -4238,15 +4169,13 @@ def main():
         provider_extra_body=llm_config.get("provider_extra_body"),
         structured_output=llm_config.get("structured_output", "auto"),
         api_retry_limit=llm_config.get("api_retry_limit"),
-        retry_initial_delay_seconds=llm_config.get("retry_initial_delay_seconds", 1),
-        retry_multiplier=llm_config.get("retry_multiplier", 2),
-        retry_max_delay_seconds=llm_config.get("retry_max_delay_seconds", 30),
-        retry_jitter=llm_config.get("retry_jitter", 0.2),
+        **get_llm_retry_delay_settings(llm_config),
         on_api_exhaustion=llm_config.get("on_api_exhaustion", "fail"),
     )
 
-    print(f"Connecting to: {base_url}")
-    print(f"Using model: {model_name}")
+    # Users post this log publicly: no endpoint address or model path (#2729).
+    print(f"Connecting to: {get_provider_mode(config, base_url)} endpoint (address not logged)")
+    print(f"Using model: {get_safe_model_name(model_name)}")
     print(f"Batch size: {batch_size} entries, Max tokens: {max_tokens}")
     if target_chars:
         print(f"Review text per request: {target_chars} characters of entry text")
@@ -4302,6 +4231,19 @@ def main():
     legacy_fingerprints = (() if legacy_fingerprint in (None, receipt_fingerprint)
                            else (legacy_fingerprint,))
     direction = getattr(args, 'review_pass', 'forward')
+
+    def record_review_run_info(resume):
+        # The checkpoint decision this run took, after it took it (#2729).
+        record_run_info('review' if active_review else 'batch_review', resume, config=config,
+                        llm=llm_config, settings={
+                            'review_pass': direction, 'context_mode': context_mode,
+                            'context_size': context_value, 'batch_size': batch_size,
+                            'target_chars': target_chars, 'labels_only': labels_only,
+                            'literal_source_preserving': literal_policy is not None,
+                            'dedupe_speakers': args.dedupe_speakers, 'force_review': args.force_review,
+                            'target_chars_source': 'setup'},
+                        setup_fields={'target_chars': ('review_target_chars', 'review-target-chars')})
+
     in_place = is_review_same_file(script_path, output_path)
     input_stat = os.stat(script_path)
     expected_source_identity = (original_script_bytes, input_stat.st_dev, input_stat.st_ino)
@@ -4354,6 +4296,7 @@ def main():
         output_entry_count=output_entry_count)
     if matched and not args.force_review:
         ensure_review_not_cancelled()
+        record_review_run_info('reused')
         ensure_reused_review_output_key_order(
             script_path, output_path, entries, original_script_bytes, current_output_sha,
             source_identity=review_source_identity, data_dir=data_dir,
@@ -4423,6 +4366,9 @@ def main():
             except Exception as close_error:
                 print(f"WARNING: client close failed: {type(close_error).__name__}")
         raise
+    # Failed batches the checkpoint recorded were rewound for this run to retry.
+    record_review_run_info('fresh' if not checkpoint else 'recovered'
+                           if failed_batches or checkpoint.get('rewound_failed_batches') else 'resumed')
     if direction == 'backward' and consumed_forward_sha256 is None and checkpoint is not None \
             and are_review_checkpoint_coordinates_valid(checkpoint, validate_lengths=False):
         forward_fact = read_durable_review_fact(output_path, 'forward')
@@ -5038,13 +4984,6 @@ def main():
                        'review_pass': direction})
         clear_checkpoint(output_path)
 
-    # Delete chunks.json so editor regenerates — only when we reviewed the
-    # working script (batch review of saved scripts must not touch it).
-    if not active_review and os.path.abspath(output_path) == os.path.abspath(default_script):
-        chunks_path = os.path.join(data_dir, "chunks.json")
-        if remove_chunk_snapshot(chunks_path):
-            print("Cleared old chunks.json")
-
     accounting_unverified = accounting['metadata']['inherited_unverified']
     _emit_json_marker('REVIEW_ACCOUNTING_JSON', {'inherited_unverified': accounting_unverified})
     _emit_json_marker('REVIEW_DISPOSITION_JSON', {
@@ -5139,7 +5078,7 @@ def main():
             print("Output withheld; no verified checkpoint holds the work - re-run "
                   "the review from the start.")
     else:
-        print(f"Output saved to: {output_path}")
+        print(f"Output saved to: {get_safe_file_name(output_path)}")
     if post_processing_abort and not unreviewed_entries and not failed_sections:
         print("Task review completed with final checks unfinished - all rows were reviewed.")
     elif vram_aborted:
