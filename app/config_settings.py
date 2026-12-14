@@ -12,8 +12,8 @@ from datetime import datetime, timezone
 from typing import Annotated, Dict, List, Literal, Optional, Union, get_args, get_origin
 from types import UnionType
 
-from pydantic import (AfterValidator, BaseModel, Field, JsonValue, TypeAdapter, ValidationError,
-                      field_validator, model_validator)
+from pydantic import (AfterValidator, BaseModel, BeforeValidator, Field, JsonValue, TypeAdapter,
+                      ValidationError, field_validator, model_validator)
 from export_limits import MAX_PAUSE_MS
 from lora_evidence import TTS_MODEL_DEFAULTS
 from synthesis_settings import get_synthesis_window_settings, get_synthesis_recovery_settings
@@ -59,7 +59,7 @@ class LLMConfig(BaseModel):
     # on every chat completion for this profile (None = the server's default).
     # Folded into the profile request body by llm_provider.get_provider_extra_body,
     # so it reaches script generation, review, personas and nicknames alike.
-    reasoning_effort: Optional[Literal["none", "low", "medium", "high", "xhigh"]] = None
+    reasoning_effort: Optional[Literal["none", "off", "low", "medium", "high", "xhigh"]] = None
     request_timeout_seconds: Optional[float] = Field(default=None, gt=0, le=3600)
     connect_timeout_seconds: Optional[float] = Field(default=None, gt=0, le=300)
     request_interval_seconds: float = Field(default=0, ge=0, le=3600)
@@ -79,6 +79,20 @@ class LLMConfig(BaseModel):
     # Fraction of each retry delay randomised either side (0.2 = +-20%), so
     # parallel workers do not retry a rate-limited provider in lockstep.
     retry_jitter: float = Field(default=0.2, ge=0, le=1)
+
+
+_LLM_RETRY_DELAY_FIELDS = ("retry_initial_delay_seconds", "retry_multiplier",
+                           "retry_max_delay_seconds", "retry_jitter")
+
+
+def get_llm_retry_delay_settings(llm):
+    """Return the four retry-delay settings from an ``llm`` config dict.
+
+    A setting the dict omits takes its ``LLMConfig`` default, so every caller
+    shares one copy of those defaults (#2805).
+    """
+    return {name: llm.get(name, LLMConfig.model_fields[name].default)
+            for name in _LLM_RETRY_DELAY_FIELDS}
 
 
 class TTSConfig(BaseModel):
@@ -149,6 +163,19 @@ class ThreePassModelProfile(BaseModel):
     pass1_format: Optional[Pass1Format] = None
 
 
+def validate_review_batch_size(value):
+    """The one review-batching rule, shared by the config model and review.
+
+    Review reads `generation.review_batch_size` from the saved section, so the
+    model must accept exactly what review accepts and refuse exactly what it
+    refuses. Keeping the rule here means a stored value review would reject can
+    never be written by a Settings save, and a save cannot drop the key (#2335).
+    """
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise ValueError("generation.review_batch_size must be a positive integer")
+    return value
+
+
 class GenerationConfig(BaseModel):
     chunk_size: int = Field(default=3000, ge=500)
     max_tokens: int = Field(default=4096, ge=256)
@@ -182,6 +209,12 @@ class GenerationConfig(BaseModel):
     # review_batch_size entry-count batching; a positive value packs whole
     # entries up to this many characters of entry text (context excluded).
     review_target_chars: int = Field(default=0, ge=0, le=1000000)
+    # #2335: entries per review request. Declared so a Settings save keeps it;
+    # absent still means 25, exactly as get_review_batching reads it. `ge=1` is
+    # for the published schema (peers carry `minimum`); the BeforeValidator runs
+    # first and refuses booleans, which `ge=1` alone would coerce to 1.
+    review_batch_size: Annotated[int, BeforeValidator(validate_review_batch_size)] = Field(
+        default=25, ge=1)
     # Which way the attribution question is asked (attribution_prompt_variants;
     # measured results per variant in RECIPES.md). michel2_full since
     # 2026-09-19, when Muse's cell (90.5 vs michel2 86.6) made it the winner
@@ -520,7 +553,7 @@ def _to_plain(value):
     back (the concurrency cache in llm_bench, personas, nicknames, review,
     project, ...), and every one of them raised
     "Object of type ThreePassModelProfile is not JSON serializable" as soon as
-    a profile was configured. Running --dedupe-speakers on index18 hit it.
+    a profile was configured. Running --dedupe-speakers on setcx18 hit it.
 
     three_pass_generate already worked around this locally with
     `as_profile_mapping`, whose docstring records the same class of crash. A

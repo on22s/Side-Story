@@ -256,6 +256,7 @@ function renderEditorLineInspector() {
     set('editor-line-speaker', values.speaker || t('take.excerpt.speaker-unknown', 'Speaker unknown'));
     set('editor-line-text', values.text);
     set('editor-line-instruct', values.instruct || t('editor.review.inspector.no-delivery', 'No delivery instruction'));
+    document.getElementById('editor-line-clone-delivery').hidden = !row.querySelector('.chunk-delivery-note')?.textContent;
     set('editor-line-pause', values.pause_after === '' ? t('editor.review.inspector.default-pause', 'Use the configured default') : t('editor.review.inspector.pause-ms', '{pause} ms', {pause: values.pause_after}));
     set('editor-line-error', typeof chunk.error === 'string' && chunk.error ? chunk.error : t('editor.review.inspector.no-error', 'No render error recorded.'));
     const fact = isEditorReviewSnapshotCurrent()
@@ -473,7 +474,8 @@ function renderEditorQualityInbox(resetLimit = false) {
     const filter = document.getElementById('editor-quality-filter').value;
     const rows = editorReviewData.rows.map(row => ({...row, issues: [...row.issues,
         ...(row.audio === 'present' && (!row.speech || row.speech === 'not_checked') && !row.issues.includes('speech_historical') ? ['speech_not_checked'] : [])]}));
-    const actionable = rows.some(row => row.issues.length) || !!editorReviewData.outlier_error;
+    const orphans = Object.entries(editorReviewData.delivery_clip_orphans || {});
+    const actionable = rows.some(row => row.issues.length) || !!editorReviewData.outlier_error || orphans.length > 0;
     if (phoneStatus) { phoneStatus.textContent = t('editor.phone.summary', '{count} lines need review. Unrendered or unchecked lines are not approved.', {count: rows.filter(row => row.issues.length).length}); }
     if (panel) { panel.dataset.empty = String(!actionable); }
     if (details) {
@@ -491,6 +493,10 @@ function renderEditorQualityInbox(resetLimit = false) {
         outlier_unmeasured: rows.filter(row => !row.outlier || row.outlier.status === 'unmeasured').length,
         outlier_unavailable: rows.filter(row => row.outlier?.status === 'unavailable' || row.outlier?.missing?.length).length});
     if (editorReviewData.outlier_error) { status.textContent += ' ' + editorReviewData.outlier_error; }
+    if (orphans.length) {
+        status.textContent += ' ' + t('editor.review.queue.delivery-orphans', 'Delivery clips assigned to missing lines: {counts}.',
+            {counts: orphans.map(([name, count]) => name + ': ' + count).join(' · ')});
+    }
     const shown = matches.slice(0, editorReviewLimit);
     more.hidden = shown.length === matches.length;
     const chunkNames = new Map(cachedChunks.map(chunk => [chunk.uid, chunk.speaker || chunk.type || 'Unknown speaker']));
@@ -583,8 +589,16 @@ function resetEditorReview() {
 window.refreshEditorReview = refreshEditorReview;
 window.markEditorReviewStale = markEditorReviewStale;
 window.resetEditorReview = resetEditorReview;
+// Voice saves and persona refreshes can finish after navigation to the Editor.
+window._editorVoiceChangeEpoch = 0;
+window.refreshEditorForVoiceChange = () => {
+    window._editorVoiceChangeEpoch++;
+    if (currentTabName === 'editor') { void loadChunks(); }
+};
 const editorReviewRows = document.getElementById('chunks-table-body');
 editorReviewRows.addEventListener('focusin', event => {
+    // Restoring a focused draft during redraw preserves the inspected line.
+    if (editorReviewRows.getAttribute('aria-busy') === 'true') { return; }
     const row = event.target.closest('tr[data-id]');
     if (row) { selectEditorReviewLineById(Number(row.dataset.id), false); }
 });

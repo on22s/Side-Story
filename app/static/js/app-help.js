@@ -39,7 +39,7 @@
             'llm-transport': {what: 'Send requests to the server above, or Manual: each request appears on the Script tab for you to answer elsewhere and paste back. The reply is checked exactly as a model’s would be.'},
             'llm-on-this-gpu': {what: 'Whether the LLM shares this machine’s GPU with audio generation. If not, script work can run while audio renders instead of waiting for the card. Auto treats a local address as yes and a remote one as no.'},
             'llm-reasoning-effort': {what: 'Sent as reasoning_effort on every request from this profile, for models that think before answering. Server default leaves it unset.', recommend: 'medium on a base model when time allows: minor-character attribution rose 57 → 63% at about 3× the time.', source: 'RECIPES.md → Prompt (reasoning on the base model)'},
-            'llm-provider-extra-body': {what: 'Extra JSON fields merged into every request body, for provider-specific options. Output-size fields here are still capped by the task limits.'},
+            'llm-provider-extra-body': {what: 'Extra JSON fields merged into every request body, for provider-specific options. A sampling value the task sets (temperature, top_p, penalties) wins over this body; keys the task leaves unset fall back to it. Output-size fields here are still capped by the task limits.'},
             'llm-failover': {what: 'If this profile gives up (retries exhausted or a content-policy refusal), the rest of the run switches to the other profile. You are asked to confirm first when that would use a billed endpoint.'},
             'llm-ssh': {what: 'SSH host alias for the remote machine. Only the Optimize button uses it, to reconfigure a remote LM Studio.'},
 
@@ -100,6 +100,8 @@
             'tp-segment-output-ratio': {what: 'Step 1’s reply budget as a multiple of the text sent. Raise it for models that write a lot of formatting around the text.'},
             'tp-segmentation': {what: 'How Step 1 finds the dialogue: from quote marks, from the model, or both.', recommend: 'Quote marks first, model for the rest. Every three-pass result was measured with it, and books with em-dash or unmarked dialogue need it.', source: 'RECIPES.md → Pass 1: dialogue detection'},
             'tp-pass1-format': {what: 'For chunks the quote marks don’t settle: rewrite the text (Full) or label numbered sentences (Compact, experimental, which falls back to Full on any unusable reply).', recommend: 'Full text. Compact used fewer tokens but scored a little lower on clean books.', source: '#744 / #1123'},
+            'tp-bracket-model-system': {what: 'A SYSTEM label overrides the bracket choice for that line. Choose its voice in Voices.', recommend: 'Leave this off unless the book mixes speech and system messages. Turning it on can increase model costs. Start a new run to change this setting.', source: '#3130'},
+            'tp-bracket-roles': {what: 'For a paragraph that is only a bracketed line ([…], <…>, 《…》, 【…】): read it as narration, as speech with a speaker from Step 2, or with the SYSTEM voice.', recommend: 'Narration. Change a shape only for a book that uses it for one thing, for example dialogue in a fan translation, or game windows in a LitRPG book. Each book keeps its own choice; a new book starts at Narration.', source: '#2808'},
             'tp-delivery-direction': {what: 'For the Step 3 notes: keep today’s notes (Current) or ask the model to also say how each line answers the one before it and to mark pauses (a beat, a cut-off, trailing off) that become silence between lines. The experimental modes are being evaluated in a blind listening test and are off by default.', recommend: 'Current notes. The experimental modes need the default Step 3 prompt preset, and changing this restarts an unfinished book instead of resuming it.', source: '#1258'},
             'tp-quoted-must-be-spoken': {what: 'Rejects a Step 1 reply that types quoted text as narration.'},
             'tp-unquoted-must-be-narrator': {what: 'Rejects a Step 1 reply that types unquoted text as speech.'},
@@ -869,6 +871,7 @@
             if (control.type === 'hidden') { return ''; }
             if (control.type === 'file' && (control.hidden || control.style.display === 'none')) { return ''; }
             if (control.id === 'theme-toggle' && control.getAttribute('aria-label')) { return control.getAttribute('aria-label'); }
+            if (control.id.startsWith('tp-bracket-role-')) { return getFieldHelpText(FIELD_HELP['tp-bracket-roles'], 'tp-bracket-roles', locale); }
             if (getHelpEntry(FIELD_HELP, control.id)) { return getFieldHelpText(FIELD_HELP[control.id], control.id, locale); }
             if (getHelpEntry(ITEM_HELP, control.id)) { return formatHelpText(getHelpCatalogKey('ITEM_HELP', control.id), ITEM_HELP[control.id], locale); }
             if (control.dataset.helpKey && getHelpEntry(ACTION_HELP, control.dataset.helpKey)) { return formatHelpText(getHelpCatalogKey('ACTION_HELP', control.dataset.helpKey), ACTION_HELP[control.dataset.helpKey], locale); }

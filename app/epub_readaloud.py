@@ -21,14 +21,15 @@ spans at 24 kHz span ~0.4 ms, not 10 ms). Real TTS clips are orders of
 magnitude longer; a row that collapses at millisecond precision must be
 repaired upstream first. EPUB 2 NCX-only sources are converted by generating a
 real EPUB 3 ``nav`` from the NCX (labels/order/hrefs preserved), dropping
-the OPF ``guide``/``toc`` legacy attributes and preserving NCX/resource
-bytes; stamping ``version="3.0"`` without a nav is never done.
+the OPF ``guide``/``toc`` legacy attributes and preserving NCX bytes except
+for mixed-encoding labels replaced with safe titles (#2959).
 
 Source coverage (R6): every ``body`` text node (excluding
 ``head``/``script``/``style``) is counted once in source order. Blocks
 (``p``/``h1``-``h6``/``li``/``blockquote``/...) and containers
-(``div``/``section``/...) partition the tree: a container with direct
-text coarsens to one segment holding its whole subtree so mixed
+(``div``/``section``/...) partition the tree: loose runs beside blocks
+get separate targets where the parent permits paragraphs. Otherwise
+the container stays one segment so mixed
 ``lead <p/> tail`` never duplicates or drops nodes. Mapping requires
 exact normalized token coverage (NFKC + casefold + word tokens;
 case/punctuation intentionally ignored) over contiguous chunks — many
@@ -37,20 +38,60 @@ refused explicitly rather than inventing sub-segment timing.
 """
 import copy
 import datetime
+from functools import cache, partial
 import hashlib
+from html import unescape
 import io
 import json
 import posixpath
 import re
 import zipfile
 from pathlib import PurePosixPath
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, unquote
 import unicodedata
 import xml.etree.ElementTree as ET
 
 import utils  # inserts the repo root on sys.path for alexandria_alignment users
-from epub_package import get_epub_package
-from ruby_text import RUBY_FALLBACK_TAG, RUBY_READING_TAG, RUBY_TAG, RubyCollector
+from alexandria_alignment import (
+    EPUB_XML_DECL_MAX_BYTES,
+    EpubMarkupRefusal,
+    ForeignLabelSpacing, get_epub_word_text, get_foreign_tag_name,
+    cut_xml_subtrees,
+    decode_epub_markup,
+    encode_epub_markup_as_utf8,
+    HTML_SKIPPED_TAGS, HTML_BLOCKS, HTML_CONTAINERS,
+    get_epub_markup_refusal,
+    get_epub_navigation_export_bytes,
+    get_epub_xml_parser_encoding,
+    get_toc_navigation,
+    is_toc_navigation,
+    is_safe_epub_member_name,
+    html_hidden_handling_applies,
+    is_aria_hidden,
+    is_html_hidden_attrs,
+    is_xhtml_skipped_tag,
+    split_xml_tokens,
+)
+from epub_package import (EpubAmbiguousResourceError, UnsafeEpubMember, EpubNavigationEvidence,
+                          get_epub_manifest, get_epub_navigation_omissions, get_package_without_nav,
+                          preflight_retained_members as _preflight_retained_members,
+                          validate_retained_member_name as _validate_retained_member_name,
+                          EpubMissingSpineResourceError, EpubResourceResolver,
+                          EpubXmlEncodingError, check_epub_raw_uri,
+                          get_declared_manifest_paths,
+                          get_decoded_epub_fragment,
+                          get_epub_declaration_refusal,
+                          get_epub_encoding_refusal, get_epub_package,
+                          get_epub_toc_entries, get_ncx_id, get_ncx_point_target,
+                          get_normalized_media_type,
+                          get_spine_index_by_key, get_spine_itemrefs,
+                          is_html_document, is_linear_spine_item,
+                          is_navigation_document, is_ncx_document,
+                          parse_epub_xhtml_chapter, parse_epub_xml,
+                          split_epub_href, split_epub_navigation_href)
+from ruby_text import RUBY_READING_TAG, RUBY_TAG, RubyCollector
+from silent_word_characters import remove_silent_word_characters
+from source_normalization import map_recorded_source_normalizations
 from qwen_align import (get_normalized_stream, get_stream_chars,
                         get_token_key, get_validated_aligner_tokens,
                         require_exact_coverage, split_sentences,
@@ -71,7 +112,6 @@ CONTAINER_NS = "urn:oasis:names:tc:opendocument:xmlns:container"
 EPUB3_MEDIA_TYPE = "application/oebps-package+xml"
 SMIL_MEDIA_TYPE = "application/smil+xml"
 XHTML_MEDIA_TYPE = "application/xhtml+xml"
-NCX_MEDIA_TYPE = "application/x-dtbncx+xml"
 
 _NOTIFIER = "AA2 read-aloud export (source-preserving; generated audio overlay, never a text-only substitute)"
 
@@ -79,18 +119,37 @@ _WORDS_RE = re.compile(r"\w+(?:['’]\w+)*", re.UNICODE)
 _CLOCK_RE = re.compile(r"(\d+):(\d{2}):(\d{2})(?:\.(\d{1,3}))?")
 _MODIFIED_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
-_BLOCK = {"p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote",
-          "dt", "dd", "figcaption", "pre", "td", "th"}
-_CONTAINER = {"body", "div", "section", "article", "main", "header", "footer",
-              "aside", "figure", "ul", "ol", "dl", "table", "thead", "tbody",
-              "tfoot", "tr", "fieldset", "nav", "hgroup"}
+_BLOCK = HTML_BLOCKS
+_CONTAINER = HTML_CONTAINERS | {"body"}
 _EXCLUDE = {"script", "style"}
+_XHTML_HEAD = f"{{{XHTML_NS}}}head"
+_EXCLUDE_METADATA = _EXCLUDE | {_XHTML_HEAD}
+_XHTML_EXCLUDE = HTML_SKIPPED_TAGS | {_XHTML_HEAD}
+_XHTML_BODY_EXCLUDE = object()
 
 
 def _local(tag):
     if not isinstance(tag, str):
         return ""
     return tag.rsplit("}", 1)[-1]
+
+
+def _get_excluded_tags(media_type):
+    return (_XHTML_EXCLUDE if html_hidden_handling_applies(media_type, xml_well_formed=True)
+            else _EXCLUDE_METADATA)
+
+
+def _get_flow_exclusions(element, excluded):
+    if excluded is _XHTML_EXCLUDE and _local(element.tag) == 'body':
+        return _XHTML_BODY_EXCLUDE
+    return excluded
+
+
+def _is_excluded_tag(tag, excluded_tags):
+    if excluded_tags is _XHTML_EXCLUDE or excluded_tags is _XHTML_BODY_EXCLUDE:
+        return tag == _XHTML_HEAD or is_xhtml_skipped_tag(
+            _local(tag), _namespace(tag), in_body=excluded_tags is _XHTML_BODY_EXCLUDE)
+    return tag in excluded_tags or _local(tag) in excluded_tags
 
 
 # --- URI <-> archive-path boundary -------------------------------------
@@ -107,49 +166,32 @@ def _local(tag):
 # characters and malformed percent escapes are not (RSC-020) and fail
 # closed rather than being silently ``unquote``-tolerated.
 
-_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
-_RAW_URI_FORBIDDEN = frozenset(' "<>\\^`{|}')
-
-
-def _check_raw_uri(raw, what):
-    if not isinstance(raw, str):
-        raise ValueError(f"Invalid URI in {what}: {raw!r}")
-    for ch in raw:
-        code = ord(ch)
-        if code < 0x20 or code == 0x7F or ch in _RAW_URI_FORBIDDEN:
-            raise ValueError(f"Invalid URI in {what}: {raw!r}")
-    i = 0
-    while i < len(raw):
-        if raw[i] == "%":
-            if i + 2 >= len(raw) or raw[i + 1] not in _HEX_DIGITS or raw[i + 2] not in _HEX_DIGITS:
-                raise ValueError(f"Invalid percent escape in {what}: {raw!r}")
-            i += 3
-        else:
-            i += 1
-
-
 def _decode_uri_path(raw, what):
-    _check_raw_uri(raw, what)
+    check_epub_raw_uri(raw, what)
     try:
         decoded = unquote(raw, errors="strict")
     except (UnicodeDecodeError, ValueError) as error:
         raise ValueError(f"Invalid URI in {what}: {raw!r}") from error
-    if "\\" in decoded or any(ord(c) < 0x20 or ord(c) == 0x7F for c in decoded):
+    if "\\" in decoded:
         raise ValueError(f"Invalid URI in {what}: {raw!r}")
     return decoded
 
 
-def _decode_uri_fragment(raw, what):
+def _decode_uri_fragment(raw, what, *, optional=False):
     if isinstance(raw, str) and "#" in raw:
         raise ValueError(f"Invalid URI in {what}: {raw!r}")
-    _check_raw_uri(raw, what)
-    try:
-        decoded = unquote(raw, errors="strict")
-    except (UnicodeDecodeError, ValueError) as error:
-        raise ValueError(f"Invalid URI in {what}: {raw!r}") from error
-    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in decoded):
+    check_epub_raw_uri(raw, what)
+    decoded = get_decoded_epub_fragment(raw)
+    if decoded is None:
+        if optional:
+            return None
         raise ValueError(f"Invalid URI in {what}: {raw!r}")
     return decoded
+
+
+def _decode_nav_href_fragment(href):
+    # urlsplit strips tabs and line endings, including XML character references.
+    return _decode_uri_fragment(href.partition('#')[2], "nav href", optional=True)
 
 
 def _encode_uri_path(decoded_path):
@@ -175,8 +217,93 @@ def _namespace(tag):
     return ""
 
 
-def _text_node_text(node):
-    return "".join(node.itertext())
+def _is_hidden_element(element, excluded=_XHTML_EXCLUDE):
+    if excluded is _EXCLUDE_METADATA:
+        return is_aria_hidden(element.attrib, html_names=True)
+    return is_html_hidden_attrs(element.attrib, element_namespace=_namespace(element.tag))
+
+
+def _read_manifest_items(opf_path, package, namespace):
+    """Return each OPF manifest item as a declared-path tuple.
+
+    Every entry is ``(item_id, href, declared_path, media_type, properties,
+    media_overlay)`` in document order. :func:`get_spine_documents` and the
+    direct-call fallback of :func:`get_xhtml_segments` share this read, so the
+    ``declared_paths`` handed to :class:`EpubResourceResolver` cannot drift
+    between them (Rule 15). Duplicate ids refuse even when one item has no
+    href (#2566); external references refuse exactly as before.
+    """
+    manifest_items = []
+    seen_item_ids = set()
+    for item in package.findall(namespace + 'manifest/' + namespace + 'item'):
+        item_id, href = item.get('id'), item.get('href')
+        # Check the id before skipping an item with no href, so an incomplete
+        # item cannot hide a duplicate in either order (#2566).
+        if item_id:
+            if item_id in seen_item_ids:
+                raise ValueError("Retained EPUB has duplicate manifest ids.")
+            seen_item_ids.add(item_id)
+        if not item_id or not href:
+            continue
+        parsed = split_epub_href(href)
+        if parsed is None or parsed.scheme or parsed.netloc or parsed.query:
+            raise ValueError("Retained EPUB has an external manifest reference.")
+        if parsed.fragment:
+            raise ValueError("Retained EPUB manifest reference must not carry a fragment.")
+        declared_path = _resolve_uri_path(parsed.path, str(PurePosixPath(opf_path).parent),
+                                          "manifest href")
+        manifest_items.append((item_id, href, declared_path,
+                               item.get('media-type', ''),
+                               item.get('properties', ''),
+                               item.get('media-overlay')))
+    return manifest_items
+
+
+def _get_declared_manifest_paths(archive_bytes):
+    """Return ``(package_path, declared_paths)`` for a direct caller.
+
+    The builder already holds both values and passes them; this parse is only
+    for a caller that names one path without them. It reads the package
+    manifest alone, so the resolver is still bound when a spine entry
+    elsewhere is missing. The shared package parser refuses the shapes it
+    always refused (duplicate manifest ids, an external reference); a direct
+    caller that passes no ``declared_paths`` therefore now gets that refusal
+    where ``main`` read the exact member. No production caller takes this path.
+    """
+    with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
+        opf_path, package, _ = _get_retained_package(archive)
+        namespace = package.tag.split('}')[0] + '}' if '}' in package.tag else ''
+        manifest_items = _read_manifest_items(opf_path, package, namespace)
+    declared_paths = [declared_path
+                      for (_item_id, _href, declared_path, _media_type,
+                           _properties, _media_overlay) in manifest_items]
+    return opf_path, declared_paths
+
+
+def _get_retained_package(archive):
+    """Check all limits and types, then account for every unsafe name."""
+    infos = archive.infolist()
+    unsafe = _preflight_retained_members(infos, defer_unsafe_names=True)
+    opf_path, package = get_epub_package(
+        archive, max_xml_bytes=MAX_PUBLICATION_XML_BYTES, require_unique=True)
+    if not unsafe:
+        return opf_path, package, frozenset()
+    namespace = package.tag.split('}')[0] + '}' if '}' in package.tag else ''
+    items = package.findall(namespace + 'manifest/' + namespace + 'item')
+    manifest, ids = get_epub_manifest(opf_path, items)
+    if len(ids) != len(items):
+        raise UnsafeEpubMember(unsafe[0])
+    resolver = EpubResourceResolver(
+        archive.namelist(), get_declared_manifest_paths(manifest), package_path=opf_path)
+    omitted = get_epub_navigation_omissions(
+        archive, package, namespace, manifest, resolver,
+        read_member=partial(_read_archive_member_bounded, archive,
+                            max_bytes=_get_retained_xml_limit(), member_index=_get_archive_member_index(infos)))
+    omitted_names = frozenset(omitted.values())
+    for name in unsafe:
+        if name not in omitted_names:
+            raise UnsafeEpubMember(name)
+    return opf_path, get_package_without_nav(package, namespace, omitted), omitted_names
 
 
 def get_spine_documents(archive_bytes, *, max_xml_bytes=MAX_EPUB_READALOUD_XML_BYTES):
@@ -184,9 +311,8 @@ def get_spine_documents(archive_bytes, *, max_xml_bytes=MAX_EPUB_READALOUD_XML_B
     if not isinstance(archive_bytes, bytes) or not archive_bytes:
         raise ValueError("Retained EPUB bytes are missing.")
     with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
+        opf_path, package, omitted_navigation = _get_retained_package(archive)
         member_index = _get_archive_member_index(archive.infolist())
-        opf_path, package = get_epub_package(
-            archive, max_xml_bytes=MAX_PUBLICATION_XML_BYTES, require_unique=True)
         namespace = package.tag.split('}')[0] + '}' if '}' in package.tag else ''
         if package.tag != namespace + 'package':
             raise ValueError("Retained EPUB root is not a publication package.")
@@ -199,33 +325,80 @@ def get_spine_documents(archive_bytes, *, max_xml_bytes=MAX_EPUB_READALOUD_XML_B
         # on output (version 3.0, manifest media-overlay association,
         # SMIL-clock media:duration, generated nav from NCX). Package/nav
         # metadata is preserved; NCX and resource bytes are retained.
-        manifest = {}
-        for item in package.findall(namespace + 'manifest/' + namespace + 'item'):
-            item_id, href = item.get('id'), item.get('href')
-            if not item_id or not href:
-                continue
-            if item_id in manifest:
-                raise ValueError("Retained EPUB has duplicate manifest ids.")
-            parsed = urlsplit(href)
-            if parsed.scheme or parsed.netloc or parsed.query:
-                raise ValueError("Retained EPUB has an external manifest reference.")
-            if parsed.fragment:
-                raise ValueError("Retained EPUB manifest reference must not carry a fragment.")
-            path = _resolve_uri_path(parsed.path, str(PurePosixPath(opf_path).parent),
-                                     "manifest href")
-            manifest[item_id] = {"path": path, "media_type": item.get('media-type', ''),
-                                 "properties": item.get('properties', ''),
-                                 "media_overlay": item.get('media-overlay'),
-                                 "href": href}
+        spine_itemrefs = get_spine_itemrefs(package, namespace)
+        spine_index_by_idref = {}
+        for idx, itemref in enumerate(spine_itemrefs):
+            ref_id = itemref.get('idref')
+            if ref_id:
+                spine_index_by_idref.setdefault(ref_id, idx)
+        # Two passes: every manifest href is collected first so the shared
+        # resolver can forbid one item's case recovery from claiming another
+        # item's exact file (Rule 15, #2324).
+        manifest_items = _read_manifest_items(opf_path, package, namespace)
+        manifest = {
+            item_id: {"path": declared_path, "declared_path": declared_path,
+                      "recovered": False, "media_type": media_type,
+                      "properties": properties, "media_overlay": media_overlay,
+                      "href": href}
+            for (item_id, href, declared_path, media_type,
+                 properties, media_overlay) in manifest_items
+        }
+        resolver = EpubResourceResolver(
+            archive.namelist(),
+            declared_paths=get_declared_manifest_paths(manifest),
+            package_path=opf_path)
+        for (item_id, href, declared_path, media_type,
+             properties, media_overlay) in manifest_items:
+            spine_index = spine_index_by_idref.get(item_id)
+            navigation_document = (is_navigation_document(properties)
+                                   or is_ncx_document(media_type))
+            context = None
+            if spine_index is None and navigation_document:
+                # Both the EPUB 3 nav document and the EPUB 2 NCX are
+                # navigation documents, so an ambiguous match names that
+                # context rather than a generic resource.
+                context = 'navigation document'
+            try:
+                resolved_path, recovered = resolver.resolve(
+                    declared_path, spine_index=spine_index, context=context)
+            except EpubAmbiguousResourceError:
+                if not navigation_document and spine_index is not None:
+                    raise
+                # A navigation document is advisory, in the spine or out of it
+                # (#2455's rule, decided for #2461 r7): an ambiguous nav loses
+                # only the table of contents. An orphan manifest item is never
+                # read by read-aloud, so its ambiguity must not refuse a book
+                # with an intact spine either.
+                resolved_path, recovered = None, False
+            if (spine_index is not None and resolved_path is None
+                    and not navigation_document):
+                # A spine entry whose member is absent cannot be narrated.
+                # Fail loud with the shared #2324 message instead of letting
+                # the build read a case variant that belongs to another item
+                # (or fail later with a generic missing-document error). A
+                # navigation document is skipped by the builder, so it keeps
+                # its advisory behaviour.
+                raise EpubMissingSpineResourceError(
+                    f"Missing EPUB spine resource at spine index {spine_index}: "
+                    f"{declared_path!r} is not in the archive",
+                    spine_index=spine_index, item_id=item_id,
+                    resource=declared_path)
+            manifest[item_id]["path"] = (
+                resolved_path if resolved_path is not None else declared_path)
+            manifest[item_id]["recovered"] = recovered
         spine = []
-        for itemref in package.findall(namespace + 'spine/' + namespace + 'itemref'):
+        for idx, itemref in enumerate(spine_itemrefs):
             idref = itemref.get('idref')
             item = manifest.get(idref) if idref else None
             if item is None:
                 raise ValueError("Retained EPUB spine references a missing manifest item.")
-            spine.append({"idref": idref, "path": item["path"], "media_type": item["media_type"],
+            spine.append({"idref": idref, "path": item["path"],
+                          "declared_path": item["declared_path"],
+                          "media_type": item["media_type"],
                           "media_overlay": itemref.get('media-overlay'),
-                          "linear": itemref.get('linear') != 'no'})
+                          "linear": is_linear_spine_item(itemref)})
+        spine_index_by_key = get_spine_index_by_key(
+            item["path"] for item in spine)
         metadata = package.find(namespace + 'metadata')
         title = author = language = None
         if metadata is not None:
@@ -235,63 +408,71 @@ def get_spine_documents(archive_bytes, *, max_xml_bytes=MAX_EPUB_READALOUD_XML_B
             title = "".join(titles[0].itertext()).strip() if titles else None
             author = "".join(creators[0].itertext()).strip() if creators else None
             language = _get_validated_epub_language(metadata)
-        toc = []
-        for item in manifest.values():
-            if 'nav' in item['properties'].split():
-                if item['path'] not in member_index:
-                    continue
-                try:
-                    root = ET.fromstring(_read_archive_member_bounded(
-                        archive, item['path'], _get_retained_xml_limit(), member_index=member_index))
-                except ET.ParseError:
-                    continue
-                for nav in root.iter():
-                    if nav.tag.rsplit('}', 1)[-1] != 'nav':
-                        continue
-                    nav_type = nav.get('{%s}type' % OPS_NS) or nav.get('epub:type') or ''
-                    if 'toc' not in nav_type.split():
-                        continue
-                    for link in nav.iter():
-                        if link.tag.rsplit('}', 1)[-1] != 'a':
-                            continue
-                        label = ' '.join(''.join(link.itertext()).split())
-                        href = link.get('href') or ''
-                        parsed = urlsplit(href)
-                        if not label or parsed.scheme or parsed.netloc or parsed.query:
-                            continue
-                        base = PurePosixPath(item['path']).parent
-                        target = _resolve_uri_path(parsed.path, str(base), "nav href")
-                        toc.append({"path": target,
-                                    "fragment": _decode_uri_fragment(parsed.fragment, "nav href") or None,
-                                    "label": label})
-                    return (opf_path, package, namespace, manifest, spine,
-                            {"title": title, "author": author, "language": language or "und",
-                             "toc": toc, "source_version": major})
+        def read_member(path):
+            return _read_archive_member_bounded(
+                archive, path, _get_retained_xml_limit(), member_index=member_index)
+
+        def validate_link(path, href):
+            parsed = split_epub_navigation_href(href)
+            if parsed is not None:
+                _resolve_uri_path(parsed.path, posixpath.dirname(path), "nav href")
+                _decode_nav_href_fragment(href)
+
+        tocs = []
+        entries, decisions = get_epub_toc_entries(
+            archive, package, namespace, manifest, resolver=resolver,
+            spine_index_by_key=spine_index_by_key, read_member=read_member,
+            validate_link=validate_link, on_toc=tocs.append)
+        toc = [{"path": path, "fragment": fragment, "label": label}
+               for path, fragment, label in entries]
         return (opf_path, package, namespace, manifest, spine,
                 {"title": title, "author": author, "language": language or "und", "toc": toc,
-                 "source_version": major})
+                 "toc_status": get_readaloud_toc_status(tocs, decisions),
+                 "ncx_selected": decisions[-1][1] == 'selected_epub2_navigation',
+                 "source_version": major, "omitted_navigation": omitted_navigation})
 
 
-def _visible_pieces(node):
-    """Yield visible text-node strings of a subtree in order (skip script/style)."""
-    if node.text:
-        yield node.text
-    for child in node:
-        if _local(child.tag) in _EXCLUDE:
-            if child.tail:
-                yield child.tail
-            continue
-        if _local(child.tag) in _BLOCK or _local(child.tag) in _CONTAINER:
-            yield " "
-            yield from _visible_pieces(child)
-            yield " "
-        elif _local(child.tag) == RUBY_TAG:
-            # Spoken form, by the same rule as script extraction (ruby_text).
-            yield _get_ruby_element_spoken_text(child)
-        else:
-            yield from _visible_pieces(child)
-        if child.tail:
-            yield child.tail
+def _is_xhtml_break(tag, excluded_tags):
+    return (excluded_tags in (_XHTML_EXCLUDE, _XHTML_BODY_EXCLUDE)
+            and _namespace(tag) in ('', XHTML_NS)
+            and _local(tag).lower() == 'br')
+
+
+def _visible_pieces(node, excluded_tags=_EXCLUDE):
+    """Yield visible text-node strings of a subtree in order."""
+    labels = ForeignLabelSpacing(html=excluded_tags is _EXCLUDE_METADATA)
+
+    def pieces(text):
+        if text:
+            if labels.consume_text(text):
+                yield " "
+            yield text
+
+    def walk(element, excluded, depth):
+        excluded = _get_flow_exclusions(element, excluded)
+        if excluded is _XHTML_BODY_EXCLUDE or excluded is _EXCLUDE_METADATA:
+            labels.start_element(depth, _namespace(element.tag), _local(element.tag))
+        yield from pieces(element.text)
+        for child in element:
+            if not (_is_excluded_tag(child.tag, excluded) or _is_hidden_element(child, excluded)):
+                tag = _local(child.tag)
+                block = tag in _BLOCK or tag in _CONTAINER
+                if block or _is_xhtml_break(child.tag, excluded):
+                    yield " "
+                if tag == RUBY_TAG:
+                    space, spoken = labels.consume_ruby(_collect_ruby_element(child, excluded))
+                    if space:
+                        yield " "
+                    if spoken:
+                        yield spoken
+                else:
+                    yield from walk(child, excluded, depth + 1)
+                if block:
+                    yield " "
+            yield from pieces(child.tail)
+        labels.end_element(depth)
+
+    yield from walk(node, excluded_tags, 0)
 
 
 def get_open_group_carry(mapping):
@@ -305,7 +486,7 @@ def get_open_group_carry(mapping):
     return None
 
 
-def _get_optional_titles(root, segments, toc, path):
+def _get_optional_titles(root, segments, toc, path, excluded=_XHTML_EXCLUDE):
     """Navigation labels that script extraction may speak before a segment.
 
     Extraction inserts a TOC label at its target (the document start, or
@@ -320,10 +501,20 @@ def _get_optional_titles(root, segments, toc, path):
     order = {id(element): position for position, element in enumerate(root.iter())}
     starts = [order.get(id(segment["element"]), -1) for segment in segments]
     by_id = {}
-    for element in root.iter():
+    stack = [root]
+    while stack:
+        element = stack.pop()
+        # Skip only hidden subtrees (hidden handling's scope). Ids inside
+        # script/style stay indexed exactly as origin/main indexed them, so a
+        # hidden-free book speaks the same navigation labels.
+        if _is_hidden_element(element, excluded):
+            continue
         for key in (element.get("id"), element.get("{http://www.w3.org/XML/1998/namespace}id")):
             if key and key not in by_id:
                 by_id[key] = element
+        children = list(element)
+        if children:
+            stack.extend(reversed(children))
     titles = {}
     for fragment, label in targets:
         index = 0
@@ -341,41 +532,176 @@ def _get_optional_titles(root, segments, toc, path):
     return titles
 
 
-def _get_ruby_element_spoken_text(ruby):
+def _get_extraction_toc_targets(toc):
+    """Index the same labels used for standalone titles."""
+    targets = {}
+    for entry in toc:
+        targets.setdefault(entry["path"], []).append((entry["fragment"], entry["label"]))
+    return targets
+
+
+def _get_extracted_segment_texts(raw, path, root, segments):
+    """Project the same retained elements into the importer's CDATA-free text."""
+    markup = decode_epub_markup(raw, resource=path)
+    if '<![CDATA[' not in markup:
+        return {}
+    cut = cut_xml_subtrees(markup, omit_hidden=False, empty_cdata=True)
+    if not cut.omitted:
+        return {}
+    projected = parse_epub_xml(
+        encode_epub_markup_as_utf8(cut.visible, preserve_declaration_limit=True), path)
+    # Cutting character data preserves every element, including empty ones.
+    # Segment roots and hidden-attribute policy come from the original walk.
+    roots = {segment['element'] for segment in segments}
+    segment_roots = {}
+    for element, shadow in zip(root.iter(), projected.iter(), strict=True):
+        shadow.attrib = element.attrib
+        if element in roots:
+            segment_roots[element] = shadow
+    return {element: _visible_text(shadow, _EXCLUDE_METADATA) for element, shadow in segment_roots.items()}
+
+
+def _get_inserted_title_prefixes(archive_bytes, path, media_type, root, segments, get_targets):
+    """Map real insertion offsets to segment starts in the unlabelled chapter."""
+    excluded = _get_excluded_tags(media_type)
+    if not _first_visible_body(root, excluded)[0] and (
+            excluded is _EXCLUDE_METADATA or _has_direct_text(root, excluded)):
+        # A loose bodyless root keeps its existing joined-title policy.
+        return {}
+    targets = get_targets().get(path, ())
+    if not targets:
+        return {}
+    from routers.script import _get_epub_toc_title_decisions, get_epub_resource_text_with_anchors
+    from speech_policy import SCENE_BREAK_MARKER
+
+    with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
+        raw = _read_archive_member_bounded(archive, path, MAX_EPUB_READALOUD_XML_BYTES)
+    text, anchors, _, _ = get_epub_resource_text_with_anchors(
+        raw, path, media_type.split(';', 1)[0].strip().lower(),
+        {fragment for fragment, _ in targets if fragment})
+    decisions = _get_epub_toc_title_decisions(text, anchors, targets)
+    insertions = sorted((row for row in decisions if row['reason'] == 'insert_navigation_label'),
+                        key=lambda row: row['position'])
+    if not insertions:
+        return {}
+    # Match original characters in order. Block whitespace and extraction's
+    # generated pause carry no spoken words. Keep the original offsets so the
+    # speech test sees the exact text before an inline anchor, including spaces.
+    def characters(value):
+        return ((i, ch) for i, ch in enumerate(value) if not ch.isspace() and ch != SCENE_BREAK_MARKER)
+
+    projected_texts = ({} if excluded is _XHTML_EXCLUDE
+                       else _get_extracted_segment_texts(raw, path, root, segments))
+    source = characters(text)
+    titles = {}
+    start = cursor = 0
+    for index, segment in enumerate(segments):
+        end = start
+        retained = segment['text']
+        projected = projected_texts.get(segment['element'], retained)
+        for _, char in characters(projected):
+            at, actual = next(source, (None, None))
+            if char != actual:
+                return titles
+            end = at + 1
+        if projected != retained and get_spoken_words(text[start:end]) != get_spoken_words(retained):
+            # Omission can remove a word or even join two words across a
+            # punctuation-only CDATA section. Check the whole imported span.
+            return titles
+        spoken_before = False
+        while cursor < len(insertions) and insertions[cursor]['position'] < end:
+            row = insertions[cursor]
+            if not spoken_before:
+                spoken_before = bool(get_spoken_words(text[start:row['position']]))
+                if not spoken_before:
+                    titles.setdefault(index, []).append(row['label'])
+            cursor += 1
+        if cursor == len(insertions):
+            break
+        start = end
+    return titles
+
+
+def _collect_ruby_element(ruby, excluded_tags):
     collector = RubyCollector()
 
     def _walk(node):
         tag = _local(node.tag)
-        if tag in _EXCLUDE or tag == RUBY_FALLBACK_TAG:
+        if _is_excluded_tag(node.tag, excluded_tags) or _is_hidden_element(node, excluded_tags):
             return
-        if tag == RUBY_READING_TAG:
-            collector.start_reading()
+        if node is not ruby:
+            collector.start_tag(tag)
         if node.text:
             collector.add(node.text)
         for child in node:
             _walk(child)
             if child.tail:
                 collector.add(child.tail)
-        if tag == RUBY_READING_TAG:
-            collector.end_reading()
+        collector.end_tag(tag)
 
     _walk(ruby)
-    return collector.get_spoken_text()
+    return collector
 
 
-def _visible_text(node):
-    return " ".join("".join(_visible_pieces(node)).split())
+def _visible_text(node, excluded_tags=_EXCLUDE):
+    return " ".join(get_epub_word_text("".join(_visible_pieces(node, excluded_tags))).split())
 
 
-def _direct_pieces(node, is_root=True):
+def _get_visible_label_text(segment, media_type):
+    """Return source visible text for a chapter label, keeping ruby bases over readings."""
+    element = segment["element"]
+    if not any(_local(node.tag) == RUBY_READING_TAG for node in element.iter()):
+        return segment["text"]
+    excluded = (_XHTML_BODY_EXCLUDE if segment.get("in_body")
+                else _get_excluded_tags(media_type))
+    clone = copy.deepcopy(element)
+    for parent in reversed(list(clone.iter())):
+        for child in list(parent):
+            if _local(child.tag) == RUBY_READING_TAG:
+                _remove_keeping_tail(parent, child)
+    return _visible_text(clone, excluded)
+
+
+def _truncate_fallback_label(text, limit=80):
+    """Cut a fallback excerpt at a word boundary without splitting a combining sequence."""
+    if len(text) <= limit:
+        return text
+    cut = text.rfind(' ', 0, limit + 1)
+    if cut > 0:
+        return text[:cut]
+    end = limit
+    while end > 0 and (unicodedata.combining(text[end])
+                       or unicodedata.category(text[end]).startswith('M')):
+        end -= 1
+    return text[:end] if end > 0 else text[:limit]
+
+
+def _get_fallback_chapter_label(segments, media_type, chapter_title):
+    """Pick a source-text fallback label: heading first, then first clean visible excerpt."""
+    if chapter_title:
+        return chapter_title
+    first_visible = None
+    for segment in segments:
+        candidate = _get_visible_label_text(segment, media_type)
+        if not candidate:
+            continue
+        if first_visible is None:
+            first_visible = candidate
+        if '\ufffd' not in candidate:
+            return _truncate_fallback_label(candidate)
+    return _truncate_fallback_label(first_visible or segments[0]["text"])
+
+
+def _direct_pieces(node, is_root=True, excluded_tags=_EXCLUDE):
     """Text outside BLOCK/CONTAINER descendants (tails of blocks included)."""
+    excluded_tags = _get_flow_exclusions(node, excluded_tags)
     if not is_root and (_local(node.tag) in _BLOCK or _local(node.tag) in _CONTAINER):
         return ""
     out = []
     if node.text:
         out.append(node.text)
     for child in node:
-        if _local(child.tag) in _EXCLUDE:
+        if _is_excluded_tag(child.tag, excluded_tags) or _is_hidden_element(child, excluded_tags):
             if child.tail:
                 out.append(child.tail)
             continue
@@ -383,40 +709,307 @@ def _direct_pieces(node, is_root=True):
             if child.tail:
                 out.append(child.tail)
             continue
-        out.append(_direct_pieces(child, is_root=False))
+        out.append(_direct_pieces(child, is_root=False, excluded_tags=excluded_tags))
         if child.tail:
             out.append(child.tail)
     return "".join(out)
 
 
-def _has_direct_text(node):
-    return bool(" ".join(_direct_pieces(node).split()))
+def _has_direct_text(node, excluded_tags=_EXCLUDE):
+    return bool(" ".join(_direct_pieces(node, excluded_tags=excluded_tags).split()))
 
 
-def _has_block_descendant(node):
-    for desc in node.iter():
-        if desc is node:
+def _has_block_descendant(node, excluded=_XHTML_EXCLUDE):
+    # origin/main counted any block descendant, including one inside
+    # script/style (those subtrees are only skipped when narrating, not when
+    # deciding whether a block is a segment root). Metadata and hidden
+    # subtrees are outside the visible flow.
+    for child in node:
+        tag = _local(child.tag)
+        if child.tag == _XHTML_HEAD or _is_hidden_element(child, excluded):
             continue
-        if _local(desc.tag) in _BLOCK:
+        if tag in _BLOCK or _has_block_descendant(child, excluded):
             return True
     return False
 
 
-def get_xhtml_segments(archive_bytes, path, max_xml_bytes=MAX_EPUB_READALOUD_XML_BYTES):
-    """Return (root_element, segments[{fragment, text}]) for one spine file."""
+def _spine_document_media_type(archive_bytes, path):
+    """Return the OPF media type for ``path``, or None when it is not a spine item."""
+    try:
+        _opf, _package, _namespace, _manifest, spine, _meta = get_spine_documents(archive_bytes)
+    except (ValueError, KeyError, ET.ParseError, zipfile.BadZipFile):
+        return None
+    for item in spine:
+        # Match the declared path too: main compared the manifest's href, so a
+        # caller naming the declared path of a case-recovered item keeps the
+        # item's media type (and therefore its hidden handling).
+        if item['path'] == path or item.get('declared_path') == path:
+            return item['media_type']
+    return None
+
+
+def _first_visible_body(root, excluded=_XHTML_EXCLUDE):
+    """Return whether a body exists, the first visible body, and whether it is in head.
+
+    ``get_xhtml_segments`` segments the whole document so that every visible
+    body and the flow content around it are narrated in document order. This
+    probe still answers whether a visible body exists at all: a body inside a
+    hidden ancestor must not count, or its hidden text would be narrated. The
+    shared predicate (:func:`_is_hidden_element`, the same one every other
+    read-aloud walk uses) decides hidden on the element itself and on each
+    ancestor, Rule 15.
+
+    ``saw_body`` distinguishes a bodyless document from one where all
+    bodies are hidden. Visible siblings can still provide segments.
+    """
+    saw_body = False
+    stack = [(root, False, False)]
+    while stack:
+        element, hidden_ancestor, in_head = stack.pop()
+        tag = _local(element.tag)
+        if element.tag != _XHTML_HEAD and _is_excluded_tag(element.tag, excluded):
+            continue
+        element_hidden = hidden_ancestor or _is_hidden_element(element, excluded)
+        in_head = in_head or element.tag == _XHTML_HEAD
+        if tag == 'body':
+            saw_body = True
+            if not element_hidden:
+                return True, element, in_head
+        for child in reversed(list(element)):
+            stack.append((child, element_hidden, in_head))
+    return saw_body, None, False
+
+
+def _get_flow_segments(start, root, saw_body, legacy_bodyless_root, excluded):
+    """Segments read-aloud maps for ``start``'s subtree (see get_xhtml_segments)."""
+    segments = []
+
+    def _emit(el, policy):
+        text = _visible_text(el, policy)
+        if not text:
+            return
+        segment = {"fragment": el.get('id') or None, "text": text, "element": el}
+        if policy is _XHTML_BODY_EXCLUDE:
+            segment["in_body"] = True
+        segments.append(segment)
+
+    def _process(el, policy):
+        policy = _get_flow_exclusions(el, policy)
+        tag = _local(el.tag)
+        if _is_excluded_tag(el.tag, policy) or _is_hidden_element(el, policy):
+            return
+        if tag == 'html':
+            # Chunk timing can use the legacy root fragment when head text
+            # alone selected it. Keep metadata out of the fragment text.
+            direct = _EXCLUDE if legacy_bodyless_root else policy
+            if el is root and not saw_body and _has_direct_text(el, direct):
+                _emit(el, policy)
+                head = el.find(_XHTML_HEAD)
+                if segments and head is not None and not _is_hidden_element(head, policy):
+                    title = head.find(f'{{{XHTML_NS}}}title')
+                    if title is not None and not _is_hidden_element(title, policy):
+                        segments[-1]["bodyless_title"] = _visible_text(title, policy)
+                return
+            for child in el:
+                _process(child, policy)
+            return
+        if tag in _BLOCK or tag in _CONTAINER:
+            if _has_direct_text(el, policy):
+                _emit(el, policy)
+                return
+            if tag in _BLOCK and not _has_block_descendant(el, policy):
+                _emit(el, policy)
+                return
+            for child in el:
+                _process(child, policy)
+            return
+        for child in el:
+            _process(child, policy)
+
+    _process(start, excluded)
+    return segments
+
+
+def _has_mixed_flow(element, excluded):
+    """Only split direct runs beside blocks in containers that accept prose."""
+    if (_namespace(element.tag) != XHTML_NS
+            or _local(element.tag) not in _SPAN_WRAP_PARENT_TAGS):
+        return False
+    return (any(_local(child.tag) in _BLOCK or _local(child.tag) in _CONTAINER
+                for child in element)
+            and _has_direct_text(element, excluded))
+
+
+def _get_loose_flow_root(root, excluded=_XHTML_EXCLUDE):
+    """Give each inline run beside a body one target, even for bare text."""
+    projected = ET.Element(root.tag, root.attrib)
+    projected.tail = root.tail
+    run = None
+    if root.text and root.text.strip():
+        run = ET.SubElement(projected, f'{{{XHTML_NS}}}p')
+        run.text = root.text
+    else:
+        projected.text = root.text
+    for child in root:
+        tag = _local(child.tag)
+        if (tag in _BLOCK or tag in _CONTAINER or _has_block_descendant(child, excluded)
+                or (_local(root.tag) == 'html' and
+                    (_is_excluded_tag(child.tag, excluded) or _is_hidden_element(child, excluded)))):
+            run = None
+            if child.tail and child.tail.strip():
+                block = copy.copy(child)
+                block.tail = None
+                projected.append(block)
+                run = ET.SubElement(projected, f'{{{XHTML_NS}}}p')
+                run.text = child.tail
+            else:
+                projected.append(child)
+        else:
+            if run is None:
+                run = ET.SubElement(projected, f'{{{XHTML_NS}}}p')
+            run.append(child)
+    return projected
+
+
+def _get_chapter_segments(root, legacy_bodyless_root=False, excluded=_XHTML_EXCLUDE):
+    """Return read-aloud's segments for ``root`` and whether a head body supplied them.
+
+    This is the one head-body decision (Rule 15): text extraction asks
+    :func:`is_head_body_chapter`, which calls this, so both sides choose the
+    same chapter text (#2561).
+    """
+    saw_body, body, body_in_head = _first_visible_body(root, excluded)
+    segments = _get_flow_segments(root, root, saw_body, legacy_bodyless_root, excluded)
+    if body_in_head and not any(get_spoken_words(segment["text"]) for segment in segments):
+        # Older books can place their only body inside a head element.
+        # Ornaments outside it carry no timing and do not replace it.
+        return _get_flow_segments(body, root, saw_body, legacy_bodyless_root, excluded), True
+    return segments, False
+
+
+def get_literal_xhtml_markup(markup):
+    """Quote internal references before ElementTree can expand them."""
+    if '<!ENTITY' not in markup:
+        return markup
+    try:
+        return cut_xml_subtrees(markup, omit_hidden=False, literal_entities=True).visible
+    except ValueError as error:
+        # Both chapter readers handle malformed XML through the tree parser.
+        raise ET.ParseError(str(error)) from error
+
+
+def is_head_body_chapter(root):
+    """Whether read-aloud narrates only the visible body inside ``root``'s head.
+
+    ``root`` is a parsed chapter whose hidden attributes apply. Raises
+    ``RecursionError`` for a document too deeply nested to segment.
+    """
+    return _get_chapter_segments(root)[1]
+
+
+def get_head_body_chapter_decision(content, href=None, *, get_fallback_text):
+    """Use the overlay decision or, if mapping fails, the words outside the head."""
+    try:
+        root = parse_epub_xml(
+            encode_epub_markup_as_utf8(get_literal_xhtml_markup(content), preserve_declaration_limit=True), href)
+        return is_head_body_chapter(root)
+    except (ET.ParseError, EpubXmlEncodingError, RecursionError):
+        return not get_spoken_words(get_fallback_text())
+
+
+def get_xhtml_segments(archive_bytes, path, max_xml_bytes=MAX_EPUB_READALOUD_XML_BYTES,
+                       *, media_type=None, declared_paths=None, package_path=None,
+                       legacy_bodyless_root=False):
+    """Return (root_element, segments[{fragment, text}]) for one spine file.
+
+    The walk starts at the parsed document root, so every visible ``<body>``
+    and any visible flow elements beside the bodies are returned in document
+    order. The walk skips metadata, scripts, styles, and hidden subtrees.
+    A bodyless document can keep its legacy root fragment for loose flow.
+    With ``legacy_bodyless_root``, head text can also select that fragment
+    for chunk-timed export, with metadata still excluded from the mapped text.
+    If the flow walk finds no spoken words, a visible body inside ``head``
+    can supply the segments. The surrounding metadata stays out.
+
+    Hidden handling is scoped by the one shared predicate
+    (:func:`alexandria_alignment.html_hidden_handling_applies`): it applies
+    only to a well-formed ``application/xhtml+xml`` spine item. The media type
+    comes from the OPF unless the caller (the read-aloud builder, which
+    already has it) passes ``media_type``. The builder also passes
+    ``declared_paths`` and ``package_path`` from its manifest; a direct caller
+    that omits either gets the missing information from the package. This
+    keeps the resolver bound so it cannot recover another item's exact
+    file or a reserved OCF member (#2324). That parse uses the shared package
+    parser, so it also refuses the package shapes the parser always refused
+    (duplicate manifest ids, an external reference) where ``main`` read the
+    exact member; only a direct caller takes this path, never the builder.
+    Only tests
+    and other direct callers go through the ``media_type=None`` path, where
+    ``_spine_document_media_type`` reparses the whole OPF (package and nav)
+    for each segment call. A caller that omits either resolver argument also
+    parses the package manifest once. That is O(spine) in production, where the
+    builder passes both, and O(n^2) only for a test or other caller that asks
+    for every spine file without them. Every other media type gets its
+    hidden attributes stripped before the walk, so the text is narrated
+    exactly as ``origin/main`` narrated it. Well-formedness is guaranteed
+    here: the document has already parsed as XML or this function raised. A
+    declaration Expat cannot stream but the shared chapter decode can
+    (``shift_jis``, ``euc-jp``, ``gb18030``, ``big5``, ``utf-7``, or UTF-16
+    spelled ``utf_16``) is decoded with extraction's rule and parsed as UTF-8
+    (:func:`epub_package.parse_epub_xhtml_chapter`, #2450), as is a usable
+    declaration Expat misreads (``iso-2022-jp``, or a byte its codec cannot
+    decode in text no reader narrates, #2707 review 1); every other
+    declaration keeps the refusal above.
+    """
     if path.startswith("../") or "\\" in path:
         raise ValueError("Spine path escapes the archive.")
+    if media_type is None:
+        media_type = _spine_document_media_type(archive_bytes, path)
+    excluded = _get_excluded_tags(media_type)
+    apply_hidden = excluded is _XHTML_EXCLUDE
+    if declared_paths is None or not package_path:
+        package_path, manifest_paths = _get_declared_manifest_paths(archive_bytes)
+        if declared_paths is None:
+            declared_paths = manifest_paths
     with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
         member_index = _get_archive_member_index(archive.infolist())
-        if path not in member_index:
+        resolved_path, _ = EpubResourceResolver(
+            archive.namelist(), declared_paths=declared_paths,
+            package_path=package_path).resolve(path)
+        if resolved_path is None or resolved_path not in member_index:
             raise ValueError(f"Spine document is missing: {path}")
-        raw = _read_archive_member_bounded(archive, path, max_xml_bytes, member_index=member_index)
+        raw = _read_archive_member_bounded(archive, resolved_path, max_xml_bytes, member_index=member_index)
     try:
-        root = ET.fromstring(raw)
-    except ET.ParseError as error:
+        # size-bounded archive member. UTF-32 is refused by name before Expat
+        # sees the bytes, so it keeps the shared refusal instead of becoming
+        # "Spine document is malformed" (#2448). A valid chapter whose declared
+        # codec Expat cannot stream is decoded with the same rule extraction
+        # uses, then parsed as UTF-8 (#2450); every other declaration keeps
+        # parse_epub_xml's behavior.
+        if apply_hidden and (b'<!ENTITY' in raw or b'\0' in raw):
+            markup = decode_epub_markup(raw, resource=path)
+            if '<!ENTITY' in markup:
+                refusal = get_epub_declaration_refusal(raw)
+                if refusal is not None:
+                    raise refusal
+                raw = encode_epub_markup_as_utf8(
+                    get_literal_xhtml_markup(markup), preserve_declaration_limit=True)
+        root = parse_epub_xhtml_chapter(raw, path)
+    except (ET.ParseError, EpubXmlEncodingError) as error:
+        # An unprocessable encoding declaration is malformed input here, not
+        # an unhandled ValueError (#2370).
         raise ValueError(f"Spine document is malformed: {path}") from error
     if _namespace(root.tag) != XHTML_NS:
         raise ValueError(f"Spine document is not in the XHTML namespace: {path}")
+    if not apply_hidden:
+        # The HTML hidden attribute applies only to strict XHTML. Keep
+        # aria-hidden for every downstream walker, including sentence spans.
+        for element in root.iter():
+            if not isinstance(element.tag, str):
+                continue
+            for key in [key for key in element.attrib
+                        if key.rsplit(':', 1)[-1].rsplit('}', 1)[-1].lower() == 'hidden']:
+                del element.attrib[key]
     seen_ids = set()
     for element in root.iter():
         element_ids = {element.get('id'),
@@ -426,39 +1019,35 @@ def get_xhtml_segments(archive_bytes, path, max_xml_bytes=MAX_EPUB_READALOUD_XML
                 # Duplicate stable ids would make SMIL references ambiguous.
                 raise ValueError(f"Duplicate element id in spine document: {element_id}")
             seen_ids.add(element_id)
-    body = None
-    for element in root.iter():
-        if _local(element.tag) == 'body':
-            body = element
-            break
-    start = body if body is not None else root
-    segments = []
-
-    def _emit(el):
-        text = _visible_text(el)
-        if not text:
-            return
-        segments.append({"fragment": el.get('id') or None, "text": text, "element": el})
-
-    def _process(el):
-        tag = _local(el.tag)
-        if tag in _EXCLUDE or tag == 'head':
-            return
-        if tag in _BLOCK or tag in _CONTAINER or tag == 'html':
-            if _has_direct_text(el):
-                _emit(el)
-                return
-            if tag in _BLOCK and not _has_block_descendant(el):
-                _emit(el)
-                return
-            for child in el:
-                _process(child)
-            return
-        for child in el:
-            _process(child)
-
+    if _is_hidden_element(root, excluded):
+        return root, [], ""
     try:
-        _process(start)
+        if apply_hidden and _local(root.tag) == 'html' and _has_direct_text(root, _XHTML_EXCLUDE):
+            saw_body, _, in_head = _first_visible_body(root)
+            if saw_body and not in_head:
+                # A chunk can span loose text and the body. Their only
+                # common target is html, which cannot take a div wrapper.
+                # Never coarsen across multiple bodies. Aligned timing
+                # needs separate targets for each inline run.
+                if legacy_bodyless_root and sum(_local(el.tag) == 'body' for el in root.iter()) == 1:
+                    text = _visible_text(root, excluded)
+                    return root, [{"fragment": root.get('id') or None,
+                                   "text": text, "element": root}], text
+                root = _get_loose_flow_root(root)
+        # Give loose prose beside blocks its own target before assigning ids.
+        pending = [(root, excluded)]
+        while pending:
+            el, policy = pending.pop()
+            policy = _get_flow_exclusions(el, policy)
+            if (_is_hidden_element(el, policy)
+                    or _is_excluded_tag(el.tag, policy) and el.tag != _XHTML_HEAD):
+                continue
+            if ((policy is _XHTML_BODY_EXCLUDE or policy is _EXCLUDE_METADATA)
+                    and _has_mixed_flow(el, policy)):
+                projected = _get_loose_flow_root(el, policy)
+                el.text, el[:] = projected.text, projected[:]
+            pending.extend((child, policy) for child in el)
+        segments, _head_body = _get_chapter_segments(root, legacy_bodyless_root, excluded)
     except RecursionError as error:
         raise ValueError(f"Spine document is too deeply nested to segment: {path}") from error
     full_text = "\n".join(segment["text"] for segment in segments)
@@ -494,6 +1083,29 @@ def get_normalized_words(text):
         if run:
             split.append(run)
     return split
+
+
+def is_wordless_epub_row(text):
+    """A recorded punctuation row has frames but no aligner token."""
+    return bool(text.strip()) and not get_token_key(text)
+
+
+def _get_script_words(text, *, stream=False):
+    """Keep one word position for each literal ampersand.
+
+    The script matches "and", but a literal & occupies zero characters
+    in Qwen's stream. Keep that slot when slicing a multi-paragraph row.
+    """
+    text = remove_silent_word_characters(get_epub_word_text(text))
+    if '&' not in text:
+        return get_normalized_words(text)
+    from speech_policy import get_spoken_symbol
+    words = []
+    for index, part in enumerate(text.split('&')):
+        if index:
+            words.append('' if stream else get_spoken_symbol('&'))
+        words.extend(get_normalized_words(part))
+    return words
 
 
 def get_spoken_text(text):
@@ -534,16 +1146,20 @@ def get_word_alignment_score(source_words, script_words):
 
 
 def _get_span_group(segment_words, first, script_words, cursor, *, carried=None,
-                    allow_open_end=False):
+                    title_words=None, interior_titles=None, allow_open_end=False, spine_segments=None,
+                    source_normalizations=None, initial_consumed=None):
     """Smallest segment run from ``first`` that ends with a chunk boundary.
 
     Segments and chunks are consumed together until their concatenated
     words are equal and end at the same place, whatever the shape: the
     first chunk may overrun the first segment, or a later chunk may run
     on into the next segment (#1844). Returns
-    ([(segment_index, word_start, word_end)], end_chunk, is_open), or
-    (None, cursor, False) when the words disagree or no common boundary
-    is reached.
+    ([(segment_index, word_start, word_end)], end_chunk, is_open,
+    used_record_indexes, spoken_overrides), or
+    (None, cursor, False, (), {}) when the words disagree or no common
+    boundary is reached. ``initial_consumed`` is read-only input; the new
+    consumed indexes and rewritten spoken texts are returned for the
+    caller to commit only on success (Rule 17).
 
     ``allow_open_end``: when this document's segments run out while the
     last chunk still has words, the group stays open (``is_open``) for the
@@ -551,44 +1167,115 @@ def _get_span_group(segment_words, first, script_words, cursor, *, carried=None,
     ``carried`` = (group_first_chunk, book_words_already_matched) resumes
     such a group: word offsets continue from the previous document so
     one group keeps one word numbering across files.
+    ``title_words`` (#2560) are a navigation label's words spoken at the
+    start of the group's first chunk ahead of any segment: they must match
+    those chunk words, no member owns them, and a lone segment they lead is
+    returned as a group so its word window leaves them out. On a retry,
+    interior_titles supplies extraction's exact insertions between segments.
+    These words also fall outside both adjacent highlight windows.
     """
     if carried is not None:
         group_start, matched = carried
         spoken = [w for words in script_words[group_start:cursor] for w in words]
         book = spoken[:matched]
+        checked = len(book)
     else:
-        book, spoken = [], []
+        book, spoken = list(title_words or ()), []
+        checked = 0
     members = []
     end = cursor
-    checked = len(book)
-    for index in range(first, len(segment_words)):
-        words = segment_words[index]
-        if not words:
-            continue
-        members.append((index, len(book), len(book) + len(words)))
-        book.extend(words)
+    trial_consumed = set(initial_consumed or ())
+    local_overrides = {}
+
+    def _try_words(candidate_words):
+        nonlocal end, checked
+        book.extend(candidate_words)
         while len(spoken) < len(book) and end < len(script_words):
             spoken.extend(script_words[end])
             end += 1
         common = min(len(book), len(spoken))
         if book[checked:common] != spoken[checked:common]:
-            return None, cursor, False
+            return False
         checked = common
+        return len(spoken) >= len(book)
+
+    for index in range(first, len(segment_words)):
+        words = segment_words[index]
+        if not words:
+            continue
+        if interior_titles and index > first:
+            for label in interior_titles.get(index, ()):
+                if not _try_words(get_spoken_words(label)):
+                    return None, cursor, False, (), {}
+        saved_book, saved_spoken, saved_end, saved_checked = (
+            len(book), len(spoken), end, checked)
+        if not _try_words(words):
+            if not (source_normalizations and spine_segments is not None):
+                return None, cursor, False, (), {}
+            del book[saved_book:]
+            del spoken[saved_spoken:]
+            end, checked = saved_end, saved_checked
+            mapped_text, used = map_recorded_source_normalizations(
+                spine_segments[index]["text"], source_normalizations,
+                consumed=trial_consumed)
+            if not used:
+                return None, cursor, False, (), {}
+            mapped_spoken = get_spoken_text(mapped_text)
+            mapped_words = get_normalized_words(mapped_spoken)
+            if not mapped_words:
+                trial_consumed.update(used)
+                continue
+            if not _try_words(mapped_words):
+                return None, cursor, False, (), {}
+            trial_consumed.update(used)
+            local_overrides[index] = mapped_spoken
+            words = mapped_words
+        members.append((index, saved_book, saved_book + len(words)))
         if len(spoken) == len(book):
             # A lone segment exactly covered by whole chunks is the plain
             # case, not a group, unless it finishes a carried group.
-            if len(members) > 1 or carried is not None:
-                return members, end, False
-            return None, cursor, False
-        if len(spoken) < len(book):
-            return None, cursor, False  # the script ran out inside this segment
+            if len(members) > 1 or carried is not None or title_words:
+                return members, end, False, trial_consumed, local_overrides
+            return None, cursor, False, (), {}
     if allow_open_end and members and len(spoken) > len(book):
-        return members, end, True
-    return None, cursor, False
+        return members, end, True, trial_consumed, local_overrides
+    return None, cursor, False, (), {}
+
+
+def _get_title_prefixed_groups(insertions, skipped_labels, segment_index, segment_words,
+                               script_words, cursor, *, allow_span, spine_segments,
+                               source_normalizations, initial_consumed):
+    """Navigation labels spoken at the start of the chunk before their segment (#2560).
+
+    The caller supplies only extracted insertions at this segment's start.
+    Its text and any following segments must end on a real chunk boundary
+    inside the document. Return every distinct fit so ambiguity can refuse.
+    """
+    chunk = script_words[cursor]
+    found = []
+    remaining = (tuple(get_spoken_words(label)) for label in insertions.get(segment_index, ()))
+    # Earlier whole title chunks can consume separate insertions at this
+    # boundary. The combined chunk needs an insertion still ahead of them.
+    for skipped in skipped_labels:
+        if not any(words == skipped for words in remaining):
+            return found
+    for words in dict.fromkeys(remaining):
+        if not words or len(chunk) <= len(words) or tuple(chunk[:len(words)]) != words:
+            continue
+        members, end, _is_open, used, overrides = _get_span_group(
+            segment_words, segment_index, script_words, cursor, title_words=words,
+            interior_titles=insertions,
+            spine_segments=spine_segments, source_normalizations=source_normalizations,
+            initial_consumed=initial_consumed)
+        if members and (allow_span or len(members) == 1):
+            found.append((members, end, used, overrides))
+    return found
 
 
 def map_spine_to_chunks(spine_segments, script_entries, *, start=0, threshold=None, require_full_coverage=False,
-                        allow_span=False, optional_titles=None, carry=None, allow_open_end=False):
+                        allow_span=False, optional_titles=None, carry=None, allow_open_end=False,
+                        source_normalizations=None, initial_consumed_normalizations=None,
+                        allow_joined_title=False, get_inserted_titles=None):
     """Map each spine segment to a contiguous chunk range or fail closed.
 
     script_entries: [{index, prepared_text, start_frame, end_frame}]
@@ -619,7 +1306,17 @@ def map_spine_to_chunks(spine_segments, script_entries, *, start=0, threshold=No
     that segment fails to map, and the chunk at the cursor is exactly one
     of those labels, is the chunk consumed with no highlight and the
     segment retried; a heading that is really in the text always maps
-    first.
+    first. For labels within a longer chunk, ``get_inserted_titles``
+    supplies actual insertions at the segment start. When a label fits
+    (#2560), the segment, or the smallest run of segments that ends on a
+    chunk boundary, takes the whole chunk range; its rows carry
+    ``span_words`` that leave the label's words out, so aligned timing
+    never gives them to the text (:func:`_get_title_prefixed_groups`).
+
+    Chunk-timed exports may also map a bodyless root's title and visible
+    flow together when its title matches a navigation label, the first
+    chunk starts with the title and some flow, and the contiguous chunks
+    cover exactly the title followed by the flow.
 
     ``allow_open_end`` lets the last span group stay open when the
     document ends inside a chunk (a chapter split across files); its rows
@@ -628,7 +1325,15 @@ def map_spine_to_chunks(spine_segments, script_entries, *, start=0, threshold=No
     first. Only aligned (Qwen) timing can place such a split; chunk-timed
     builds refuse it.
 
-    Returns (mapping, end_cursor), retaining each row's original segment_index.
+    ``source_normalizations`` are recorded preprocessing rewrites; a segment
+    that does not match its raw spine words is retried through the shared
+    mapping helper and, when it matches, its rewritten spoken text is carried
+    on the row as ``spoken_text``. ``initial_consumed_normalizations`` is
+    read-only input; the returned consumed set is the caller's to carry into
+    the next spine document (Rule 17).
+
+    Returns (mapping, end_cursor, consumed_normalizations), retaining each
+    row's original segment_index.
     """
     if not spine_segments:
         raise ValueError("Spine document has no readable segments.")
@@ -636,15 +1341,20 @@ def map_spine_to_chunks(spine_segments, script_entries, *, start=0, threshold=No
         raise ValueError("There are no script entries with audio to synchronize.")
     if not isinstance(start, int) or start < 0 or start > len(script_entries):
         raise ValueError("Spine mapping cursor is invalid.")
-    script_words = [get_normalized_words(entry["prepared_text"]) for entry in script_entries]
+    script_words = [_get_script_words(entry["prepared_text"]) for entry in script_entries]
     # EPUB text is compared as it would be spoken (#1844), the way every
     # script chunk was: prepared_text is already speech-prepared.
     segment_words = [get_spoken_words(segment["text"]) for segment in spine_segments]
+    inserted_titles = None
+    skipped_labels = {}
     mapping = []
     cursor = start
     segment_index = -1
+    consumed = set(initial_consumed_normalizations or ())
+    initial_consumed_count = len(consumed)
 
-    def _append_group(members, group_start, group_end, crosses, still_open=False):
+    def _append_group(members, group_start, group_end, crosses, still_open=False,
+                      spoken_overrides=None):
         for member_index, word_start, word_end in members:
             member = spine_segments[member_index]
             row = {"fragment": member["fragment"], "text": member["text"],
@@ -654,70 +1364,160 @@ def map_spine_to_chunks(spine_segments, script_entries, *, start=0, threshold=No
                    "end_frame": script_entries[group_end - 1]["end_frame"],
                    "span_group": group_start,
                    "span_words": (word_start, word_end)}
+            if spoken_overrides and member_index in spoken_overrides:
+                row["spoken_text"] = spoken_overrides[member_index]
             if crosses:
                 row["crosses_document"] = True
             if still_open:
                 row["open_group"] = True
             mapping.append(row)
 
+    def _match_chunks(target_words):
+        combined = []
+        for candidate in range(cursor, len(script_entries)):
+            combined.extend(script_words[candidate])
+            if len(combined) > len(target_words):
+                return None
+            if combined == target_words:
+                return candidate + 1
+        return None
+
     if carry is not None:
         # Finish the span group the previous spine document left open.
         group_start, matched = carry["group"], carry["matched_words"]
         if not (0 <= group_start < start <= len(script_entries)):
             raise ValueError("Spine mapping carry is invalid.")
-        members, group_end, still_open = _get_span_group(
+        members, group_end, still_open, used, carry_overrides = _get_span_group(
             segment_words, 0, script_words, start, carried=(group_start, matched),
-            allow_open_end=allow_open_end)
+            allow_open_end=allow_open_end, spine_segments=spine_segments,
+            source_normalizations=source_normalizations,
+            initial_consumed=consumed)
         if not members:
             first_text = next((s["text"] for s, w in zip(spine_segments, segment_words) if w), "")
             raise ValueError(
                 f"A script chunk continues past the end of the previous EPUB file, but the "
                 f"next file does not start with its remaining words (next file starts "
                 f"{first_text[:80]!r}).")
-        _append_group(members, group_start, group_end, True, still_open)
+        consumed.update(used)
+        _append_group(members, group_start, group_end, True, still_open,
+                      spoken_overrides=carry_overrides)
         segment_index = members[-1][0]
         cursor = group_end
         if still_open:
-            return mapping, cursor
+            return mapping, cursor, consumed
     while segment_index + 1 < len(spine_segments):
         segment_index += 1
         segment = spine_segments[segment_index]
         source_words = segment_words[segment_index]
         if not source_words:
+            # A separately recorded turn can use its own frames. A silent
+            # ornament without a matching audio row keeps no highlight.
+            if (cursor < len(script_entries) and not script_words[cursor]
+                    and script_entries[cursor]["prepared_text"].strip() in
+                    (segment["text"].strip(), get_spoken_text(segment["text"]).strip())):
+                entry = script_entries[cursor]
+                mapping.append({"fragment": segment["fragment"], "text": segment["text"],
+                                "segment_index": segment_index, "chunk_indexes": [cursor],
+                                "start_frame": entry["start_frame"], "end_frame": entry["end_frame"],
+                                "wordless": True})
+                cursor += 1
             continue
         if cursor >= len(script_entries):
+            if source_normalizations:
+                mapped_text, used = map_recorded_source_normalizations(
+                    segment["text"], source_normalizations, consumed=consumed)
+                if used and not get_spoken_words(mapped_text):
+                    consumed.update(used)
+                    continue
             raise ValueError(
                 f"No unambiguous synchronization for spine text: {segment['text'][:80]!r} "
                 f"(script exhausted)")
-        combined: list = []
-        end_candidate = None
-        for candidate in range(cursor, len(script_entries)):
-            combined.extend(script_words[candidate])
-            if len(combined) > len(source_words):
-                break
-            if combined == source_words:
-                end_candidate = candidate + 1
-                break
+        end_candidate = _match_chunks(source_words)
+        mapped_spoken = None
+        if end_candidate is None and source_normalizations:
+            mapped_text, used = map_recorded_source_normalizations(
+                segment["text"], source_normalizations, consumed=consumed)
+            if used:
+                candidate_spoken = get_spoken_text(mapped_text)
+                mapped_words = get_normalized_words(candidate_spoken)
+                if not mapped_words:
+                    consumed.update(used)
+                    continue
+                end_candidate = _match_chunks(mapped_words)
+                if end_candidate is not None:
+                    consumed.update(used)
+                    mapped_spoken = candidate_spoken
+        if end_candidate is None and allow_joined_title and (title := segment.get("bodyless_title")):
+            title_words = get_spoken_words(title)
+            labels = (optional_titles or {}).get(segment_index, ())
+            first_chunk = script_words[cursor]
+            if (title_words and len(first_chunk) > len(title_words)
+                    and first_chunk[:len(title_words)] == title_words
+                    and any(title_words == get_spoken_words(label) for label in labels)):
+                end_candidate = _match_chunks(title_words + source_words)
         if end_candidate is None:
             # A chunk runs on past this segment: the first chunk overruns
             # it, or a later chunk carries on into the next segment.
-            members, group_end, still_open = (
+            members, group_end, still_open, used, group_overrides = (
                 _get_span_group(segment_words, segment_index, script_words, cursor,
-                                allow_open_end=allow_open_end)
-                if allow_span else (None, cursor, False))
+                                allow_open_end=allow_open_end,
+                                spine_segments=spine_segments,
+                                source_normalizations=source_normalizations,
+                                initial_consumed=consumed)
+                if allow_span else (None, cursor, False, (), {}))
+            if not members and inserted_titles is None and get_inserted_titles is not None:
+                # A span can reach a label several chunks past the cursor.
+                # Cache the document's insertions independently of that cursor.
+                inserted_titles = get_inserted_titles()
+            if not members and allow_span and inserted_titles:
+                # A single chunk can cover the preceding paragraph, an
+                # inserted title and its paragraph. Require exact book order
+                # and a real chunk boundary within this file.
+                members, group_end, still_open, used, group_overrides = _get_span_group(
+                    segment_words, segment_index, script_words, cursor,
+                    interior_titles=inserted_titles, spine_segments=spine_segments,
+                    source_normalizations=source_normalizations, initial_consumed=consumed)
             if members:
-                _append_group(members, cursor, group_end, still_open, still_open)
+                consumed.update(used)
+                _append_group(members, cursor, group_end, still_open, still_open,
+                              spoken_overrides=group_overrides)
                 segment_index = members[-1][0]
                 cursor = group_end
                 if still_open:
                     break
                 continue
             titles = (optional_titles or {}).get(segment_index, ())
-            if any(get_spoken_words(label) == script_words[cursor] for label in titles):
+            actual_titles = (inserted_titles or {}).get(segment_index, ())
+            skipped = skipped_labels.get(segment_index, ())
+            if any(get_spoken_words(label) == script_words[cursor]
+                   for label in (actual_titles or titles)[len(skipped):]):
                 # An inserted navigation title was spoken here: its audio
                 # plays without a highlight, then this segment is retried.
+                skipped_labels.setdefault(segment_index, []).append(tuple(script_words[cursor]))
                 cursor += 1
                 segment_index -= 1
+                continue
+            prefixed = _get_title_prefixed_groups(
+                inserted_titles or {}, skipped,
+                segment_index, segment_words, script_words, cursor, allow_span=allow_span,
+                spine_segments=spine_segments,
+                source_normalizations=source_normalizations, initial_consumed=consumed)
+            if len(prefixed) > 1:
+                raise ValueError(
+                    f"More than one navigation label fits the start of audio chunk "
+                    f"{script_entries[cursor]['index'] + 1} in book order before spine text "
+                    f"{segment['text'][:80]!r}; refusing to choose one.")
+            if prefixed:
+                (members, group_end, used, group_overrides), = prefixed
+                consumed.update(used)
+                _append_group(members, cursor, group_end, False,
+                              spoken_overrides=group_overrides)
+                if len(members) == 1:
+                    # A lone paragraph is an ordinary row; only its word
+                    # window (which leaves the label's words out) is kept.
+                    del mapping[-1]["span_group"]
+                segment_index = members[-1][0]
+                cursor = group_end
                 continue
             probe = [w for words in script_words[cursor:cursor + 3] for w in words]
             if len(probe) > len(source_words) and probe[:len(source_words)] == source_words:
@@ -733,13 +1533,16 @@ def map_spine_to_chunks(spine_segments, script_entries, *, start=0, threshold=No
                 f"{_describe_first_difference(source_words, probe)}, "
                 f"at audio chunk {script_entries[cursor]['index'] + 1} in book order)")
         chunk_indexes = list(range(cursor, end_candidate))
-        mapping.append({"fragment": segment["fragment"], "text": segment["text"],
-                        "segment_index": segment_index,
-                        "chunk_indexes": chunk_indexes,
-                        "start_frame": script_entries[cursor]["start_frame"],
-                        "end_frame": script_entries[end_candidate - 1]["end_frame"]})
+        row = {"fragment": segment["fragment"], "text": segment["text"],
+               "segment_index": segment_index,
+               "chunk_indexes": chunk_indexes,
+               "start_frame": script_entries[cursor]["start_frame"],
+               "end_frame": script_entries[end_candidate - 1]["end_frame"]}
+        if mapped_spoken is not None:
+            row["spoken_text"] = mapped_spoken
+        mapping.append(row)
         cursor = end_candidate
-    if cursor == start and not mapping:
+    if cursor == start and not mapping and len(consumed) == initial_consumed_count:
         raise ValueError("No spine text could be synchronized.")
     if require_full_coverage:
         used = {index for row in mapping for index in row["chunk_indexes"]}
@@ -751,7 +1554,7 @@ def map_spine_to_chunks(spine_segments, script_entries, *, start=0, threshold=No
         if missing:
             raise ValueError(
                 f"Script entries {missing} have no unambiguous spine match; failing closed.")
-    return mapping, cursor
+    return mapping, cursor, consumed
 
 
 def _frame_to_ms(frame, sample_rate):
@@ -774,14 +1577,6 @@ def _parse_clock_ms(value):
         raise ValueError(f"Invalid SMIL clock value: {value!r}")
     frac = (m.group(4) or "0").ljust(3, "0")
     return (hours * 3600 + minutes * 60 + seconds) * 1000 + int(frac)
-
-
-def get_smil_time(frame, sample_rate):
-    if not isinstance(frame, int) or isinstance(frame, bool) \
-            or not isinstance(sample_rate, int) or isinstance(sample_rate, bool) \
-            or sample_rate <= 0 or frame < 0:
-        raise ValueError("SMIL time is invalid.")
-    return _format_clock_ms(_frame_to_ms(frame, sample_rate))
 
 
 def _clip_bounds_ms(mapping, sample_rate):
@@ -864,7 +1659,6 @@ def build_smil_document(mapping, audio_filename, sample_rate, *, existing_ids,
 # preserved; every source character appears exactly once. The sentence
 # splitter and span redistribution adapt ReadAloudMaker (MIT), with AA2
 # remaining the authority for segment mapping and clip validation.
-_INLINE_SKIP = {"script", "style"}
 
 
 def _is_textless_element(node):
@@ -898,6 +1692,243 @@ def _clone_atom(source, emitted_ids):
     return clone
 
 
+# Comments, CDATA sections and processing instructions are matched whole so
+# only real XHTML ``<meta>`` start tags are rewritten. An unterminated one runs
+# to the end of the text, which keeps the scan linear on malformed input. Start
+# and end tags track ``xmlns`` and ``xmlns:prefix`` scope so a declaration
+# inside a comment or a closed sibling cannot bind a prefix and an unprefixed
+# ``<meta>`` under a non-XHTML default namespace (such as ``<svg>``) stays put.
+# XML 1.0 NameStartChar and NameChar, without the QName separator.
+_XML_NAME_START = (r'A-Z_a-z\xc0-\xd6\xd8-\xf6\xf8-\u02ff\u0370-\u037d\u037f-\u1fff'
+                   r'\u200c-\u200d\u2070-\u218f\u2c00-\u2fef\u3001-\ud7ff'
+                   r'\uf900-\ufdcf\ufdf0-\ufffd\U00010000-\U000effff')
+_XML_NAME = rf'[{_XML_NAME_START}][{_XML_NAME_START}0-9.\-\xb7\u0300-\u036f\u203f-\u2040]*'
+_XML_QNAME = _XML_NAME + r'(?::' + _XML_NAME + r')?'
+_META_OR_SKIPPED_RE = re.compile(
+    r'<!--.*?(?:-->|\Z)|<!\[CDATA\[.*?(?:\]\]>|\Z)|<\?.*?(?:\?>|\Z)'
+    r'|</(' + _XML_QNAME + r')\s*>'
+    r'|<(' + _XML_QNAME + r')'
+    r'((?:\s+[^\s=/>]+\s*=\s*(?:"[^"]*"|\'[^\']*\'))*)\s*(/?)>', re.DOTALL)
+_META_ATTR_RE = re.compile(r'([^\s=/>]+)\s*=\s*(["\'])(.*?)\2', re.DOTALL)
+# One character of an attribute value as written: a reference or a character.
+_MARKUP_CHAR_RE = re.compile(r'&#?\w+;|.', re.DOTALL)
+_CHARSET_PARAMETER_RE = re.compile(r'charset[\t\n\f\r ]*=[\t\n\f\r ]*',
+                                   re.IGNORECASE | re.ASCII)
+_ASCII_WHITESPACE = '\t\n\f\r '
+# WHATWG Encoding Standard labels for UTF-8; already-UTF-8 labels stay put.
+_UTF8_LABELS = frozenset({
+    'unicode-1-1-utf-8',
+    'unicode11utf8',
+    'unicode20utf8',
+    'utf-8',
+    'utf8',
+    'x-unicode20utf8',
+})
+
+
+def _is_utf8_label(label):
+    return label.strip(_ASCII_WHITESPACE).lower() in _UTF8_LABELS
+
+
+def _get_markup_char(written):
+    """Return the one character a written character or reference stands for."""
+    if len(written) == 1:
+        return written
+    char = unescape(written)
+    return char if len(char) == 1 else '\ufffd'
+
+
+def _decode_markup_text(written):
+    """Decode XML/HTML character references one-for-one (Rule 15)."""
+    if '&' not in written:
+        return written
+    return ''.join(_get_markup_char(char.group())
+                   for char in _MARKUP_CHAR_RE.finditer(written))
+
+
+def _get_stale_content_charset_spans(written):
+    """Return the spans of each non-UTF-8 charset value in a meta ``content``.
+
+    ``written`` is the attribute value as it appears in the markup, so a quote
+    may be a reference: ET writes ``"`` inside an attribute as ``&quot;``.
+    Each reference is read as the character it stands for. A value is found
+    as HTML's "extract a character encoding from a meta element" finds it:
+    ``charset`` anywhere, optional whitespace, ``=``, optional whitespace,
+    then either a value between matching quotes or one running to whitespace
+    or ``;``. An unmatched quote or an empty unquoted value is no value.
+    Every parameter is checked, not only the first one HTML reads, so no
+    stale label is left. A span covers the whole value; its quotes stay.
+    """
+    text, starts = written, range(len(written))
+    if '&' in written:
+        chars = [(char.start(), _get_markup_char(char.group()))
+                 for char in _MARKUP_CHAR_RE.finditer(written)]
+        text = ''.join(char for _start, char in chars)
+        starts = [start for start, _char in chars]
+    spans = []
+    position = 0
+    while True:
+        parameter = _CHARSET_PARAMETER_RE.search(text, position)
+        if parameter is None:
+            return spans
+        start = parameter.end()
+        if start < len(text) and text[start] in '"\'':
+            end = text.find(text[start], start + 1)
+            if end < 0:
+                return spans
+            start += 1
+            position = end + 1
+        else:
+            end = start
+            while end < len(text) and text[end] not in _ASCII_WHITESPACE + ';':
+                end += 1
+            position = end
+            if end == start:
+                continue
+        if not _is_utf8_label(text[start:end]):
+            spans.append(tuple(starts[index] if index < len(starts) else len(written)
+                               for index in (start, end)))
+
+
+def _normalize_meta_charset_to_utf8(text):
+    """Point every XHTML ``<meta>`` encoding declaration at UTF-8 (#2651).
+
+    Read-aloud writes every XHTML document as UTF-8. The XML declaration is
+    rewritten by :func:`encode_epub_markup_as_utf8` or written fresh, but a
+    ``<meta charset>`` or ``http-equiv="Content-Type"`` ``content`` charset
+    still named the source codec. A meta carrying both has both rewritten.
+    Attribute values are reference-decoded through one rule
+    (:func:`_decode_markup_text`), and only labels outside WHATWG's UTF-8 set
+    are replaced, whole and in place, so every other byte of the markup stays.
+    """
+    # ``default_ns`` starts as None so a bare ``<meta/>`` snippet without an
+    # enclosing ``<html>`` still counts as XHTML, while an explicit
+    # ``xmlns="..."`` (including ``""``) scopes its subtree. Parallel flat
+    # stacks keep nested declarations strictly linear with no per-tag dict copy.
+    default_ns = None
+    prefixes = {}
+    tag_stack = []
+    ns_depths = []
+    ns_prev_defaults = []
+    ns_undo_counts = []
+    undo_prefixes = []
+    undo_prevs = []
+    edits = []
+
+    def pop_ns():
+        nonlocal default_ns
+        ns_depths.pop()
+        default_ns = ns_prev_defaults.pop()
+        for _ in range(ns_undo_counts.pop()):
+            prefix_name = undo_prefixes.pop()
+            previous = undo_prevs.pop()
+            if previous is None:
+                prefixes.pop(prefix_name, None)
+            else:
+                prefixes[prefix_name] = previous
+
+    for match in _META_OR_SKIPPED_RE.finditer(text):
+        end_tag, start_tag, attributes, self_closing = match.group(1, 2, 3, 4)
+        if end_tag is not None:
+            if tag_stack and tag_stack[-1] == end_tag:
+                depth = len(tag_stack)
+                tag_stack.pop()
+                if ns_depths and ns_depths[-1] == depth:
+                    pop_ns()
+            continue
+        if start_tag is None:
+            continue
+        depth = len(tag_stack) + 1
+        has_ns = False
+        found = None
+        if 'xmlns' in attributes:
+            found = list(_META_ATTR_RE.finditer(attributes))
+            prev_default_ns = default_ns
+            undo_count = 0
+            for attr in found:
+                name = attr.group(1)
+                if name == 'xmlns':
+                    default_ns = _decode_markup_text(attr.group(3))
+                    has_ns = True
+                elif name.startswith('xmlns:'):
+                    prefix_name = name[6:]
+                    undo_prefixes.append(prefix_name)
+                    undo_prevs.append(prefixes.get(prefix_name))
+                    prefixes[prefix_name] = _decode_markup_text(attr.group(3))
+                    undo_count += 1
+                    has_ns = True
+            if has_ns:
+                ns_depths.append(depth)
+                ns_prev_defaults.append(prev_default_ns)
+                ns_undo_counts.append(undo_count)
+        if not self_closing:
+            tag_stack.append(start_tag)
+        if ':' in start_tag:
+            prefix, local = start_tag.split(':', 1)
+            is_xhtml_meta = local == 'meta' and prefixes.get(prefix) == XHTML_NS
+        else:
+            is_xhtml_meta = start_tag == 'meta' and default_ns in (None, XHTML_NS)
+        if is_xhtml_meta:
+            if found is None:
+                found = list(_META_ATTR_RE.finditer(attributes))
+            attrs = {m.group(1).lower(): m for m in found}
+            attr_offset = match.start(3)
+            if 'charset' in attrs and not _is_utf8_label(
+                    _decode_markup_text(attrs['charset'].group(3))):
+                start, end = attrs['charset'].span(3)
+                edits.append((attr_offset + start, attr_offset + end))
+            http_equiv = attrs.get('http-equiv')
+            if http_equiv and _decode_markup_text(http_equiv.group(3)).strip(
+                    _ASCII_WHITESPACE).lower() == 'content-type' and 'content' in attrs:
+                content = attrs['content']
+                content_offset = attr_offset + content.start(3)
+                for start, end in _get_stale_content_charset_spans(content.group(3)):
+                    edits.append((content_offset + start, content_offset + end))
+        if self_closing and has_ns:
+            pop_ns()
+    if not edits:
+        return text
+    pieces, kept = [], 0
+    for start, end in sorted(edits):
+        pieces += [text[kept:start], 'utf-8']
+        kept = end
+    return ''.join(pieces) + text[kept:]
+
+
+def _normalize_retained_xhtml(raw, path):
+    """Return retained XHTML bytes as UTF-8 with a matching declaration.
+
+    The builder preserves auxiliary XHTML (an image-only cover page, a
+    non-spine document, the navigation document) instead of rewriting it like
+    a narrated chapter. A retained resource whose declaration names a codec
+    Expat cannot stream (``shift_jis``, ``euc-jp``, ``gb18030``, ``big5``,
+    ``utf-7`` or UTF-16 spelled ``utf_16``) is tolerated by extraction,
+    but the built EPUB's XHTML validation re-parses
+    every manifest XHTML item with Expat and refused it (#2503). The shared
+    chapter decoder reads the same codecs as extraction and
+    :func:`encode_epub_markup_as_utf8` rewrites only the declaration (and
+    :func:`_normalize_meta_charset_to_utf8` a ``<meta>`` charset, #2651), so
+    references, ids, namespaces, hidden attributes and markup are preserved.
+    Decode strictly so invalid bytes do not become replacement characters.
+    A member the decoder cannot read keeps its original bytes; the output
+    validator then reports its existing malformed-XHTML refusal instead of
+    this copy changing the verification contract. A member the shared
+    decision refuses by name (UTF-32, U+0000, malformed UTF-16) fails here
+    with that name: the raw copy would gain a UTF-8 declaration from
+    :func:`_ensure_html5_doctype` and be named for that copy instead (#2471).
+    """
+    try:
+        return encode_epub_markup_as_utf8(
+            _normalize_meta_charset_to_utf8(
+                decode_epub_markup(raw, resource=path, errors='strict',
+                                   package=True)),
+            preserve_declaration_limit=True)
+    except EpubMarkupRefusal:
+        raise
+    except ValueError:
+        return raw
+
+
 def _get_retained_xml_limit():
     # Auxiliary XHTML/nav/NCX had no independent per-member limit on main.
     # Keep them bounded by the existing archive budget, without imposing
@@ -923,7 +1954,6 @@ def _read_archive_member_bounded(archive, name, max_bytes, *, member_index=None)
     refused without ever holding more than ``max_bytes + 1``
     decompressed bytes.
     """
-    from pathlib import PureWindowsPath
     from archive_utils import read_zip_member_bounded
     if not isinstance(name, str) or not name:
         raise ValueError("Invalid EPUB archive member.")
@@ -933,10 +1963,7 @@ def _read_archive_member_bounded(archive, name, max_bytes, *, member_index=None)
     info = members[name]
     if info is None:
         raise ValueError("EPUB archive member is ambiguous: %s" % name)
-    path = PurePosixPath(name)
-    if (not path.parts or "\\" in name or "\0" in name or path.is_absolute()
-            or PureWindowsPath(name).drive or ".." in path.parts
-            or name != path.as_posix()):
+    if not is_safe_epub_member_name(name):
         raise ValueError("Unsafe EPUB archive member: %s" % name)
     if info.is_dir() or (info.flag_bits & 0x1):
         raise ValueError("EPUB archive member is unsafe or encrypted: %s" % name)
@@ -964,15 +1991,17 @@ def get_epub_language_from_path(retained_path):
     never materialized. Returns the language tag or ''.
     """
     import zipfile as _zf
+    import zlib as _zlib
     import os as _os
     from contextlib import nullcontext
     try:
         import lzma as _lzma
         _malformed = (_zf.BadZipFile, ET.ParseError, RecursionError, KeyError,
-                      _lzma.LZMAError)
+                      _zlib.error, _lzma.LZMAError)
     except ImportError:
         # An absent stdlib codec is an unsupported-read error, not corruption.
-        _malformed = (_zf.BadZipFile, ET.ParseError, RecursionError, KeyError)
+        _malformed = (_zf.BadZipFile, ET.ParseError, RecursionError, KeyError,
+                      _zlib.error)
     if isinstance(retained_path, (str, _os.PathLike)):
         # Lazy import keeps the in-memory builder API free of an import cycle.
         from readalong_export import _open_retained_epub
@@ -981,9 +2010,7 @@ def get_epub_language_from_path(retained_path):
         source_context = nullcontext(retained_path)
     try:
         with source_context as source, _zf.ZipFile(source) as archive:
-            _preflight_retained_members(archive.infolist())
-            opf_path, package = get_epub_package(
-                archive, max_xml_bytes=MAX_PUBLICATION_XML_BYTES, require_unique=True)
+            opf_path, package, _ = _get_retained_package(archive)
         namespace = package.tag.split('}')[0] + '}' if '}' in package.tag else ''
         metadata = package.find(namespace + 'metadata')
         return _get_validated_epub_language(metadata) or ""
@@ -994,7 +2021,7 @@ def get_epub_language_from_path(retained_path):
                          % str(error)[:256]) from error
 
 
-def _svg_has_text(stream, cancel_check=None):
+def _svg_has_text(stream, cancel_check=None, resource=None):
     """Streaming SVG text probe with a custom no-tree XML target.
 
     Uses stdlib ``XMLParser`` with a lightweight target (never a
@@ -1004,10 +2031,20 @@ def _svg_has_text(stream, cancel_check=None):
     ``<text>`` element (including nested ``tspan``/CDATA, which
     surface as text data) with non-whitespace content returns
     True; CDATA and entity text are delivered as data by the
-    parser. Malformed XML raises ET.ParseError to the caller.
+    parser. Malformed XML raises ET.ParseError to the caller; a declaration
+    Expat cannot honour raises ``EpubXmlEncodingError`` (the shared refusal),
+    which the SVG spine probe skips like any other malformed SVG.
     The target retains no tree or text. Expat may still buffer a
     single large XML token; chunked input is not a constant-memory
-    guarantee for arbitrary attributes or markup.
+    guarantee for arbitrary attributes or markup. UTF-32 and a decoded
+    U+0000 are refused by the shared markup decision before the stream is
+    fed, so they are named rather than skipped as malformed (#2448). A
+    truncated BOM-less UTF-16 member is refused by the whole-member read,
+    which this probe never performs: its bounded slice may end mid code unit
+    (review 6 NIT-2). An SVG spine item is never narrated, so
+    ``build_epub_readaloud`` skips a member refused here like a malformed
+    one, names it in ``skipped_spine_items`` and keeps the export (review
+    gate 2b MEDIUM-1).
     """
     class _Target:
         def __init__(self):
@@ -1042,18 +2079,44 @@ def _svg_has_text(stream, cancel_check=None):
             pass
 
     target = _Target()
-    parser = ET.XMLParser(target=target)
+    # Classify the declaration from the first stream chunk with the same
+    # shared decision the tree parser uses: Expat would hand punycode/idna/
+    # undefined to Python's codec and raise raw UnicodeError text. Read the
+    # classifier's own bound plus a UTF-8 BOM, so the probe's declaration
+    # extent is exactly the tree parser's and not a few bytes tighter (review
+    # 3 N4). The extra bytes only shift the following chunks.
+    chunk = stream.read(EPUB_XML_DECL_MAX_BYTES + 3)
+    if chunk:
+        # ``partial``: this is a bounded slice, so a BOM-less UTF-16 document
+        # cut mid code unit is not truncated input (review 6 NIT-2).
+        refusal = get_epub_markup_refusal(chunk, resource, partial=True)
+        if refusal is not None:
+            raise refusal
+        refusal = get_epub_declaration_refusal(chunk)
+        if refusal is not None:
+            raise refusal
+    # Streaming target, no tree retained. Use the tree reader's BOM rule.
+    parser = ET.XMLParser(target=target, encoding=get_epub_xml_parser_encoding(chunk))  # nosec B314
     # Feed the FULL document before close: an early-found text
     # element must not turn close() into an incomplete-document
     # ParseError (which callers treat as malformed/tolerated).
-    while True:
-        if cancel_check is not None and cancel_check():
-            raise ValueError("EPUB read-aloud cancelled.")
-        chunk = stream.read(64 * 1024)
-        if not chunk:
-            break
-        parser.feed(chunk)
-    parser.close()
+    try:
+        while True:
+            if cancel_check is not None and cancel_check():
+                raise ValueError("EPUB read-aloud cancelled.")
+            if not chunk:
+                break
+            parser.feed(chunk)
+            chunk = stream.read(64 * 1024)
+        parser.close()
+    except (LookupError, ValueError) as error:
+        # An Expat refusal class that remains (an unknown name or a codec it
+        # cannot stream) is the same malformed input as at the tree sites, so
+        # callers can skip it (Rule 15).
+        refusal = get_epub_encoding_refusal(error)
+        if refusal is not None:
+            raise refusal from error
+        raise
     return target.found
 
 
@@ -1090,81 +2153,84 @@ def _stream_retained_member(source_archive, out_archive, name, cancel_check=None
             raise ValueError("EPUB archive member disagrees with its declared size: %s" % name)
 
 
-def _validate_retained_member_name(name):
-    """Safe-member preflight for retained (non-XML) EPUB assets.
-
-    Preserves legitimate nested and URI-encoded (percent-encoded)
-    member names byte-identically; refuses only traversal, absolute,
-    drive/backslash, duplicate, encrypted or symlink members.
-    """
-    from pathlib import PureWindowsPath
-    if not isinstance(name, str) or not name:
-        raise ValueError("Invalid EPUB archive member.")
-    path = PurePosixPath(name)
-    if (not path.parts or "\\" in name or "\0" in name or path.is_absolute()
-            or PureWindowsPath(name).drive or ".." in path.parts
-            or name not in (path.as_posix(), path.as_posix() + "/")):
-        raise ValueError("Unsafe EPUB archive member: %s" % name)
-
-
-def _preflight_retained_members(infos):
-    """Validate every retained member before any decompression/copy.
-
-    Archive-wide declared budgets reuse the established
-    ``archive_utils`` limits (member count and total declared
-    bytes) BEFORE processing; no new per-asset cap is invented.
-    """
-    from archive_utils import MAX_ARCHIVE_BYTES, MAX_ARCHIVE_MEMBERS
-    if len(infos) > MAX_ARCHIVE_MEMBERS:
-        raise ValueError("Retained EPUB has too many members.")
-    if sum(info.file_size for info in infos) > MAX_ARCHIVE_BYTES:
-        raise ValueError("Retained EPUB expands beyond the archive limit.")
-    seen = set()
-    for info in infos:
-        if info.filename in seen:
-            raise ValueError("Retained EPUB has duplicate members.")
-        seen.add(info.filename)
-        _validate_retained_member_name(info.filename)
-        if info.flag_bits & 0x1:
-            raise ValueError("Retained EPUB member is encrypted.")
-        unix_mode = (info.external_attr >> 16) & 0o170000
-        if unix_mode == 0o120000:
-            raise ValueError("Retained EPUB member is a symlink.")
-        if unix_mode not in (0, 0o100000, 0o040000):
-            raise ValueError("Retained EPUB member is not a regular file or directory.")
-
-
-def _inline_events(element):
+def _inline_events(element, excluded=_XHTML_EXCLUDE):
     """Flatten one segment element into text/open/close/atom events.
 
     Block or container descendants make the structure ambiguous for
     sentence spans; those refuse explicitly instead of risking a
     malformed book. Textless inline elements (img/br, empty <em>, and
-    script/style) surface as atoms so they survive redistribution
+    metadata/script/style) surface as atoms so they survive redistribution
     exactly once; their tails remain separate text events.
+
+    A hidden element is skipped exactly like ``_EXCLUDE``, so it emits no
+    atom and no clone. Adjacent text events are coalesced: removing the
+    hidden element leaves its text node's tail next to the preceding text,
+    where the same document with the hidden subtrees physically deleted has
+    one text node. Coalescing makes the event stream match that document
+    event for event, without changing any emitted span.
     """
     events = []
+    labels = ForeignLabelSpacing(html=excluded is _EXCLUDE_METADATA)
 
-    def walk(node):
+    def add_text(value, in_ruby):
+        # Soft spaces count in sentence offsets but have no source to clone.
+        if not in_ruby and labels.consume_text(value):
+            events.append(("space", None))
+        if events and events[-1][0] == "text":
+            events[-1] = ("text", events[-1][1] + value)
+        else:
+            events.append(("text", value))
+
+    def mark_empty_boundaries(node, depth):
+        # Even a textless subtree can separate two runs inside a larger
+        # graphic. Keep it as one atom when reconstructing the document.
+        labels.start_element(depth, _namespace(node.tag), _local(node.tag))
+        for child in node:
+            if not (_is_excluded_tag(child.tag, excluded) or _is_hidden_element(child, excluded)):
+                mark_empty_boundaries(child, depth + 1)
+        labels.end_element(depth)
+
+    def walk(node, depth, in_ruby=False):
+        if not in_ruby and (excluded is _XHTML_BODY_EXCLUDE or excluded is _EXCLUDE_METADATA):
+            labels.start_element(depth, _namespace(node.tag), _local(node.tag))
         if node.text:
-            events.append(("text", node.text))
+            add_text(node.text, in_ruby)
         for child in node:
             tag = _local(child.tag)
-            if tag in _BLOCK or tag in _CONTAINER:
+            if _is_excluded_tag(child.tag, excluded) or not isinstance(child.tag, str):
+                events.append(("atom", child))
+            elif _is_hidden_element(child, excluded):
+                # A hidden subtree carries no spoken text. Skip it exactly
+                # like _EXCLUDE in _visible_pieces: no atom and no clone, so
+                # the span output matches origin/main on the tree with the
+                # hidden subtrees physically removed (only the tail stays).
+                pass
+            elif tag in _BLOCK or tag in _CONTAINER:
                 raise ValueError(
                     "Sentence spans are unsupported inside a coarsened "
                     "container with nested blocks; refusing to guess.")
-            if tag in _INLINE_SKIP or not isinstance(child.tag, str) \
-                    or _is_textless_element(child):
-                events.append(("atom", child))
+            elif _is_textless_element(child):
+                if not in_ruby and (excluded is _XHTML_BODY_EXCLUDE or excluded is _EXCLUDE_METADATA):
+                    mark_empty_boundaries(child, depth + 1)
+                kind = "break" if _is_xhtml_break(child.tag, excluded) else "atom"
+                events.append((kind, child))
             else:
+                # Keep every source character for cloning, but let only
+                # the spoken form affect the surrounding label gaps.
+                ruby = not in_ruby and tag == RUBY_TAG
+                if ruby:
+                    space, _ = labels.consume_ruby(_collect_ruby_element(child, excluded))
+                    if space:
+                        events.append(("space", None))
                 events.append(("open", child))
-                walk(child)
+                walk(child, depth + 1, in_ruby or ruby)
                 events.append(("close", child))
             if child.tail:
-                events.append(("text", child.tail))
+                add_text(child.tail, in_ruby)
+        if not in_ruby:
+            labels.end_element(depth)
 
-    walk(element)
+    walk(element, 0)
     return events
 
 
@@ -1221,6 +2287,8 @@ def _event_index(events):
             infos.append({"kind": kind, "value": value, "pos": cursor,
                           "end": cursor, "stack": tuple(stack)})
             positions.append(cursor)
+            if kind in ("break", "space"):
+                cursor += 1
     return infos, cursor, positions
 
 
@@ -1273,7 +2341,6 @@ def _emit_sentence_span(element, events, start, end, span_id, emitted_ids,
 
     source_stack = list(infos[first]["stack"])
     output_stack = []
-    cursor = infos[first]["pos"]
     emitted = False
 
     def container():
@@ -1308,18 +2375,14 @@ def _emit_sentence_span(element, events, start, end, span_id, emitted_ids,
         info = infos[probe]
         kind, value = info["kind"], info["value"]
         if kind == "text":
-            seg_start = cursor
-            seg_end = cursor + len(value)
-            # A straddling text event may start before `first`'s pos only
-            # when first was backed up; cursor therefore tracks original
-            # positions, not slice-relative ones.
+            seg_start = info["pos"]
+            seg_end = info["end"]
             if seg_end > start and seg_start < end:
                 sync()
                 first_off = max(start, seg_start) - seg_start
                 last_off = min(end, seg_end) - seg_start
                 append_text(value[first_off:last_off])
                 emitted = True
-            cursor = seg_end
         elif kind == "open":
             source_stack.append(value)
         elif kind == "close":
@@ -1327,7 +2390,7 @@ def _emit_sentence_span(element, events, start, end, span_id, emitted_ids,
                 output_stack.pop()
             if source_stack and source_stack[-1] is value:
                 source_stack.pop()
-        elif kind == "atom":
+        elif kind in ("atom", "break"):
             sync()
             charge(len(ET.tostring(value, encoding="utf-8")) + 128)
             clone = _clone_atom(value, emitted_ids)
@@ -1511,12 +2574,17 @@ def _apply_span_group_wrappers(root, segments, mapping, assigned):
 
 def _sentence_rows_for_segment(segment, row, script_entries, aligned_rows,
                                sample_rate, next_id, emitted_ids,
-                               cancel_check=None, clone_budget=None):
+                               cancel_check=None, clone_budget=None, excluded=_XHTML_EXCLUDE):
     """Split one segment into sentence rows using actual aligned tokens."""
     element = segment["element"]
+    if row.get("wordless"):
+        if _validated_aligned_row(aligned_rows, row["chunk_indexes"][0]):
+            raise ValueError("Unexpected aligned tokens for a wordless paragraph.")
+        return [row], 0
     try:
-        events = _inline_events(element)
-        flat = "".join(value for kind, value in events if kind == "text")
+        events = _inline_events(element, excluded)
+        flat = "".join(value if kind == "text" else " "
+                       for kind, value in events if kind in ("text", "break", "space"))
     except ValueError:
         # Coarsened container with nested blocks: only a single
         # spoken sentence can be targeted at the existing mapped
@@ -1531,7 +2599,7 @@ def _sentence_rows_for_segment(segment, row, script_entries, aligned_rows,
     # Fold punctuation-only ranges (empty normalized span, no
     # aligned tokens possible) into the adjacent spoken range so
     # every character is preserved exactly once without inventing
-    # timestamps. An all-punctuation segment still refuses below.
+    # timestamps. Separately recorded wordless turns returned above.
     ranges = [list(r) for r in ranges]
     _stream_probe, _idx_probe = get_normalized_stream(flat)
     import bisect as _bisect_probe
@@ -1571,6 +2639,8 @@ def _sentence_rows_for_segment(segment, row, script_entries, aligned_rows,
         entry = script_entries[chunk_index]
         tokens = _validated_aligned_row(aligned_rows, chunk_index)
         row_text = entry["prepared_text"]
+        if not tokens and is_wordless_epub_row(row_text):
+            continue
         row_duration = (entry["end_frame"] - entry["start_frame"]) / float(sample_rate)
         validated = get_validated_aligner_tokens(
             tokens, row_duration, enforce_slice_limit=False)
@@ -1599,7 +2669,7 @@ def _sentence_rows_for_segment(segment, row, script_entries, aligned_rows,
         # straddles the window edge has no honest owner and refuses.
         # Stream lengths: qwen_align leaves apostrophes and underscores out.
         group_words = [get_stream_chars(w) for i in row["chunk_indexes"]
-                       for w in get_normalized_words(script_entries[i]["prepared_text"])]
+                       for w in _get_script_words(script_entries[i]["prepared_text"], stream=True)]
         word_start, word_end = row["span_words"]
         window_start = sum(len(w) for w in group_words[:word_start])
         window_end = window_start + sum(len(w) for w in group_words[word_start:word_end])
@@ -1616,8 +2686,9 @@ def _sentence_rows_for_segment(segment, row, script_entries, aligned_rows,
 
     # The segment's source stream must equal the spoken stream exactly.
     spoken = "".join(get_token_key(t.get("text")) for t, _, _, _, _ in stream_spans)
+    expected_spoken = row.get("spoken_text") or get_spoken_text(segment["text"])
     if spoken != segment_stream and stream_spans \
-            and spoken == get_normalized_stream(get_spoken_text(segment["text"]))[0]:
+            and spoken == get_normalized_stream(expected_spoken)[0]:
         # #1844: speech preparation changed this segment's words (a
         # verbalized symbol, a respelled name, a ruby reading spoken in
         # place of its base: segment["text"] is the ruby-aware visible
@@ -1680,8 +2751,13 @@ def _sentence_rows_for_segment(segment, row, script_entries, aligned_rows,
         spans_out.append((start, end, frame_start, frame_end))
         previous_frame_end = frame_end
 
-    if len(ranges) == 1:
-        _start, _end, frame_start, frame_end = spans_out[0]
+    # A standalone graphic is one target. Splitting its labels across
+    # sentence spans would duplicate the graphic and its internal references.
+    if (len(ranges) == 1 or (
+            len(element) == 1
+            and get_foreign_tag_name(_local(element[0].tag), html=excluded is _EXCLUDE_METADATA) == 'svg'
+            and not (element.text or '').strip() and not (element[0].tail or '').strip())):
+        frame_start, frame_end = spans_out[0][2], spans_out[-1][3]
         return [{"fragment": None, "text": segment["text"],
                  "segment_index": row["segment_index"],
                  "chunk_indexes": list(row["chunk_indexes"]),
@@ -1715,6 +2791,126 @@ def _sentence_rows_for_segment(segment, row, script_entries, aligned_rows,
                      "chunk_indexes": list(row["chunk_indexes"]),
                      "start_frame": frame_start, "end_frame": frame_end})
     return rows, clone_bytes
+
+
+def validate_retained_nav_count(nav_items):
+    if len(nav_items) > 1:
+        raise ValueError("Retained EPUB must declare exactly one nav item.")
+
+
+def get_readaloud_toc_status(tocs, decisions):
+    """An unlabelled link still counts in a retained nav, even without a spoken title."""
+    if tocs:
+        return 'links' if any(_local(a.tag) == 'a' and a.get('href') for a in tocs[0].iter()) else 'empty'
+    return decisions[0][1]
+
+
+def get_readaloud_navigation_points(archive, manifest, opf_path, spine, *, toc_status,
+                                    ncx_selected, omitted, resolver=None,
+                                    prepare_navigation=get_epub_navigation_export_bytes):
+    """Return NCX points to convert and the path of any page they must replace."""
+    replacement = None
+    nav = next((item for item in manifest.values() if is_navigation_document(item['properties'])), None)
+    # Check both import and export. A readable TOC can lose its internal
+    # DTD when we add the publication doctype.
+    malformed = toc_status == 'missing_or_malformed_navigation'
+    if nav:
+        path = nav['path']
+        if resolver is not None:
+            path, _ = resolver.resolve(path, context='navigation document')
+        if path not in archive.namelist():
+            raise ValueError(f"Built EPUB manifest references a missing file: {nav['path']}")
+        # A contradicted declaration can lose its spoken titles yet still
+        # export as UTF-8. Test the same bytes we would retain before deciding
+        # to discard a page or warn that it cannot be published.
+        raw = _read_archive_member_bounded(archive, path, _get_retained_xml_limit())
+        try:
+            raw = prepare_navigation(raw, path)
+            page = _normalize_retained_xhtml(raw, path)
+            # Filling a readable page from the NCX serializes it before
+            # the doctype is added. Only a malformed page can be replaced.
+            if malformed:
+                root = parse_epub_xml(_ensure_html5_doctype(page), path)
+                toc = get_toc_navigation(root)
+                toc_status = get_readaloud_toc_status([toc], []) if toc is not None else 'no_usable_toc_entries'
+            elif ncx_selected:
+                # The NCX fill parses the page before replacing its list.
+                parse_epub_xml(page, path)
+            elif toc_status == 'links':
+                # Link repairs can serialize away the DTD before validation.
+                retained = set(archive.namelist()) - omitted
+                link_resolver = resolver or EpubResourceResolver(
+                    retained, declared_paths=get_declared_manifest_paths(manifest), package_path=opf_path)
+                page = _repair_recovered_nav_links(page, path, link_resolver, retained_names=retained)
+                root = _parse_built_xhtml(_ensure_html5_doctype(page), path)
+                toc = get_toc_navigation(root)
+                if toc is not None and get_readaloud_toc_status([toc], []) == 'empty':
+                    # Only a fully usable NCX may replace the lost links. An
+                    # advisory NCX must not block the chapter fallback.
+                    try:
+                        points = _read_ncx_points(archive, manifest, opf_path, get_ncx_id(manifest, spine),
+                                                  resolver, prepare_navigation=prepare_navigation)
+                    except ValueError:
+                        points = []
+                    pending = list(points)
+                    while pending:
+                        point = pending.pop()
+                        if point['full'] not in retained:
+                            return [], None
+                        pending.extend(point['children'])
+                    return points, None
+        except (ET.ParseError, EpubXmlEncodingError, EpubMarkupRefusal) as error:
+            if not malformed or not ncx_selected:
+                if isinstance(error, EpubMarkupRefusal):
+                    raise
+                raise ValueError(f"Built EPUB XHTML is malformed: {path}") from error
+            replacement = path
+    skipped = " Skipped navigation: " + ", ".join(sorted(omitted)) if omitted else ""
+    if nav and not ncx_selected:
+        if toc_status == 'empty':
+            raise ValueError("Built EPUB nav document has no toc links." + skipped)
+        if toc_status == 'no_usable_toc_entries':
+            raise ValueError("Built EPUB nav document has no epub:type toc nav element." + skipped)
+        return [], None
+    points = _read_ncx_points(archive, manifest, opf_path, get_ncx_id(manifest, spine), resolver,
+                              prepare_navigation=prepare_navigation)
+    if not points:
+        raise ValueError(
+            "Retained EPUB has no navigation document and no NCX to convert; "
+            "cannot produce a valid EPUB 3 package." + skipped)
+    return points, replacement
+
+
+def validate_readaloud_spine(spine_refs):
+    if len(spine_refs) != len(set(spine_refs)):
+        raise ValueError("Built EPUB spine has duplicate itemrefs.")
+
+
+class MissingNavTarget(ValueError):
+    """A local link has no target. Invalid or ambiguous URIs remain errors."""
+
+
+def validate_readaloud_link(nav_path, href, names, *, resolver=None):
+    """Check the original link, allowing case recovery only before publication."""
+    parsed = split_epub_navigation_href(href)
+    if parsed is None:
+        raise ValueError("Built EPUB nav link is external.")
+    target = (nav_path if not parsed.path and parsed.fragment
+              else _resolve_uri_path(parsed.path, posixpath.dirname(nav_path), "nav href"))
+    if resolver is not None:
+        resolved, _ = resolver.resolve_navigation_target(target)
+        if resolved is None and resolver.has_missing_declaration(target):
+            raise ValueError(f"Built EPUB manifest references a missing file: {target}")
+        target = resolved
+    if target not in names:
+        raise MissingNavTarget(f"Built EPUB nav link is unresolved: {href}")
+
+
+def _parse_built_xhtml(raw, path):
+    try:
+        return parse_epub_xml(raw, path)
+    except (ET.ParseError, EpubXmlEncodingError) as error:
+        raise ValueError("Built EPUB XHTML is malformed.") from error
 
 
 def validate_epub_readaloud(archive_bytes):
@@ -1753,14 +2949,15 @@ def validate_epub_readaloud(archive_bytes):
                 raise ValueError("Built EPUB has a duplicate manifest id.")
             if item.get('fallback') is not None:
                 raise ValueError("Built EPUB manifest must not use fallback chains.")
-            parsed = urlsplit(href)
-            if parsed.scheme or parsed.netloc or parsed.query or parsed.fragment:
+            parsed = split_epub_href(href)
+            if (parsed is None or parsed.scheme or parsed.netloc
+                    or parsed.query or parsed.fragment):
                 raise ValueError("Built EPUB manifest has an external/fragment reference.")
             path = _resolve_uri_path(parsed.path, str(PurePosixPath(opf_path).parent),
                                      "manifest href")
             if path not in names:
                 raise ValueError("Built EPUB manifest references a missing file.")
-            if 'media-overlay' in (item.get('properties') or '').split():
+            if 'media-overlay' in split_xml_tokens(item.get('properties')):
                 raise ValueError(
                     "Built EPUB uses media-overlay as a properties token; "
                     "EPUB 3 requires the media-overlay attribute.")
@@ -1771,19 +2968,18 @@ def validate_epub_readaloud(archive_bytes):
         if not manifest:
             raise ValueError("Built EPUB manifest is empty.")
         nav_ids = [i for i, (_p, _m, props, _o, _h) in manifest.items()
-                   if 'nav' in (props or '').split()]
+                   if is_navigation_document(props)]
         if len(nav_ids) != 1:
             raise ValueError("Built EPUB must declare exactly one nav item.")
         spine_refs = []
-        for itemref in package.findall(namespace + 'spine/' + namespace + 'itemref'):
+        for itemref in get_spine_itemrefs(package, namespace):
             if itemref.get('media-overlay') is not None:
                 raise ValueError("EPUB3 spine must not carry media-overlay; use manifest association.")
             idref = itemref.get('idref')
             if idref not in manifest:
                 raise ValueError("Built EPUB spine references a missing manifest item.")
             spine_refs.append(idref)
-        if len(spine_refs) != len(set(spine_refs)):
-            raise ValueError("Built EPUB spine has duplicate itemrefs.")
+        validate_readaloud_spine(spine_refs)
         xhtml_to_smil = {}
         smil_id_to_path = {}
         for item_id, (path, media, _props, overlay, _href) in manifest.items():
@@ -1814,12 +3010,15 @@ def validate_epub_readaloud(archive_bytes):
             if media == XHTML_MEDIA_TYPE and path:
                 raw = _read_archive_member_bounded(
                     archive, path, _get_retained_xml_limit(), member_index=member_index)
-                try:
-                    root = ET.fromstring(raw)
-                except ET.ParseError as error:
-                    raise ValueError("Built EPUB XHTML is malformed.") from error
+                root = _parse_built_xhtml(raw, path)
                 ids = set()
                 for el in root.iter():
+                    if el.tag == f"{{{XHTML_NS}}}meta":
+                        # Use Expat's reading of retained bytes. Check only the
+                        # attributes so nested markup and tails are never rescanned.
+                        markup = ET.tostring(ET.Element('meta', el.attrib), encoding='unicode')
+                        if _normalize_meta_charset_to_utf8(markup) != markup:
+                            raise ValueError("Built EPUB XHTML declares a non-UTF-8 meta charset.")
                     # Equal aliases on one element are fine; clashes across
                     # elements make overlay fragments ambiguous in XML.
                     element_ids = {el.get('id'), el.get('{http://www.w3.org/XML/1998/namespace}id')}
@@ -1833,26 +3032,26 @@ def validate_epub_readaloud(archive_bytes):
         nav_root = xhtml_roots.get(nav_path)
         if nav_root is None:
             raise ValueError("Built EPUB nav document is not an XHTML manifest item.")
+        for _, section in _iter_auxiliary_navigation(nav_root):
+            for link in section.iter():
+                if _local(link.tag) == 'a':
+                    validate_readaloud_link(nav_path, link.get('href') or '', names)
         toc_links = 0
-        toc_found = False
-        for el in nav_root.iter():
-            if _local(el.tag) == 'nav' and (
-                    el.get('{%s}type' % OPS_NS) == 'toc'):
-                toc_found = True
-                for a in el.iter():
-                    if _local(a.tag) == 'a' and (a.get('href') or ''):
-                        href = a.get('href') or ''
-                        parsed = urlsplit(href)
-                        if parsed.scheme or parsed.netloc or parsed.query:
-                            raise ValueError("Built EPUB nav link is external.")
-                        target = _resolve_uri_path(parsed.path,
-                                                   str(PurePosixPath(nav_path).parent),
-                                                   "nav href")
-                        if target not in names:
-                            raise ValueError(f"Built EPUB nav link is unresolved: {href}")
-                        toc_links += 1
-        if not toc_found:
+        labelled_toc_entries = 0
+        toc_nav = get_toc_navigation(nav_root)
+        if toc_nav is None:
             raise ValueError("Built EPUB nav document has no epub:type toc nav element.")
+        if any(el is not toc_nav and is_toc_navigation(el) for el in nav_root.iter()):
+            raise ValueError("Built EPUB nav document has multiple toc nav elements.")
+        if _needs_toc_list_repair(toc_nav):
+            raise ValueError("Built EPUB toc must use an ordered list.")
+        for a in toc_nav.iter():
+            if _local(a.tag) == 'a' and (a.get('href') or ''):
+                href = a.get('href') or ''
+                validate_readaloud_link(nav_path, href, names)
+                toc_links += 1
+                if ''.join(a.itertext()).strip():
+                    labelled_toc_entries += 1
         if not toc_links:
             raise ValueError("Built EPUB nav document has no toc links.")
         metadata = package.find(namespace + 'metadata')
@@ -1891,8 +3090,9 @@ def validate_epub_readaloud(archive_bytes):
             raw = _read_archive_member_bounded(
                 archive, smil_path, MAX_EPUB_READALOUD_XML_BYTES, member_index=member_index)
             try:
-                smil_root = ET.fromstring(raw)
-            except ET.ParseError as error:
+                # size-bounded archive member.
+                smil_root = parse_epub_xml(raw, smil_path)
+            except (ET.ParseError, EpubXmlEncodingError) as error:
                 raise ValueError("Built EPUB SMIL is malformed.") from error
             if not smil_root.get('version'):
                 raise ValueError("Built EPUB SMIL lacks a version.")
@@ -1944,8 +3144,9 @@ def validate_epub_readaloud(archive_bytes):
                 asrc = audio.get('src') or ''
                 if not asrc or asrc.startswith('/'):
                     raise ValueError("Built EPUB SMIL audio reference is invalid.")
-                audio_parsed = urlsplit(asrc)
-                if audio_parsed.scheme or audio_parsed.netloc or audio_parsed.query or audio_parsed.fragment:
+                audio_parsed = split_epub_href(asrc)
+                if (audio_parsed is None or audio_parsed.scheme or audio_parsed.netloc
+                        or audio_parsed.query or audio_parsed.fragment):
                     raise ValueError("Built EPUB SMIL audio reference is invalid.")
                 audio_path = _resolve_uri_path(audio_parsed.path,
                                                str(PurePosixPath(smil_path).parent),
@@ -1981,7 +3182,8 @@ def validate_epub_readaloud(archive_bytes):
                 continue
             if cur[1] < prev[2]:
                 raise ValueError("Built EPUB SMIL clips overlap across documents.")
-        return {"smil_files": len(smil_paths), "files": len(names)}
+        return {"smil_files": len(smil_paths), "files": len(names),
+                "toc_links": toc_links, "labelled_toc_entries": labelled_toc_entries}
 
 
 def _fresh_id(by_id, base):
@@ -2036,24 +3238,51 @@ def _opf_dir(opf_path):
     return '' if parent == '.' else parent
 
 
-def get_ncx_points(archive_bytes, manifest, opf_path):
+def get_ncx_points(archive_bytes, manifest, opf_path, *, ncx_id=None,
+                   prepare_navigation=get_epub_navigation_export_bytes):
     """Return nested NCX toc as [{label, href(path+fragment), children}] or []."""
-    ncx_path = None
-    for item in manifest.values():
-        if item.get('media_type') == NCX_MEDIA_TYPE:
-            ncx_path = item['path']
-            break
-    if ncx_path is None:
-        return []
+    if ncx_id is None:
+        ncx_id = get_ncx_id(manifest)
     with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
-        member_index = _get_archive_member_index(archive.infolist())
-        if ncx_path not in member_index:
-            return []
-        raw = _read_archive_member_bounded(
-            archive, ncx_path, _get_retained_xml_limit(), member_index=member_index)
+        return _read_ncx_points(archive, manifest, opf_path, ncx_id, prepare_navigation=prepare_navigation)
+
+
+def _read_ncx_points(archive, manifest, opf_path, ncx_id, resolver=None, *, prepare_navigation):
+    if ncx_id is None:
+        return []
+    ncx_path = manifest[ncx_id]['path']
+    if resolver is None:
+        # Publication already resolved every declared manifest path.
+        resolver = EpubResourceResolver(
+            archive.namelist(), declared_paths=get_declared_manifest_paths(manifest), package_path=opf_path)
+    else:
+        # Import still has the spelling from the manifest.
+        ncx_path, _ = resolver.resolve(ncx_path, context='navigation document')
+    member_index = _get_archive_member_index(archive.infolist())
+    if ncx_path not in member_index:
+        return []
+    raw = _read_archive_member_bounded(
+        archive, ncx_path, _get_retained_xml_limit(), member_index=member_index)
+    if prepare_navigation is get_epub_navigation_export_bytes:
+        read = partial(_read_archive_member_bounded, archive, max_bytes=_get_retained_xml_limit(),
+                       member_index=member_index)
+        prepare_navigation = partial(prepare_navigation, evidence=EpubNavigationEvidence(
+            read, resolver, manifest, None))
+    raw = prepare_navigation(raw, ncx_path)
     try:
-        root = ET.fromstring(raw)
-    except ET.ParseError:
+        # The bounded NCX uses the same strict multi-byte retry as a nav.
+        root = parse_epub_xhtml_chapter(
+            raw, ncx_path,
+            errors='strict', package=True)
+    except EpubMarkupRefusal:
+        # The BOM fixes the codec. Keep the member-specific decode failure.
+        if get_epub_xml_parser_encoding(raw):
+            raise
+        return []
+    except (ET.ParseError, EpubXmlEncodingError):
+        # Advisory navigation, in the spine or out of it (#2461's rule; review
+        # gate 2 MEDIUM-1): an NCX the shared decode refuses, or that does not
+        # parse, drops only the table of contents, as origin/main did.
         return []
     nav_map = root.find('.//{%s}navMap' % 'http://www.daisy.org/z3986/2005/ncx/')
     if nav_map is None:
@@ -2066,41 +3295,39 @@ def get_ncx_points(archive_bytes, manifest, opf_path):
         return []
     ncx_dir = str(PurePosixPath(ncx_path).parent)
 
-    def _parse_point(point):
-        label = ""
-        href = ""
-        children = []
-        for child in point:
-            name = _local(child.tag)
-            if name == 'navLabel':
-                for sub in child:
-                    if _local(sub.tag) == 'text':
-                        label = " ".join("".join(sub.itertext()).split())
-                        break
-            elif name == 'content':
-                href = child.get('src') or ''
-            elif name == 'navPoint':
-                nested = _parse_point(child)
-                if nested:
-                    children.append(nested)
-        if not href:
-            return {"label": label, "href": href, "full": "",
-                    "fragment": None, "children": children}
-        parsed_href = urlsplit(href)
-        if parsed_href.scheme or parsed_href.netloc or parsed_href.query:
+    def _parse_points(parent):
+        points = []
+        for point in parent:
+            if _local(point.tag) != 'navPoint':
+                continue
+            label, href = get_ncx_point_target(point)
+            children = _parse_points(point)
+            # Promote children of an unusable group in reading order. Keep
+            # nested leaf links even if the source gives them no label.
+            target = _parse_target(label, href, children) if href else None
+            if target and (label or (parent is not nav_map and not children)):
+                points.append(target)
+            else:
+                points.extend(children)
+        return points
+
+    def _parse_target(label, href, children):
+        parsed_href = split_epub_href(href)
+        if (parsed_href is None or parsed_href.scheme or parsed_href.netloc
+                or parsed_href.query):
             raise ValueError("Retained EPUB NCX has an external NCX reference.")
         full = _resolve_uri_path(parsed_href.path, ncx_dir, "NCX href")
+        resolved_full, _ = resolver.resolve_navigation_target(full)
+        if resolved_full is not None:
+            full = resolved_full
         return {"label": label, "href": href, "full": full,
                 "fragment": _decode_uri_fragment(parsed_href.fragment, "NCX href") or None,
                 "children": children}
 
-    points = []
-    for child in nav_map:
-        if _local(child.tag) == 'navPoint':
-            parsed = _parse_point(child)
-            if parsed['label'] and parsed['href']:
-                points.append(parsed)
-    return points
+    try:
+        return _parse_points(nav_map)
+    except RecursionError as error:
+        raise ValueError("Retained EPUB NCX nesting is too deep to convert.") from error
 
 
 def _nav_links_href(full, fragment, nav_dir):
@@ -2109,13 +3336,436 @@ def _nav_links_href(full, fragment, nav_dir):
     return f"{encoded}#{_encode_uri_fragment(fragment)}" if fragment else encoded
 
 
+def _iter_auxiliary_navigation(root):
+    for parent in list(root.iter()):
+        for nav in list(parent):
+            if (_local(nav.tag) == 'nav' and not is_toc_navigation(nav)
+                    and {'landmarks', 'page-list'}.intersection(split_xml_tokens(nav.get(f'{{{OPS_NS}}}type')))):
+                yield parent, nav
+
+
+def _get_recovered_nav_href(href, nav_dir, resolver):
+    parsed = split_epub_navigation_href(href)
+    if parsed is None or not parsed.path:
+        return None
+    target = _resolve_uri_path(parsed.path, nav_dir, "nav href")
+    resolved, recovered = resolver.resolve_navigation_target(target)
+    fragment = _decode_nav_href_fragment(href)
+    if not recovered or resolved is None:
+        return None
+    repaired = _nav_links_href(resolved, fragment, nav_dir)
+    if fragment is None:
+        # Repair only the chapter path. The original fragment has no UTF-8 spelling.
+        repaired += '#' + parsed.fragment
+    return repaired
+
+
+def _remove_keeping_tail(parent, child):
+    """Remove `child` but keep the text that follows it (ElementTree stores it on `child.tail`)."""
+    tail = child.tail or ''
+    if tail:
+        children = list(parent)
+        index = children.index(child)
+        if index:
+            previous = children[index - 1]
+            previous.tail = (previous.tail or '') + tail
+        else:
+            parent.text = (parent.text or '') + tail
+    parent.remove(child)
+
+
+def _needs_toc_list_repair(toc):
+    """A list-based TOC needs a single direct ol containing its links."""
+    lists = [el for el in toc.iter() if _local(el.tag) in ('ol', 'ul')]
+    if not lists:
+        return False  # Preserve the legacy list-free navigation contract.
+    direct = [el for el in toc if _local(el.tag) == 'ol']
+    if len(direct) != 1 or any(_local(el.tag) == 'ul' for el in lists):
+        return True
+    for parent in toc.iter():
+        if parent is not toc and any(_local(child.tag) == 'ol' for child in parent):
+            if _local(parent.tag) not in ('ol', 'li') or len(parent.findall('{*}ol')) > 1:
+                return True
+    return any(not len(group) or (group.text or '').strip() or any(
+        _local(li.tag) != 'li' or (li.tail or '').strip() for li in group) for group in lists)
+
+
+def _repair_toc_list(toc):
+    """Fold wrappers and lists from the leaves up, keeping labels in source order."""
+    if not _needs_toc_list_repair(toc):
+        return False
+    ns = f'{{{XHTML_NS}}}'
+    # Keep inline markup inside labels intact. Only unfold wrappers on
+    # the paths to links, items and lists.
+    headings = ('h1', 'h2', 'h3', 'h4', 'h5', 'h6')
+    nodes = list(toc.iter())
+    structural = set()
+    for node in reversed(nodes):
+        if (_local(node.tag) in ('li', 'ol', 'ul')
+                or any(child in structural for child in node)
+                or (_local(node.tag) in ('div', 'section', 'p') and any(_local(c.tag) == 'a' for c in node))):
+            structural.add(node)
+
+    def is_single_link(el):
+        return (len(el) == 1 and _local(el[0].tag) == 'a'
+                and not (el.text or '').strip() and not (el[0].tail or '').strip())
+
+    def get_text_label(text):
+        label = ET.Element(ns + 'span')
+        label.text = text
+        return label
+
+    def get_list_items(parts, *, top=False):
+        items = []
+        group = None
+        for child in parts:
+            tag = _local(child.tag)
+            if tag == 'ol':
+                if not len(child):
+                    continue
+                # Lift an unlabelled leading sublist into its parent.
+                if not items or (top and group is None):
+                    items.extend(child)
+                    continue
+                previous = items[-1].find(ns + 'ol')
+                if previous is None:
+                    items[-1].append(child)
+                else:
+                    previous.extend(child)
+                group = None
+            elif group is not None and (tag == 'li' or (tag == 'a' and group[0].tag == ns + 'span')):
+                if tag == 'a':
+                    link = child
+                    child = ET.Element(ns + 'li')
+                    child.append(link)
+                nested = group.find(ns + 'ol')
+                if nested is None:
+                    nested = ET.SubElement(group, ns + 'ol')
+                nested.append(child)
+            elif tag == 'li':
+                items.append(child)
+            else:
+                li = ET.Element(ns + 'li')
+                li.append(child)
+                items.append(li)
+                group = li if tag == 'span' or top else None
+        return items
+
+    # Each node contributes once to its parent. Store the tail separately
+    # before moving the node, since it follows the entire original subtree.
+    contents = {}
+    for node in reversed(nodes):
+        tag = _local(node.tag)
+        if node not in structural:
+            continue
+        parts = []
+        if (node.text or '').strip():
+            parts.append(get_text_label(node.text))
+        for child in node:
+            if child in contents:
+                parts.extend(contents.pop(child))
+            elif _local(child.tag) == 'a' or (node is toc and _local(child.tag) in headings):
+                parts.append(child)
+            elif is_single_link(child):
+                parts.append(child[0])
+            elif _local(child.tag) in ('img', 'svg'):
+                label = ET.Element(ns + 'span')
+                label.append(child)
+                parts.append(label)
+            elif _local(child.tag) == 'span' or len(child) or (child.text or '').strip():
+                child.tag = ns + 'span'
+                parts.append(child)
+            if (child.tail or '').strip():
+                parts.append(get_text_label(child.tail))
+            child.tail = None
+        if node is toc:
+            lists = {el for el in parts if _local(el.tag) == 'ol'}
+            ordered = next((el for el in parts if el in lists and len(el)), None)
+            toc.text = None
+            if lists and ordered is None:
+                # With only empty lists, keep the original list-free links.
+                toc[:] = [el for el in parts if el not in lists]
+                return True
+            toc[:] = []
+            if (parts and _local(parts[0].tag) in headings
+                    and all(el in lists for el in parts[1:]) and sum(1 for el in lists if len(el)) == 1):
+                toc.append(parts.pop(0))
+            for index, el in enumerate(parts):
+                if _local(el.tag) in headings:
+                    if is_single_link(el):
+                        parts[index] = el[0]
+                    else:
+                        el.tag = ns + 'span'
+            items = get_list_items(parts, top=True)
+            if items:
+                outer = ET.SubElement(toc, ns + 'ol')
+                if ordered is not None and not any(ordered in li for li in items):
+                    outer.attrib.update(ordered.attrib)
+                outer[:] = items
+        elif tag in ('ol', 'ul'):
+            node.tag = ns + 'ol'
+            node.text = None
+            node[:] = get_list_items(parts)
+            contents[node] = [node]
+        elif tag == 'li':
+            items = get_list_items(parts)
+            if items:
+                items[0].attrib.update(node.attrib)
+            contents[node] = items
+        elif parts and _local(parts[0].tag) in ('span', 'a') and len(parts) > 1:
+            contents[node] = get_list_items(parts, top=True)
+        else:
+            contents[node] = parts
+    return True
+
+
+def _prepare_fallback_toc_list(toc):
+    """Keep independent labels when replacing unusable links with NCX or chapter links."""
+    ns = f'{{{XHTML_NS}}}'
+    emptied = set()
+    for parent in reversed(list(toc.iter())):
+        before = len(parent)
+        for child in list(parent):
+            if _local(child.tag) == 'a' and not child.get('href'):
+                child.tag = ns + 'span'
+                child.attrib.pop('href', None)
+            elif _local(child.tag) == 'a' or child in emptied:
+                _remove_keeping_tail(parent, child)
+            elif (_local(child.tag) == 'li' and len(child) == 1 and _local(child[0].tag) == 'ol'
+                  and not (child.text or '').strip()):
+                # An item whose only label was a dead link would start with
+                # its sublist. Lift the sublist's items, as list repair does.
+                index = list(parent).index(child)
+                parent[index:index + 1] = list(child[0])
+        if not len(parent) and not (parent.text or '').strip():
+            if _local(parent.tag) in ('ol', 'ul'):
+                if parent not in toc:
+                    emptied.add(parent)
+            elif before:
+                emptied.add(parent)
+        elif before and not len(parent) and _local(parent.tag) == 'li' and (parent.text or '').strip():
+            ET.SubElement(parent, ns + 'span').text = parent.text
+            parent.text = None
+    ordered = toc.find(ns + 'ol')
+    if ordered is None:
+        ordered = ET.SubElement(toc, ns + 'ol')
+    return ordered
+
+
+def _repair_recovered_nav_links(nav_bytes, nav_path, resolver, *, retained_names=None,
+                                fallback_chapters=()):
+    """Repair paths, keep usable groups and drop links to missing files."""
+    try:
+        root = parse_epub_xml(nav_bytes, nav_path)
+    except (ET.ParseError, EpubXmlEncodingError):
+        return nav_bytes
+    nav_dir = _opf_dir(nav_path)
+    changed = False
+    toc = get_toc_navigation(root)
+
+    if retained_names is not None:
+        emptied = set()
+        if toc is not None:
+            # A nested TOC contributed links to the selected TOC at import.
+            # Keep those children in place. Separate TOCs supplied no titles.
+            selected = set(toc.iter())
+            for parent in list(root.iter()):
+                for child in list(parent):
+                    if child is not toc and is_toc_navigation(child):
+                        if child in selected:
+                            child.tag = f'{{{XHTML_NS}}}div'
+                            child.attrib.pop(f'{{{OPS_NS}}}type', None)
+                        else:
+                            _remove_keeping_tail(parent, child)
+                        changed = True
+            changed = _repair_toc_list(toc) or changed
+        sections = list(_iter_auxiliary_navigation(root))
+        if toc is not None:
+            sections.append((None, toc))
+        for parent, nav in sections:
+            removed = set()
+            dropped = False
+            for container in reversed(list(nav.iter())):
+                before = len(container)
+                for child in list(container):
+                    if child in removed:
+                        _remove_keeping_tail(container, child)
+                    elif _local(child.tag) == 'a':
+                        href = child.get('href') or ''
+                        if nav is toc and not href:
+                            continue
+                        try:
+                            repaired = _get_recovered_nav_href(href, nav_dir, resolver)
+                            if repaired is not None:
+                                child.set('href', repaired)
+                                changed = True
+                            validate_readaloud_link(nav_path, child.get('href') or '', retained_names)
+                        except ValueError as error:
+                            if nav is toc and (fallback_chapters is None or not isinstance(error, MissingNavTarget)):
+                                raise
+                            dropped = True
+                            # A broken group link can still label surviving children.
+                            if _local(container.tag) == 'li' and any(
+                                    _local(el.tag) == 'ol' and el not in removed for el in container):
+                                child.tag = f'{{{XHTML_NS}}}span'
+                                child.attrib.pop('href', None)
+                                changed = True
+                            else:
+                                _remove_keeping_tail(container, child)
+                                removed.add(child)
+                if before and not len(container) and _local(container.tag) in ('li', 'ol'):
+                    if nav is toc and (container.text or '').strip():
+                        ET.SubElement(container, f'{{{XHTML_NS}}}span').text = container.text
+                        container.text = None
+                    else:
+                        removed.add(container)
+                elif nav is not toc and before > len(container) and _local(container.tag) == 'li':
+                    if not any(_local(child.tag) in ('a', 'ol') for child in container):
+                        removed.add(container)
+            if dropped:
+                changed = True
+                if not any(_local(a.tag) == 'a' and a.get('href') for a in nav.iter()):
+                    if nav is toc:
+                        # The only link was dead. Give each narrated file a
+                        # real target, without attaching the dead link's label.
+                        ordered = _prepare_fallback_toc_list(nav)
+                        for path, title in fallback_chapters:
+                            li = ET.SubElement(ordered, f'{{{XHTML_NS}}}li')
+                            href = _nav_links_href(path, None, nav_dir)
+                            ET.SubElement(li, f'{{{XHTML_NS}}}a', href=href).text = title
+                    else:
+                        _remove_keeping_tail(parent, nav)
+                        if not len(parent) and not (parent.text or '').strip():
+                            emptied.add(parent)
+        if emptied:
+            for wrapper in reversed(list(root.iter())):
+                for child in list(wrapper):
+                    if child in emptied and _local(child.tag) in ('section', 'div'):
+                        _remove_keeping_tail(wrapper, child)
+                        if not len(wrapper) and not (wrapper.text or '').strip():
+                            emptied.add(wrapper)
+    # Standalone case repair has no publication file set.
+    for el in root.iter():
+        if not is_toc_navigation(el) or (el is toc and retained_names is not None):
+            continue
+        for link in el.iter():
+            if _local(link.tag) == 'a':
+                repaired = _get_recovered_nav_href(link.get('href') or '', nav_dir, resolver)
+                if repaired is not None:
+                    link.set('href', repaired)
+                    changed = True
+    if not changed:
+        return nav_bytes
+    ET.register_namespace('', XHTML_NS)
+    ET.register_namespace('epub', OPS_NS)
+    nav_xml = ET.tostring(root, encoding="unicode")
+    return ('<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE html>\n' + nav_xml).encode("utf-8")
+
+
 def _ensure_not_cancelled(cancel_check):
     if cancel_check is not None and cancel_check():
         raise ValueError("EPUB read-aloud cancelled.")
 
 
+def _check_untyped_omissions(package, opf_path, manifest, omitted_ids, omitted_paths,
+                             output_members, retained_stream, container, audio_path, smil_paths):
+    """Prove omission for static packages; opaque dependency formats require a source repair."""
+    def refuse(detail):
+        raise ValueError(f"Cannot omit {', '.join(sorted(omitted_paths))}: {detail}. "
+                         "Set the correct manifest media type in the source EPUB and reimport.")
+
+    if len(list(container.iter(f'{{{CONTAINER_NS}}}rootfile'))) != 1:
+        refuse("another rendition may depend on the resource")
+    # OCF link hrefs resolve against the archive root, including when the
+    # package document lives in a subdirectory. Reject unfamiliar metadata
+    # because it can carry references or change the base for descendants.
+    ocf = f'{{{CONTAINER_NS}}}'
+    container_attrs = {
+        ocf + 'container': {'version'}, ocf + 'rootfiles': set(),
+        ocf + 'rootfile': {'full-path', 'media-type'}, ocf + 'links': set(),
+        ocf + 'link': {'href', 'rel', 'media-type'},
+    }
+    # The generated package document is a valid OCF link target and cannot
+    # list itself in its own manifest. Still require the target in the output.
+    container_link_paths = {opf_path}
+    container_link_paths.update(item['path'] for key, item in manifest.items()
+                                if key not in omitted_ids)
+    for node in container.iter():
+        if node.tag not in container_attrs or set(node.attrib) - container_attrs[node.tag]:
+            refuse("the container contains metadata whose dependencies cannot be verified")
+        if node.tag == ocf + 'link':
+            href = node.get('href', '').strip()
+            target = split_epub_href(href)
+            # EPUB 3.3 requires a path-only OCF link, even when its target
+            # exists. Reject delimiters themselves, including empty suffixes.
+            if (not target or target.scheme or target.netloc or not target.path
+                    or '?' in href or '#' in href):
+                refuse("the container contains an unsupported link")
+            path = _resolve_uri_path(target.path, '', 'container link')
+            if path not in container_link_paths or path not in output_members and path not in retained_stream:
+                refuse(f"the container references {path}")
+    # Opaque retained resources (CSS, scripts, other packages, etc.) can
+    # express dependencies outside XML URL attributes.
+    raster_paths = {item['path'] for item in manifest.values()
+                    if item.get('media_type') in ('image/jpeg', 'image/png', 'image/gif')}
+    for path in retained_stream:
+        if path not in raster_paths:
+            refuse(f"dependencies of {path} cannot be verified")
+    if omitted_paths.intersection(output_members) or 'mimetype' in omitted_paths:
+        refuse("a generated package member uses the same path")
+    for item_id, item in manifest.items():
+        if item_id not in omitted_ids and item['path'] in omitted_paths:
+            refuse("another manifest item uses the same ZIP member")
+    package_tags = {f'{{{OPF_NS}}}{name}' for name in
+                    ('package', 'manifest', 'spine', 'itemref', 'metadata', 'meta')}
+    for element in package.iter():
+        if element.tag == f'{{{OPF_NS}}}item':
+            if not re.fullmatch(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+/[A-Za-z0-9!#$%&'*+.^_`|~-]+",
+                                element.get('media-type', '')):
+                refuse("another manifest declaration needs repair")
+        elif element.tag not in package_tags and _namespace(element.tag) != DC_NS:
+            refuse("the package contains additional dependencies")
+        for attr in ('refines', 'content', 'scheme', 'handler', 'toc', 'unique-identifier'):
+            value = element.get(attr)
+            if value and (value in omitted_ids or attr == 'refines' and
+                          (not value.startswith('#') or unquote(value[1:]) in omitted_ids)):
+                refuse("package metadata may depend on the removed resource")
+        if element.get('{http://www.w3.org/XML/1998/namespace}base') is not None:
+            refuse("the package uses a base URI")
+    # Only permit static HTML whose references we can enumerate. In
+    # particular, a base URL, style, script or srcset needs another resolver.
+    tags = set("html head title body section article div span p h1 h2 h3 h4 h5 h6 "
+               "nav ol ul li a br em strong small i b blockquote hr img".split())
+    allowed_tags = {f'{{{XHTML_NS}}}{tag}' for tag in tags}
+    attrs = {'id', 'class', 'title', 'alt', 'lang', 'dir', 'href', 'src',
+             f'{{{OPS_NS}}}type', '{http://www.w3.org/XML/1998/namespace}lang'}
+    content_paths = set(output_members) - smil_paths - {audio_path, opf_path, 'META-INF/container.xml'}
+    destinations = content_paths | raster_paths
+    for path in sorted(content_paths):
+        data = output_members[path]
+        if re.search(br"<\?(?!xml\s)|<!ENTITY|<!DOCTYPE(?! html>)", data, re.I):
+            refuse(f"{path} contains additional XML dependencies")
+        root = parse_epub_xml(data, path)
+        for node in root.iter():
+            if node.tag not in allowed_tags or set(node.attrib) - attrs:
+                refuse(f"{path} contains markup whose dependencies cannot be verified")
+            for attr in ('href', 'src'):
+                if attr not in node.attrib:
+                    continue
+                target = split_epub_href(node.get(attr).strip())
+                if target is None:
+                    refuse(f"{path} contains an invalid reference")
+                if target.scheme and target.scheme.lower() not in ('http', 'https', 'mailto'):
+                    refuse(f"{path} contains an unsupported link scheme")
+                if target.scheme or target.netloc or not target.path:
+                    continue
+                resolved = _resolve_uri_path(target.path, _opf_dir(path), path)
+                if resolved not in destinations:
+                    refuse(f"{path} references {resolved}")
+
+
 def build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, script_entries,
-                         cancel_check=None, aligned_rows=None):
+                         cancel_check=None, aligned_rows=None, source_normalizations=None):
     """Build a source-preserving EPUB 3 read-aloud archive.
 
     retained_epub_bytes: exact bytes from the upload retention.
@@ -2123,9 +3773,8 @@ def build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, sc
     script_entries: [{index, prepared_text, start_frame, end_frame}]
     aligned_rows: optional (Qwen mode) list parallel to script_entries;
         each entry is {"tokens": [{text, start_time, end_time}]} with
-        row-relative seconds. When given, every row must carry tokens
-        and sentence-level fragments are built from them; None keeps the
-        chunk-bound behavior unchanged.
+        row-relative seconds. Spoken rows require tokens. Wordless rows
+        use their recorded frame bounds. None keeps chunk timing.
     Returns (epub_bytes, report).
     """
     if not script_entries:
@@ -2145,38 +3794,57 @@ def build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, sc
         rate = entry.get("sample_rate")
         if rate is not None and rate != sample_rate:
             raise ValueError("Script entries must share one PCM sample rate.")
-    # Archive-wide preflight BEFORE any spine decompression/probe:
-    # count/byte/name/duplicate/encrypted/symlink bounds refuse
-    # here, so an oversized/unsafe archive is never scanned first.
-    with zipfile.ZipFile(io.BytesIO(retained_epub_bytes)) as _pre:
-        _preflight_retained_members(_pre.infolist())
+    # get_spine_documents preflights the directory before opening the package.
     (opf_path, package, namespace, manifest, spine, meta) = get_spine_documents(retained_epub_bytes)
     if not spine:
         raise ValueError("Retained EPUB has no spine documents.")
+    declared_paths = get_declared_manifest_paths(manifest)
     for item in package.findall(namespace + 'manifest/' + namespace + 'item'):
         if item.get('fallback') is not None:
             raise ValueError("Retained EPUB manifest fallback chains are unsupported; failing closed.")
+    get_targets = cache(partial(_get_extraction_toc_targets, meta["toc"]))
     output_members = {}
     smil_records = []
+    omitted_ids = set()
+    omitted_paths = set()
+    skipped_spine_items = []
+    chapter_titles = {}
+    encoding_warnings = []
     modified_xhtml = {}
     cursor = 0
     carry = None  # a span group the previous spine document left open
+    consumed_normalizations = set()
     ET.register_namespace('', XHTML_NS)
     ET.register_namespace('epub', OPS_NS)
     for spine_item in spine:
         _ensure_not_cancelled(cancel_check)
         if spine_item.get("linear") is False:
+            # ``get_spine_documents`` applied the shared is_linear_spine_item
+            # decision (Rule 15); a linear="no" document is outside the primary
+            # reading order and is never narrated.
+            if (is_html_document(spine_item["media_type"])
+                    and not is_navigation_document(manifest[spine_item["idref"]]["properties"])):
+                skipped_spine_items.append({
+                    "resource": spine_item["path"], "reason": "non_linear_spine_item",
+                    "message": "Chapter is outside the primary reading order."})
             continue
         mtype = spine_item["media_type"] or ''
         manifest_item = manifest.get(spine_item["idref"], {})
-        if 'nav' in (manifest_item.get("properties") or '').split():
+        if is_navigation_document(manifest_item.get("properties")):
             continue
         if mtype == 'image/svg+xml':
             # Streaming text probe (no whole-document materialization,
             # no tree): text-free SVGs of any size under the archive-
             # wide declared budget are tolerated as before; any
             # <text> content still refuses. Malformed XML keeps the
-            # original tolerant skip; missing members likewise.
+            # original tolerant skip; missing members likewise. An SVG
+            # spine item is never narrated (this probe only asks whether
+            # it has <text>), so a member the shared decode refuses is
+            # skipped like a malformed one and named in the report,
+            # instead of failing the whole export of a book origin/main
+            # exported (review gate 2b MEDIUM-1; the same rule as
+            # navigation, r9). The shared decode still refuses the bytes,
+            # so no U+0000 reaches narration.
             with zipfile.ZipFile(io.BytesIO(retained_epub_bytes)) as _src:
                 try:
                     _info = _src.getinfo(spine_item["path"])
@@ -2186,27 +3854,66 @@ def build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, sc
                     continue
                 try:
                     with _src.open(_info) as _stream:
-                        if _svg_has_text(_stream, cancel_check=cancel_check):
+                        if _svg_has_text(_stream, cancel_check=cancel_check,
+                                         resource=spine_item["path"]):
                             raise ValueError(
                                 "SVG spine documents with text are unsupported; failing closed.")
-                except (KeyError, ET.ParseError):
+                except EpubMarkupRefusal as error:
+                    skipped_spine_items.append({
+                        "resource": spine_item["path"],
+                        "reason": "refused_svg_markup",
+                        "message": str(error)})
+                    continue
+                except (KeyError, ET.ParseError, EpubXmlEncodingError):
                     continue
             continue
-        if mtype != XHTML_MEDIA_TYPE and 'html' not in mtype:
-            if not mtype:
-                raise ValueError(f"Retained EPUB spine item has no media type: {spine_item['path']}")
-            # Cover / non-content spine items keep no overlay.
+        if not is_html_document(mtype):
+            # Cover / non-content spine items keep no overlay. The shared
+            # predicate accepts text/html and XHTML with case/parameter
+            # variants exactly as extraction does (Rule 15). A blank, blank
+            # after normalization or missing media type is not an (X)HTML
+            # declaration either: extraction skips that member, so export
+            # skips it too, never guessing a type from the href (#2528,
+            # #2554). Only the source archive retains the untyped item; the report
+            # names it because a reader that guesses would narrate it.
+            if not get_normalized_media_type(mtype):
+                omitted_ids.add(spine_item["idref"])
+                omitted_paths.add(spine_item["path"])
+                skipped_spine_items.append({
+                    "resource": spine_item["path"],
+                    "reason": "blank_media_type",
+                    "message": "Spine item declares no media type; it is not "
+                               "narrated, as in text extraction."})
             continue
-        root, segments, _full = get_xhtml_segments(retained_epub_bytes, spine_item["path"])
+        root, segments, _full = get_xhtml_segments(
+            retained_epub_bytes, spine_item["path"], media_type=mtype,
+            declared_paths=declared_paths, package_path=opf_path,
+            legacy_bodyless_root=aligned_rows is None)
         if not segments:
             # Image-only / empty XHTML (cover, title page): no narration
             # required and no chunks consumed; real visible text still maps.
             continue
-        mapping, cursor = map_spine_to_chunks(
+        mapping, cursor, consumed_normalizations = map_spine_to_chunks(
             segments, script_entries, start=cursor, allow_span=True,
             optional_titles=_get_optional_titles(root, segments, meta.get("toc") or [],
-                                                 spine_item["path"]),
-            carry=carry, allow_open_end=True)
+                                                 spine_item["path"], _get_excluded_tags(mtype)),
+            carry=carry, allow_open_end=True,
+            source_normalizations=source_normalizations,
+            initial_consumed_normalizations=consumed_normalizations,
+            allow_joined_title=aligned_rows is None,
+            get_inserted_titles=(partial(_get_inserted_title_prefixes, retained_epub_bytes,
+                                         spine_item["path"], mtype, root, segments, get_targets)
+                                 if meta["toc"] else None))
+        if not mapping:
+            continue
+        heading = next((label for segment in segments
+                        if _local(segment['element'].tag) in ('h1', 'h2', 'h3')
+                        for label in (_get_visible_label_text(segment, mtype),) if label), None)
+        # A repeated link must not copy a chapter-sized heading per label.
+        if heading and len(heading) <= 512 and '\ufffd' not in heading:
+            chapter_titles[spine_item['path']] = heading
+        fallback_label = _get_fallback_chapter_label(
+            segments, mtype, chapter_titles.get(spine_item['path']))
         carry = get_open_group_carry(mapping)
         if aligned_rows is None and any(row.get("crosses_document") for row in mapping):
             raise ValueError(
@@ -2250,6 +3957,8 @@ def build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, sc
                 sentence_rows, used_bytes = _sentence_rows_for_segment(
                     segment, row, script_entries, aligned_rows, sample_rate,
                     next_id, emitted_ids, cancel_check=cancel_check,
+                    excluded=(_XHTML_BODY_EXCLUDE if segment.get("in_body")
+                              else _get_excluded_tags(mtype)),
                     clone_budget=MAX_SENTENCE_CLONE_BYTES - clone_bytes)
                 clone_bytes += used_bytes
                 expanded.extend(sentence_rows)
@@ -2283,12 +3992,22 @@ def build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, sc
                     segment["element"].set('id', frag)
                 assigned.add(frag)
                 row["fragment"] = frag
-        xml_body = ET.tostring(root, encoding="unicode")
+        # ElementTree drops the default namespace prefix on attributes
+        # too. A qualified h:id would then collide with the SMIL target id.
+        if _get_excluded_tags(mtype) is _XHTML_EXCLUDE:
+            for el in root.iter():
+                for key in list(el.attrib):
+                    if key.startswith(f"{{{XHTML_NS}}}"):
+                        root.set("xmlns:aa2x", XHTML_NS)
+                        el.set("aa2x:" + _local(key), el.attrib.pop(key))
+        xml_body = _normalize_meta_charset_to_utf8(ET.tostring(root, encoding="unicode"))
         xhtml_bytes = ('<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE html>\n' + xml_body).encode("utf-8")
         modified_xhtml[spine_item["path"]] = xhtml_bytes
         smil_name = PurePosixPath(spine_item["path"]).with_suffix('.smil').as_posix()
+        # If every TOC link is dead, use a short opening excerpt for a chapter without a heading.
         smil_records.append({"smil_path": smil_name, "spine_path": spine_item["path"],
-                             "mapping": mapping, "existing_ids": existing_ids})
+                             "mapping": mapping, "existing_ids": existing_ids,
+                             "fallback_label": fallback_label})
     if not smil_records:
         raise ValueError("No spine document could be synchronized; refusing to substitute a text-only EPUB.")
     if carry is not None:
@@ -2296,15 +4015,54 @@ def build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, sc
     if cursor != len(script_entries):
         raise ValueError(
             f"Script entries outside spine coverage ([0..{cursor-1}] mapped of {len(script_entries)}); failing closed.")
+
+    repaired_navigation = {}
+
+    def navigation_evidence(archive, member_index):
+        read = partial(_read_archive_member_bounded, archive, max_bytes=_get_retained_xml_limit(),
+                       member_index=member_index)
+        resolver = EpubResourceResolver(archive.namelist(), declared_paths, package_path=opf_path)
+        return EpubNavigationEvidence(read, resolver, manifest, package.find(namespace + 'spine'))
+
+    def prepare_navigation(raw, resource, *, retained_only=False):
+        if resource in repaired_navigation:
+            return repaired_navigation[resource]
+
+        def replacement_title(href, warning):
+            encoding_warnings.append(warning)
+            parsed = split_epub_href(href)
+            if parsed and parsed.path and not parsed.scheme and not parsed.netloc and href.isascii():
+                path = _resolve_uri_path(parsed.path, posixpath.dirname(resource), 'navigation target')
+                return chapter_titles.get(path)
+            return None
+
+        before = len(encoding_warnings)
+        prepared = get_epub_navigation_export_bytes(
+            raw, resource, replacement_title=replacement_title, retained_only=retained_only,
+            evidence=evidence, on_warning=encoding_warnings.append)
+        if len(encoding_warnings) > before:
+            # Reuse the repair for publication without repeating its warnings.
+            repaired_navigation[resource] = prepared
+        return prepared
+
     base_dir = _opf_dir(opf_path)
     with zipfile.ZipFile(io.BytesIO(retained_epub_bytes)) as _src:
+        evidence = navigation_evidence(_src, _get_archive_member_index(_src.infolist()))
         taken = {info.filename for info in _src.infolist()}
+        nav_items = [item for item in package.findall(namespace + 'manifest/' + namespace + 'item')
+                     if is_navigation_document(item.get('properties'))]
+        validate_retained_nav_count(nav_items)
+        points, replacement = get_readaloud_navigation_points(
+            _src, manifest, opf_path, package.find(namespace + 'spine'), toc_status=meta["toc_status"],
+            ncx_selected=meta["ncx_selected"], omitted=meta["omitted_navigation"],
+            prepare_navigation=prepare_navigation)
     old_smil_paths = set()
     for item in package.findall(namespace + 'manifest/' + namespace + 'item'):
         if item.get('media-type') == SMIL_MEDIA_TYPE:
             href = item.get('href') or ''
-            parsed = urlsplit(href)
-            if parsed.scheme or parsed.netloc or parsed.query or parsed.fragment:
+            parsed = split_epub_href(href)
+            if (parsed is None or parsed.scheme or parsed.netloc
+                    or parsed.query or parsed.fragment):
                 raise ValueError("Retained EPUB has an external/fragment SMIL reference.")
             old_smil_paths.add(_resolve_uri_path(parsed.path, base_dir, "SMIL href"))
     for record in smil_records:
@@ -2338,11 +4096,24 @@ def build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, sc
     spine_el = package.find(namespace + 'spine')
     if manifest_el is None or spine_el is None:
         raise ValueError("Retained EPUB package lacks manifest or spine.")
+    if omitted_ids:
+        if package.find(namespace + 'guide') is not None:
+            raise ValueError("Set the source media type for the untyped spine item before "
+                             "exporting a package with guide references.")
+        for item in manifest_el.findall(namespace + 'item'):
+            if item.get('id') in omitted_ids:
+                if item.get('properties') or set(item.attrib) - {'id', 'href', 'media-type', 'media-overlay'}:
+                    raise ValueError("Set the source media type for the untyped manifest item with package roles.")
+                manifest_el.remove(item)
+        for itemref in spine_el.findall(namespace + 'itemref'):
+            if itemref.get('idref') in omitted_ids:
+                if set(itemref.attrib) - {'idref', 'linear'}:
+                    raise ValueError("Set the source media type for the untyped item with spine metadata.")
+                spine_el.remove(itemref)
     guide_el = package.find(namespace + 'guide')
     if guide_el is not None:
         package.remove(guide_el)
-    ncx_id = next((item.get('id') for item in manifest_el.findall(namespace + 'item')
-                   if item.get('media-type') == NCX_MEDIA_TYPE), None)
+    ncx_id = get_ncx_id(manifest, spine_el)
     if ncx_id is not None:
         spine_el.set('toc', ncx_id)
     elif spine_el.get('toc') is not None:
@@ -2357,7 +4128,7 @@ def build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, sc
     for item in manifest_el.findall(namespace + 'item'):
         if item.get('media-overlay') is not None:
             del item.attrib['media-overlay']
-        tokens = [t for t in (item.get('properties') or '').split() if t != 'media-overlay']
+        tokens = [t for t in split_xml_tokens(item.get('properties')) if t and t != 'media-overlay']
         if tokens:
             item.set('properties', ' '.join(tokens))
         elif item.get('properties') is not None:
@@ -2368,18 +4139,11 @@ def build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, sc
             metadata_el.remove(meta_el)
     existing_ids = {item.get('id') for item in manifest_el.findall(namespace + 'item')
                     if item.get('id')}
-    # Nav: preserve an existing EPUB 3 nav; otherwise generate from NCX.
-    nav_items = [item for item in manifest_el.findall(namespace + 'item')
-                 if 'nav' in (item.get('properties') or '').split()]
-    generated_toc_count = None
-    if len(nav_items) == 0:
-        points = get_ncx_points(retained_epub_bytes, manifest, opf_path)
-        if not points:
-            raise ValueError(
-                "Retained EPUB has no navigation document and no NCX to convert; "
-                "cannot produce a valid EPUB 3 package.")
+    # Preserve the existing page when filling an empty TOC from the NCX.
+    if points:
         nav_path = (f"{base_dir}/nav.xhtml" if base_dir else "nav.xhtml")
-        nav_path = _stepped_path(nav_path, taken)
+        nav_path = (manifest[nav_items[0].get('id')]['path'] if nav_items
+                    else _stepped_path(nav_path, taken))
         taken.add(nav_path)
         nav_dir = str(PurePosixPath(nav_path).parent)
         nav_dir = '' if nav_dir == '.' else nav_dir
@@ -2407,18 +4171,16 @@ def build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, sc
                     _add_points(sub, pt["children"])
 
         _add_points(ol, points)
+    if not nav_items or replacement:
         nav_xml = ET.tostring(html, encoding="unicode")
         nav_bytes = ('<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE html>\n' + nav_xml).encode("utf-8")
         output_members[nav_path] = nav_bytes
+    if not nav_items:
         nav_id = _fresh_id(existing_ids, 'aa2-nav')
         existing_ids.add(nav_id)
         ET.SubElement(manifest_el, namespace + 'item',
                       {'id': nav_id, 'href': _relative_to_opf(nav_path, base_dir),
                        'media-type': XHTML_MEDIA_TYPE, 'properties': 'nav'})
-        generated_toc_count = sum(1 for _ in html.iter()
-                                  if _local(_.tag) == 'a')
-    elif len(nav_items) != 1:
-        raise ValueError("Retained EPUB must declare exactly one nav item.")
     for record in smil_records:
         href = _relative_to_opf(record["smil_path"], base_dir)
         sid = _fresh_id(existing_ids, 'aa2-smil')
@@ -2447,6 +4209,9 @@ def build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, sc
     mod_meta.text = modified
     manifest_by_href = {}
     for item in manifest_el.findall(namespace + 'item'):
+        item_info = manifest.get(item.get('id'))
+        if item_info and item_info.get('recovered'):
+            item.set('href', _relative_to_opf(item_info['path'], base_dir))
         manifest_by_href[item.get('href')] = item
     for record in smil_records:
         xhtml_href = _relative_to_opf(record["spine_path"], base_dir)
@@ -2465,6 +4230,12 @@ def build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, sc
         if target is None:
             raise ValueError("Retained EPUB spine document has no manifest item.")
         target.set('media-overlay', record["smil_id"])
+        # The narrated document parsed as XHTML before an overlay was built,
+        # so the output declares the one media type EPUB 3 overlays and the
+        # built-XHTML validator require. This canonicalizes case/parameter
+        # variants and records an XML-compatible text/html chapter as XHTML;
+        # text/html that was not XML-compatible never reaches this point.
+        target.set('media-type', XHTML_MEDIA_TYPE)
     for itemref in spine_el.findall(namespace + 'itemref'):
         if 'media-overlay' in itemref.attrib:
             del itemref.attrib['media-overlay']
@@ -2480,8 +4251,10 @@ def build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, sc
         except ValueError as error:
             raise ValueError("Retained EPUB lacks META-INF/container.xml.") from error
     try:
-        container = ET.fromstring(container_raw)
-    except ET.ParseError as error:
+        # size-bounded archive member.
+        container = parse_epub_xml(container_raw, 'META-INF/container.xml',
+                                   package=True)
+    except (ET.ParseError, EpubXmlEncodingError) as error:
         raise ValueError("Retained EPUB container is malformed.") from error
     container_ns = container.tag.split('}')[0] + '}' if '}' in container.tag else ''
     if container_ns != '{%s}' % CONTAINER_NS:
@@ -2491,19 +4264,24 @@ def build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, sc
     ET.register_namespace('', CONTAINER_NS)
     output_members['META-INF/container.xml'] = ET.tostring(
         container, encoding="utf-8", xml_declaration=True)
-    # Retained-member preflight BEFORE any decompression: unsafe,
-    # duplicate, encrypted or symlink members refuse the whole build.
+    # Never copy skipped navigation resources.
     retained_stream = []
     with zipfile.ZipFile(io.BytesIO(retained_epub_bytes)) as source:
         infos = source.infolist()
         member_index = _get_archive_member_index(infos)
+        evidence = navigation_evidence(source, member_index)
+        nav_item_info = manifest.get(nav_items[0].get('id')) if nav_items else None
+        retained_ncx = {item["path"] for item in manifest.values()
+                        if is_ncx_document(item.get('media_type'))}
         xhtml_paths = {item["path"] for item in manifest.values()
                        if item.get('media_type') == XHTML_MEDIA_TYPE}
         for info in infos:
             if info.filename == "mimetype" or info.filename in output_members \
                     or info.filename == opf_path:
                 continue
-            if info.filename in old_smil_paths:
+            if info.filename in meta["omitted_navigation"]:
+                continue
+            if info.filename in old_smil_paths or info.filename in omitted_paths:
                 continue
             if info.is_dir():
                 continue
@@ -2511,18 +4289,64 @@ def build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, sc
                 # Preserve the previous auxiliary-XHTML acceptance. The
                 # mapped-spine limit is separate; these copies remain under
                 # the archive-wide declared/decompressed byte budget.
-                output_members[info.filename] = _read_archive_member_bounded(
+                raw = _read_archive_member_bounded(
                     source, info.filename, _get_retained_xml_limit(), member_index=member_index)
+                if nav_item_info and info.filename == nav_item_info["path"]:
+                    raw = prepare_navigation(raw, info.filename)
+                output_members[info.filename] = _normalize_retained_xhtml(raw, info.filename)
+            elif info.filename in retained_ncx:
+                # A reader may use the EPUB 2 fallback even beside a valid EPUB 3 nav.
+                raw = _read_archive_member_bounded(
+                    source, info.filename, _get_retained_xml_limit(), member_index=member_index)
+                output_members[info.filename] = prepare_navigation(raw, info.filename, retained_only=True)
             else:
                 # Non-XML assets are streamed at write time below, so a
                 # large member is never materialized in memory. No new
                 # asset-size cap is invented; bytes are preserved.
                 retained_stream.append(info.filename)
+    if nav_item_info and nav_item_info["path"] in output_members:
+        nav_resolver = EpubResourceResolver(
+            (info.filename for info in infos),
+            declared_paths=get_declared_manifest_paths(manifest), package_path=opf_path)
+        if points and not replacement:
+            # Validate links before replacing the unusable list. Keep the
+            # page, landmarks, heading and list ID.
+            path = nav_item_info["path"]
+            try:
+                root = parse_epub_xml(output_members[path], path)
+            except (ET.ParseError, EpubXmlEncodingError) as error:
+                raise ValueError(f"Built EPUB XHTML is malformed: {path}") from error
+            toc = get_toc_navigation(root)
+            if toc is None:
+                body = root.find(f"{{{XHTML_NS}}}body")
+                if body is not None:
+                    body.append(nav)
+            else:
+                for link in toc.iter():
+                    if _local(link.tag) == 'a' and link.get('href'):
+                        try:
+                            validate_readaloud_link(path, link.get('href'), member_index, resolver=nav_resolver)
+                        except MissingNavTarget:
+                            pass  # The NCX list replaces this link below.
+                if any(len(group) for group in toc.iter() if _local(group.tag) in ('ol', 'ul')):
+                    _repair_toc_list(toc)
+                _prepare_fallback_toc_list(toc).extend(ol)
+            ET.register_namespace('', XHTML_NS)
+            output_members[path] = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        output_members[nav_item_info["path"]] = _repair_recovered_nav_links(
+            output_members[nav_item_info["path"]], nav_item_info["path"], nav_resolver,
+            retained_names=set(output_members).union(retained_stream),
+            fallback_chapters=None if points else (
+                (record["spine_path"], record["fallback_label"]) for record in smil_records))
     for item in manifest.values():
         if item.get('media_type') == XHTML_MEDIA_TYPE \
                 and item["path"] in output_members \
                 and item["path"] not in modified_xhtml:
             output_members[item["path"]] = _ensure_html5_doctype(output_members[item["path"]])
+    if omitted_ids:
+        _check_untyped_omissions(package, opf_path, manifest, omitted_ids, omitted_paths,
+                                 output_members, retained_stream, container, audio_path_in_epub,
+                                 {record["smil_path"] for record in smil_records})
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as out:
         out.writestr('mimetype', 'application/epub+zip', compress_type=zipfile.ZIP_STORED)
@@ -2544,15 +4368,20 @@ def build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, sc
                         source, out, name, cancel_check=cancel_check)
     epub_bytes = buffer.getvalue()
     validation = validate_epub_readaloud(epub_bytes)
-    toc_entries = generated_toc_count if generated_toc_count is not None else len(meta["toc"])
+    # Retained nav counts have always required labels. NCX conversion has
+    # counted every generated link, including unlabelled nested points.
+    toc_entries = validation["labelled_toc_entries" if nav_items else "toc_links"]
     report = {"source_sha256": hashlib.sha256(retained_epub_bytes).hexdigest(),
               "audio_sha256": hashlib.sha256(audio_bytes).hexdigest(),
               "audio_filename": audio_path_in_epub,
               "spine_documents": len(smil_records),
               "smil_files": validation["smil_files"],
+              "skipped_spine_items": skipped_spine_items,
               "title": meta["title"], "author": meta["author"], "language": meta["language"],
               "toc_entries": toc_entries,
               "bytes": len(epub_bytes)}
+    if encoding_warnings:
+        report['encoding_warnings'] = encoding_warnings
     return epub_bytes, report
 
 

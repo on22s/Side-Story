@@ -59,6 +59,7 @@ from core import (
     _run_owned_background_task,
     reserve_background_task,
     release_gpu_task_claim,
+    is_local_llm_marked_off_gpu,
     process_state,
     project_manager,
 )
@@ -868,7 +869,7 @@ def _run_llm_test(profile: dict) -> dict:
     Returns a dict describing each step. On failure, writes a log file and
     includes its path so the user can hand it back for debugging.
     """
-    from llm_provider import MissingAPIKeyError, make_llm_client
+    from llm_provider import MissingAPIKeyError, get_reasoning_effort_error, make_llm_client
     base_url = profile.get("base_url", "")
     model_name = profile.get("model_name", "")
     try:
@@ -906,8 +907,9 @@ def _run_llm_test(profile: dict) -> dict:
         )
         reply = (resp.choices[0].message.content or "").strip()
     except Exception as e:
-        return {"ok": False, "step": "completion",
-                "error": "The test request did not complete. Check the endpoint and model, then try again.",
+        failure = get_reasoning_effort_error(e) or {
+            "error": "The test request did not complete. Check the endpoint and model, then try again."}
+        return {"ok": False, "step": "completion", **failure,
                 "models": models, "model_present": model_present,
                 "log_file": _log_llm_failure("test", e, operation='completion', resource=base_url)}
     return {"ok": True, "base_url": base_url, "model": model_name,
@@ -1292,6 +1294,11 @@ async def get_config():
             # than leave an unresolvable sentinel in a valid Setup form.
             inactive["api_key"] = default_config["llm"]["api_key"]
             inactive["api_key_configured"] = False
+    # Per displayed profile: an explicit No on an address Auto would treat as
+    # on this GPU lets LLM work overlap audio. Admission keeps honouring it
+    # (CPU-only servers, tunnels); Setup explains the overlap (#2119).
+    safe["llm_local_address_marked_off_gpu"] = {
+        mode: is_local_llm_marked_off_gpu(safe.get("llm_" + mode)) for mode in ("local", "remote")}
     return safe
 
 @router.get("/api/default_prompts")

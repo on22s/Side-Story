@@ -14,9 +14,15 @@ from pathlib import Path
 
 _DIGEST = re.compile(r'^[0-9a-f]{64}$')
 MAX_BINDING_BYTES = 4096
+MAX_SOURCE_BINDING_HOPS = 8
 MAX_SELECTION_STATE_BYTES = 4 * 1024**2
 BINDING_NAME = 'annotated_script.selection_binding.json'
 STALE_SOURCE_MESSAGE = 'Selected source changed during generation; preserving prior output'
+SELECTION_STATE_RESTORE_ADVICE = "Restore the active book's 'state.json' from a matching backup"
+
+
+class MalformedSelectionState(ValueError):
+    """The active selection state was read but did not contain valid JSON state."""
 
 
 class PublicationProof(int):
@@ -92,7 +98,7 @@ def _finite_float(value):
     return number
 
 
-def _capture_raw_source(path, *, owning_root=None, include_bytes=True):
+def _capture_raw_source(path, *, owning_root=None, include_bytes=True, cancel_check=None):
     """One raw-source authority decision shared by both raw readers.
 
     Resolves the owning root (known book data directory where the HTTP
@@ -117,11 +123,12 @@ def _capture_raw_source(path, *, owning_root=None, include_bytes=True):
         root_abs = source_abs.parent
         relative = Path(source_abs.name)
     return capture_scope_file(root_abs, relative.as_posix(),
-                              limit=512 * 1024**2, include_bytes=include_bytes)
+                              limit=512 * 1024**2, include_bytes=include_bytes,
+                              cancel_check=cancel_check)
 
 
 def _read_source_snapshot(path, *, include_bytes=False, owning_root=None,
-                          missing_as_fnf=False):
+                          missing_as_fnf=False, cancel_check=None):
     """Read a raw selected source through the shared confined capture seam.
 
     A plain missing source raises ValueError by default (existing
@@ -129,11 +136,13 @@ def _read_source_snapshot(path, *, include_bytes=False, owning_root=None,
     explicitly via missing_as_fnf=True.
     """
     from docx_publication import capture_docx_group
-    group = capture_docx_group(path, owning_root=owning_root)
+    group = capture_docx_group(path, owning_root=owning_root,
+                               cancel_check=cancel_check)
     if group is not None:
         return group['proofs']['text']['sha256'], group['text_bytes'] if include_bytes else None
     proof, raw = _capture_raw_source(path, owning_root=owning_root,
-                                     include_bytes=include_bytes)
+                                     include_bytes=include_bytes,
+                                     cancel_check=cancel_check)
     if not proof.get('exists'):
         if missing_as_fnf:
             raise FileNotFoundError(str(path))
@@ -141,8 +150,9 @@ def _read_source_snapshot(path, *, include_bytes=False, owning_root=None,
     return proof['sha256'], raw
 
 
-def _source_digest(path, *, owning_root=None):
-    return _read_source_snapshot(path, owning_root=owning_root)[0]
+def _source_digest(path, *, owning_root=None, cancel_check=None):
+    return _read_source_snapshot(path, owning_root=owning_root,
+                                 cancel_check=cancel_check)[0]
 
 
 def require_unchanged_source(source_path, expected_sha256, *, owning_root=None):
@@ -156,10 +166,11 @@ def require_unchanged_source(source_path, expected_sha256, *, owning_root=None):
         raise ValueError(STALE_SOURCE_MESSAGE)
 
 
-def _read_selection_state(data_dir, *, required):
+def _read_selection_state(data_dir, *, required, cancel_check=None):
     """Read bounded state; the caller is responsible for operation admission."""
     from project_scope_files import capture_scope_file
-    _, raw = capture_scope_file(data_dir, 'state.json', limit=MAX_SELECTION_STATE_BYTES, include_bytes=True)
+    _, raw = capture_scope_file(data_dir, 'state.json', limit=MAX_SELECTION_STATE_BYTES,
+                                include_bytes=True, cancel_check=cancel_check)
     if raw is None:
         if required:
             raise ValueError('Selected source state is missing')
@@ -168,9 +179,11 @@ def _read_selection_state(data_dir, *, required):
         state = json.loads(raw, object_pairs_hook=_unique_pairs, parse_float=_finite_float,
             parse_constant=lambda _: (_ for _ in ()).throw(ValueError('Invalid state number')))
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
-        raise ValueError('Selected source state is invalid') from error
+        raise MalformedSelectionState('Selected source state is invalid') from error
+    except ValueError as error:
+        raise MalformedSelectionState(str(error)) from error
     if not isinstance(state, dict):
-        raise ValueError('Selected source state is invalid')
+        raise MalformedSelectionState('Selected source state is invalid')
     return state
 
 
@@ -194,6 +207,451 @@ def _path_digest(source_path):
     if not isinstance(source_path, str) or not source_path or len(source_path) > 32768:
         raise ValueError('Invalid selected source path')
     return hashlib.sha256(source_path.encode('utf-8')).hexdigest()
+
+
+def get_bound_source_path(data_dir, binding, *, active, selected=None,
+                          saved_books_root=None):
+    """Find the one on-disk file whose path digest the binding recorded.
+
+    A binding stores only the digest of its source path, so every surface that
+    needs the source itself resolves it the same way: the active selection, the
+    legacy uploads directory, then direct saved-book names in the library.
+    Library names are matched before any candidate's bytes are opened.
+    """
+    from core import BASE_DIR, ROOT_DIR
+    from utils import get_app_storage_path
+
+    if active:
+        candidates = [selected]
+    else:
+        candidates = [selected] if isinstance(selected, str) and selected else []
+        uploads = get_app_storage_path(data_dir, ROOT_DIR, BASE_DIR, 'uploads')
+        if os.path.isdir(uploads):
+            for path in Path(uploads).iterdir():
+                if path.suffix.lower() == '.json':
+                    continue
+                candidates.extend((str(path), path.as_posix(),
+                                   os.path.join(uploads, path.name)))
+    paths = {path for path in candidates if _path_digest(path) == binding['source_path_sha256']}
+    if not paths and not active:
+        from direct_path_admission import is_plain_path
+        from routers.scripts_library import _is_saved_book_filename
+
+        # Save As copies the active binding, whose source can be another saved
+        # book. Existing bindings contain only a path hash. Match direct
+        # library names before opening any candidate's bytes.
+        library = (Path(os.path.abspath(saved_books_root))
+                   if saved_books_root is not None
+                   else Path(os.path.abspath(data_dir), 'scripts'))
+        if is_plain_path(library) and library.is_dir():
+            paths = {str(path) for path in library.iterdir()
+                     if _is_saved_book_filename(path.name)
+                     and any(_path_digest(spelling) == binding['source_path_sha256']
+                             for spelling in (str(path), path.as_posix()))}
+    if len(paths) != 1:
+        raise ValueError('Bound source path cannot be verified')
+    return paths.pop()
+
+
+class SavedSourceResolutionError(ValueError):
+    """Structured failure when resolving a saved book's verified origin chain."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _validate_saved_book_member(data_dir, candidate_path, *, saved_books_root=None):
+    """Confine a saved script path to a direct plain child of the book library."""
+    from direct_path_admission import is_plain_path
+    from routers.scripts_library import _is_saved_book_filename
+
+    if not isinstance(data_dir, (str, os.PathLike)) or not os.fspath(data_dir):
+        raise SavedSourceResolutionError('outside_library', 'Invalid book data directory.')
+    data_root = Path(os.path.abspath(data_dir))
+    library = (Path(os.path.abspath(saved_books_root))
+               if saved_books_root is not None
+               else data_root / 'scripts')
+    try:
+        library_rel = library.relative_to(data_root)
+    except ValueError:
+        raise SavedSourceResolutionError(
+            'outside_library', 'Saved script library is outside the book data directory.') from None
+    if not library_rel.parts:
+        raise SavedSourceResolutionError(
+            'outside_library', 'Saved script library must be a subdirectory of the book data directory.')
+    try:
+        if not is_plain_path(data_root) or not is_plain_path(library):
+            raise SavedSourceResolutionError(
+                'outside_library', 'Saved script library must be a plain directory.')
+    except OSError as error:
+        raise SavedSourceResolutionError(
+            'outside_library', 'Saved script library cannot be verified.') from error
+    if not isinstance(candidate_path, (str, os.PathLike)):
+        raise SavedSourceResolutionError(
+            'outside_library', 'Saved script must be a direct saved book inside the library.')
+    text_path = os.fspath(candidate_path)
+    if not text_path or '\0' in text_path:
+        raise SavedSourceResolutionError(
+            'outside_library', 'Saved script must be a direct saved book inside the library.')
+    try:
+        plain = is_plain_path(text_path)
+    except OSError as error:
+        raise SavedSourceResolutionError(
+            'outside_library', 'Saved script path cannot be verified.') from error
+    if not plain:
+        raise SavedSourceResolutionError(
+            'outside_library', 'Saved script must be a direct plain file inside the library.')
+    cand = Path(os.path.abspath(text_path))
+    same_parent = os.path.normcase(str(cand.parent)) == os.path.normcase(str(library))
+    if not same_parent and os.name != 'nt':
+        same_parent = (os.path.normcase(os.path.realpath(cand.parent))
+                       == os.path.normcase(os.path.realpath(library)))
+    if not same_parent or not _is_saved_book_filename(cand.name):
+        raise SavedSourceResolutionError(
+            'outside_library', 'Saved script must be a direct saved book inside the library.')
+    return data_root, library, library_rel, cand.name
+
+
+def _has_matching_json_source(data_dir, source_path_sha256):
+    """True when a binding's path digest names an existing .json under data_dir.
+
+    A binding records only the digest of its source path, so an unresolvable
+    .json source is told apart from a missing one by locating its path. Only
+    path strings are hashed (no file bytes are read), symlinked directories are
+    not followed, and the scan is bounded.
+    """
+    root = os.path.abspath(data_dir)
+    scanned = 0
+    for directory, dirnames, filenames in os.walk(root, onerror=lambda _error: None):
+        dirnames[:] = [name for name in dirnames
+                       if not os.path.islink(os.path.join(directory, name))]
+        for name in filenames:
+            scanned += 1
+            if scanned > 100_000:
+                return False
+            if not name.lower().endswith('.json'):
+                continue
+            path = os.path.join(directory, name)
+            if any(_path_digest(spelling) == source_path_sha256
+                   for spelling in (path, Path(path).as_posix())):
+                return True
+    return False
+
+
+def resolve_saved_book_origin(
+    data_dir: str,
+    saved_script_path: str,
+    *,
+    saved_books_root: str | None = None,
+    expected_script_sha256: str | None = None,
+    require_terminal_file: bool = True,
+    cancel_check=None,
+) -> dict:
+    """Walk a saved library script's verified binding chain to its origin source.
+
+    Lock-free: callers hold any required book/state/library locks.
+    Confines every .json hop (including saved_script_path) to direct plain
+    files in saved_books_root (default: <data_dir>/scripts) matching
+    _is_saved_book_filename, checks expected_script_sha256 at hop 0 when
+    given, checks saved_binding_matches AND binding['source_sha256'] at
+    EVERY hop (intermediate .json AND terminal prose), enforces cycle and
+    MAX_SOURCE_BINDING_HOPS guards, and raises a structured
+    SavedSourceResolutionError(code, message) on failure.
+
+    A verified result carries ``hop0_script_sha256``: the digest of the
+    saved script bytes at hop 0 that this walk just checked against its
+    binding. Callers compare it with the active binding's recorded digest to
+    decide reattachment without walking the chain a second time (Rule 15).
+
+    ``cancel_check`` is polled by every bounded read the walk performs (each
+    hop's script and binding, and the terminal source), keeping the 512 MiB
+    per-hop bound while making a cancelled build observed during the walk
+    instead of after it. Cancellation propagates by its own type.
+    """
+    from project_scope_files import capture_scope_file, MAX_SCRIPT_BYTES
+
+    # The resolver is a shared API (#2354/#2355); a relative data_dir would
+    # otherwise hash relative candidate spellings that never match the
+    # absolute path digests bindings record.
+    if isinstance(data_dir, (str, os.PathLike)) and os.fspath(data_dir):
+        data_dir = os.path.abspath(os.fspath(data_dir))
+    if isinstance(saved_books_root, (str, os.PathLike)) and os.fspath(saved_books_root):
+        saved_books_root = os.path.abspath(os.fspath(saved_books_root))
+    if expected_script_sha256 is not None:
+        try:
+            _digest(expected_script_sha256)
+        except ValueError as error:
+            raise SavedSourceResolutionError('damaged_binding', 'Invalid expected script digest.') from error
+    data_root, library, library_rel, current_name = _validate_saved_book_member(
+        data_dir, saved_script_path, saved_books_root=saved_books_root)
+    seen = set()
+    hops = []
+    hop0_script_sha256 = None
+    expected_sha = expected_script_sha256
+    for _hop in range(MAX_SOURCE_BINDING_HOPS):
+        member_path = library / current_name
+        member_rel = (library_rel / current_name).as_posix()
+        binding_name = Path(current_name).stem + '.selection_binding.json'
+        binding_rel = (library_rel / binding_name).as_posix()
+        binding_path = str(library / binding_name)
+        seen.add(os.path.normcase(str(member_path)))
+        try:
+            script_proof, script_raw = capture_scope_file(
+                data_root, member_rel, limit=MAX_SCRIPT_BYTES, include_bytes=True,
+                cancel_check=cancel_check)
+        except (OSError, ValueError) as error:
+            raise SavedSourceResolutionError('damaged_binding', 'Saved script cannot be read safely.') from error
+        if not script_proof.get('exists') or script_raw is None:
+            raise SavedSourceResolutionError('missing_source', 'Saved script file is missing.')
+        script_sha256 = script_proof['sha256']
+        if hop0_script_sha256 is None:
+            hop0_script_sha256 = script_sha256
+        if expected_sha is not None and script_sha256 != expected_sha:
+            raise SavedSourceResolutionError('changed_source', 'Saved script bytes changed since it was linked.')
+        try:
+            binding_proof, raw_binding = capture_scope_file(
+                data_root, binding_rel, limit=MAX_BINDING_BYTES, include_bytes=True,
+                cancel_check=cancel_check)
+        except (OSError, ValueError) as error:
+            raise SavedSourceResolutionError('damaged_binding', 'Saved script binding cannot be read safely.') from error
+        if not binding_proof.get('exists') or raw_binding is None:
+            raise SavedSourceResolutionError('missing_binding', 'Saved script has no original-source binding.')
+        try:
+            binding = parse_script_binding(raw_binding)
+            entries = _validated_script_entries(script_raw)
+        except (ValueError, RecursionError) as error:
+            raise SavedSourceResolutionError('damaged_binding', 'Saved script or binding is malformed.') from error
+        if not saved_binding_matches(binding, script_sha256=script_sha256, entries=entries):
+            raise SavedSourceResolutionError('damaged_binding', 'Saved script differs from its binding.')
+        # Carry the literal preparation choice read from the bytes already in
+        # hand so the comparison does not read and parse every hop twice.
+        try:
+            from literal_policy import get_literal_policy
+            hop_policy = get_literal_policy(entries)
+        except ValueError:
+            hop_policy = {'strip_front_matter_invalid': True}
+        else:
+            hop_policy = {'strip_front_matter': hop_policy.get('strip_front_matter')
+                          if isinstance(hop_policy, dict) else None}
+        try:
+            source_path = get_bound_source_path(
+                data_dir, binding, active=False, saved_books_root=library)
+        except ValueError as error:
+            if _has_matching_json_source(data_dir, binding['source_path_sha256']):
+                raise SavedSourceResolutionError(
+                    'outside_library', 'Saved script binding points to script JSON outside the library.') from error
+            if not require_terminal_file:
+                hops.append({'script_path': str(member_path), 'binding_path': binding_path,
+                             'source_path': None, 'source_sha256': binding['source_sha256'],
+                             **hop_policy})
+                return {'source_path': None, 'source_sha256': binding['source_sha256'],
+                        'source_path_sha256': binding['source_path_sha256'],
+                        'hop0_script_sha256': hop0_script_sha256, 'hops': hops}
+            raise SavedSourceResolutionError('missing_source', 'Bound source file is missing.') from error
+        if Path(source_path).suffix.lower() != '.json':
+            try:
+                digest, _ = _read_source_snapshot(
+                    source_path, owning_root=data_dir, missing_as_fnf=True,
+                    cancel_check=cancel_check)
+            except FileNotFoundError as error:
+                if not require_terminal_file:
+                    hops.append({'script_path': str(member_path), 'binding_path': binding_path,
+                                 'source_path': None, 'source_sha256': binding['source_sha256'],
+                                 **hop_policy})
+                    return {'source_path': None, 'source_sha256': binding['source_sha256'],
+                            'source_path_sha256': binding['source_path_sha256'],
+                            'hop0_script_sha256': hop0_script_sha256, 'hops': hops}
+                raise SavedSourceResolutionError('missing_source', 'Bound source file is missing.') from error
+            except (OSError, ValueError) as error:
+                message = str(error).lower()
+                code = 'outside_library' if ('outside' in message or 'alias' in message) else 'damaged_binding'
+                raise SavedSourceResolutionError(code, 'Bound source file cannot be verified safely.') from error
+            if digest != binding['source_sha256']:
+                raise SavedSourceResolutionError('changed_source', 'Bound source bytes changed.')
+            resolved_source = os.path.abspath(source_path)
+            hops.append({'script_path': str(member_path), 'binding_path': binding_path,
+                         'source_path': resolved_source, 'source_sha256': digest,
+                         **hop_policy})
+            return {'source_path': resolved_source, 'source_sha256': digest,
+                    'source_path_sha256': binding['source_path_sha256'],
+                    'hop0_script_sha256': hop0_script_sha256, 'hops': hops}
+        _, _, _, next_name = _validate_saved_book_member(
+            data_dir, source_path, saved_books_root=library)
+        next_path = library / next_name
+        if os.path.normcase(str(next_path)) in seen:
+            raise SavedSourceResolutionError('cycle', 'Saved script binding chain loops.')
+        hops.append({'script_path': str(member_path), 'binding_path': binding_path,
+                     'source_path': str(next_path), 'source_sha256': binding['source_sha256'],
+                     **hop_policy})
+        expected_sha = binding['source_sha256']
+        current_name = next_name
+    raise SavedSourceResolutionError('hop_limit', 'Saved script binding chain exceeds hop limit.')
+
+
+def resolve_saved_book_reattachment(
+    data_dir: str,
+    saved_script_path: str,
+    *,
+    saved_books_root: str | None = None,
+    expected_script_sha256: str | None = None,
+    cancel_check=None,
+) -> dict:
+    """The origin an identical re-upload would reattach this saved book under.
+
+    This is the ONE check the upload route and the retained-EPUB recovery text
+    share (#2355). It is ``resolve_saved_book_origin`` with
+    ``require_terminal_file=False``: the upload route reattaches an identical
+    re-upload when this walk verifies and the incoming source digest equals the
+    returned ``source_sha256``, because the saved binding's recorded digest
+    stays authoritative after the terminal source file is gone. A terminal file
+    that is still present with different bytes is still refused as
+    ``changed_source``.
+
+    The recovery text asks this same function, so its advice ("re-upload the
+    byte-identical source") and the upload route can never disagree. Callers
+    that only need to locate the retained file use ``resolve_saved_book_origin``
+    with the terminal file required instead.
+    """
+    return resolve_saved_book_origin(
+        data_dir, saved_script_path, saved_books_root=saved_books_root,
+        expected_script_sha256=expected_script_sha256,
+        require_terminal_file=False, cancel_check=cancel_check)
+
+
+def _read_active_selection_binding(data_dir, saved_script_path, *, required=False,
+                                   cancel_check=None):
+    """Read the root binding that owns a loaded saved script.
+
+    The path digest is checked here because every caller must agree with the
+    upload route on which saved script the active binding names. Identity
+    checks stay with the callers: ``get_active_saved_script_digest`` reads the
+    recorded source digest only, while ``get_active_reattachment_digest`` also
+    checks the book token and published Editor script the route requires
+    before it rebinds.
+    """
+    if not isinstance(saved_script_path, str) or not saved_script_path:
+        raise SavedSourceResolutionError('damaged_binding', 'Loaded saved script path is invalid.')
+    from project_scope_files import capture_scope_file
+    try:
+        proof, raw = capture_scope_file(
+            data_dir, BINDING_NAME, limit=MAX_BINDING_BYTES, include_bytes=True,
+            cancel_check=cancel_check)
+    except (OSError, ValueError) as error:
+        raise SavedSourceResolutionError(
+            'damaged_binding', 'Active script binding cannot be read.') from error
+    if not proof.get('exists') or raw is None:
+        if required:
+            raise SavedSourceResolutionError('missing_binding', 'Active script binding is missing.')
+        return None
+    try:
+        binding = parse_script_binding(raw)
+    except (ValueError, RecursionError) as error:
+        raise SavedSourceResolutionError(
+            'damaged_binding', 'Active script binding is invalid.') from error
+    abs_path = os.path.abspath(saved_script_path)
+    spellings = {saved_script_path, abs_path, Path(saved_script_path).as_posix(),
+                 Path(abs_path).as_posix()}
+    if not any(_path_digest(spelling) == binding['source_path_sha256']
+               for spelling in spellings):
+        raise SavedSourceResolutionError(
+            'damaged_binding', 'Active script binding does not match the loaded saved script.')
+    return binding
+
+
+def get_active_saved_script_digest(data_dir, saved_script_path, *, required=False,
+                                   cancel_check=None):
+    """The digest the active binding recorded for a loaded saved script.
+
+    The upload route compares a saved chain's hop 0 against the active
+    binding's ``source_sha256`` (the saved script bytes the book was loaded
+    from), not against the script's current bytes.
+
+    This helper covers only that active-path/hop-0 digest comparison. Use
+    ``get_active_reattachment_digest`` when the caller needs the upload
+    route's full decision, including the book token and the published Editor
+    script. A binding that names a different path is refused rather than
+    treated as absent, because the upload route refuses that selection too.
+
+    Returns None when there is no active binding and ``required`` is false.
+    A missing binding with ``required`` set, an unreadable one, or a
+    mismatching target raises ``SavedSourceResolutionError``.
+    """
+    binding = _read_active_selection_binding(
+        data_dir, saved_script_path, required=required, cancel_check=cancel_check)
+    return None if binding is None else binding['source_sha256']
+
+
+def get_active_reattachment_digest(data_dir, saved_script_path, *, cancel_check=None):
+    """Verify the active selection and script before offering saved-book reattachment.
+
+    The upload route checks these same active-book requirements under its
+    publication locks. The returned digest still needs to match the saved
+    chain's hop-0 script, as the route requires. Every read is bounded and
+    accepts the caller's cancellation check.
+    """
+    from book_state_transaction import get_book_operation_token
+
+    try:
+        state = _read_selection_state(data_dir, required=True, cancel_check=cancel_check)
+    except (OSError, ValueError) as error:
+        raise SavedSourceResolutionError(
+            'unverifiable_state', 'Active selection state cannot be verified.') from error
+    if is_script_selection_pending(state):
+        raise SavedSourceResolutionError(
+            'pending_selection', 'Active selection has no published script yet.')
+
+    binding = _read_active_selection_binding(
+        data_dir, saved_script_path, required=True, cancel_check=cancel_check)
+    _require_rebind_selection(
+        binding, get_book_operation_token(data_dir, state=state), state.get('input_file_path'))
+    try:
+        _read_published_script_for_rebind(data_dir, binding, cancel_check=cancel_check)
+    except OSError as error:
+        raise SavedSourceResolutionError(
+            'damaged_script', 'Active published script cannot be read.') from error
+    return binding['source_sha256']
+
+
+def _require_rebind_selection(binding, book_token, source_path):
+    """Check that the active binding still owns the exact selection."""
+    if binding['book_token'] != book_token:
+        raise SavedSourceResolutionError(
+            'changed_token', 'Active script binding names a different book generation.')
+    if binding['source_path_sha256'] != _path_digest(source_path):
+        raise SavedSourceResolutionError(
+            'damaged_binding', 'Active script binding does not match the selected source.')
+
+
+def _read_published_script_for_rebind(data_dir, binding, *, cancel_check=None):
+    """Read the exact script bytes an active binding certifies for reattachment.
+
+    Validation refusals have a reason for recovery guidance. I/O failures
+    propagate so the upload route can abort before publishing a selection.
+    """
+    from project_scope_files import MAX_SCRIPT_BYTES, capture_scope_file
+
+    try:
+        proof, raw = capture_scope_file(
+            data_dir, 'annotated_script.json', limit=MAX_SCRIPT_BYTES,
+            include_bytes=True, cancel_check=cancel_check)
+    except ValueError as error:
+        raise SavedSourceResolutionError(
+            'damaged_script', 'Active published script cannot be read.') from error
+    if raw is None:
+        raise SavedSourceResolutionError(
+            'missing_script', 'Active published script is missing.')
+    try:
+        entries = _validated_script_entries(raw)
+        matches = saved_binding_matches(binding, script_sha256=proof['sha256'], entries=entries)
+    except (ValueError, RecursionError) as error:
+        raise SavedSourceResolutionError(
+            'damaged_script', 'Active published script is malformed.') from error
+    if not matches:
+        raise SavedSourceResolutionError(
+            'changed_script', 'Active script differs from its published binding.')
+    return raw
 
 
 def _validated_script_entries(script_bytes, *, require_entries=True):
@@ -509,6 +967,75 @@ def verify_review_source_identity(data_dir, expected):
         raise ValueError('Review source identity changed during review; edits were preserved') from None
 
 
+def _get_bound_generation_base(data_dir, state, source_path, source_sha256):
+    """A generation may replace an unbound script, but cannot inherit its rows."""
+    from book_state_transaction import get_book_operation_token
+    from project_scope_files import capture_scope_file
+
+    selected = state.get('input_file_path')
+    if (is_script_selection_pending(state) or not isinstance(selected, str)
+            or os.path.abspath(selected) != os.path.abspath(source_path)):
+        return None
+    _, raw = capture_scope_file(data_dir, BINDING_NAME, limit=MAX_BINDING_BYTES, include_bytes=True)
+    if raw is None:
+        return None
+    try:
+        check_binding_source(raw, get_book_operation_token(data_dir, state=state),
+                             source_sha256, source_path=selected)
+        return _read_published_script_for_rebind(data_dir, parse_script_binding(raw))
+    except ValueError:
+        return None
+
+
+def _apply_active_publication_locked(data_dir, replacements, old_script, *, before_replace=None):
+    """Publish a script and its planned snapshot in one recoverable book transaction."""
+    from book_state_transaction import apply_book_state_locked, get_book_operation_token
+    from chunk_status_journal import get_chunk_status_journal_path
+
+    chunks = Path(data_dir) / 'chunks.json'
+    journal = Path(get_chunk_status_journal_path(chunks))
+    for old in (chunks, journal):
+        if os.path.lexists(old) and (old.is_symlink() or not old.is_file()):
+            raise ValueError('Existing chunk artifact requires inspection')
+    removals = [chunks.name, journal.name]
+    if old_script is not None and (chunks.exists() or journal.exists()):
+        from project import ProjectManager
+        from publication_chunks import get_publication_chunks
+        manager = ProjectManager(str(data_dir), create_audio_dir=False)
+        rows = manager._get_saved_chunks_locked()
+        voices = replacements.get('voice_config.json')
+        planned = get_publication_chunks(
+            manager, rows, _validated_script_entries(old_script),
+            _validated_script_entries(replacements['annotated_script.json']),
+            get_book_operation_token(data_dir), json.loads(voices) if voices is not None else None)
+        if planned is not None:
+            replacements = {**replacements, chunks.name: json.dumps(
+                planned, ensure_ascii=False, indent=2, allow_nan=False).encode()}
+            removals = [journal.name]
+    apply_book_state_locked(data_dir, replacements, removals, before_replace=before_replace)
+
+
+def publish_active_cli_generation(data_dir, script_bytes, source_path, source_sha256, *,
+                                  expected_token, before_replace):
+    """Direct CLI output can replace the active script without an app-owned run."""
+    from book_state_transaction import get_book_operation_token, reuse_book_state
+    from utils import file_lock
+
+    root = Path(data_dir)
+    with (reuse_book_state(data_dir), file_lock(str(root / 'state.json')),
+          file_lock(str(root / 'annotated_script.json')), file_lock(str(root / 'chunks.json')),
+          file_lock(str(root / BINDING_NAME)), file_lock(str(root / 'voice_config.json'))):
+        state = _read_selection_state(data_dir, required=False)
+        if get_book_operation_token(data_dir, state=state) != expected_token:
+            raise ValueError('Book selection changed during script generation')
+        old_script = _get_bound_generation_base(data_dir, state, source_path, source_sha256)
+        replacements = {'annotated_script.json': script_bytes}
+        if old_script is not None:
+            replacements[BINDING_NAME] = _binding_for_controlled_edit_locked(
+                data_dir, old_script, script_bytes)
+        _apply_active_publication_locked(data_dir, replacements, old_script, before_replace=before_replace)
+
+
 def publish_controlled_script_edit(data_dir, old_script, new_script, *,
                                    voice_config_path=None, voice_mapping=None,
                                    remap_voice_config=None, registry_staging=None,
@@ -516,15 +1043,13 @@ def publish_controlled_script_edit(data_dir, old_script, new_script, *,
                                    expected_source_identity=None):
     """Publish a review edit and its voice remap in one recoverable commit."""
     import contextlib
-    from book_state_transaction import apply_book_state_locked, reuse_book_state
-    from chunk_status_journal import get_chunk_status_journal_path
+    from book_state_transaction import reuse_book_state
     from project_scope_files import capture_scope_file
     from utils import file_lock
 
     root = Path(data_dir)
     script = root / 'annotated_script.json'
     chunks = root / 'chunks.json'
-    journal = Path(get_chunk_status_journal_path(chunks))
     registry = _staged_registry_path(data_dir, registry_staging)
     alias_capture = Path(alias_registry_path) if alias_registry_path else None
     if (alias_capture is not None and registry is not None
@@ -543,8 +1068,7 @@ def publish_controlled_script_edit(data_dir, old_script, new_script, *,
     with (reuse_book_state(data_dir), contextlib.ExitStack() as locks):
         for path in (root / 'state.json', script, chunks, root / BINDING_NAME):
             locks.enter_context(file_lock(str(path)))
-        if capture_voice:
-            locks.enter_context(file_lock(str(voice)))
+        locks.enter_context(file_lock(str(voice)))
         if registry is not None:
             locks.enter_context(file_lock(str(registry)))
         elif alias_capture is not None:
@@ -568,10 +1092,7 @@ def publish_controlled_script_edit(data_dir, old_script, new_script, *,
                                                          remap_voice_config, expected_voice_sha256)
             if moved:
                 replacements[voice.name] = voice_committed
-        for old in (chunks, journal):
-            if os.path.lexists(old) and (old.is_symlink() or not old.is_file()):
-                raise ValueError('Existing chunk artifact requires inspection')
-        apply_book_state_locked(data_dir, replacements, [chunks.name, journal.name])
+        _apply_active_publication_locked(data_dir, replacements, old_script if binding else None)
         companions = {'aliases': _committed_identity(alias_capture or registry, alias_committed),
                       'voice': _committed_identity(voice if capture_voice else None, voice_committed)}
         raw_sha, entries_sha = _output_proof_values(new_script)
@@ -669,6 +1190,14 @@ def publish_saved_script_edit(data_dir, scripts_dir, script_path, old_script, ne
         if alias_committed is None and registry is None and alias_capture is not None:
             _, alias_committed = capture_scope_file(
                 data_dir, alias_capture.name, limit=MAX_SELECTION_STATE_BYTES, include_bytes=True)
+        # A saved review rewrites the script but keeps its .meta.json; rebind
+        # the recorded source normalizations to the new bytes through the one
+        # producer, or the review silently drops them.
+        from readalong_export import get_refreshed_saved_script_metadata
+        meta = directory / (script.stem + '.meta.json')
+        meta_bytes = get_refreshed_saved_script_metadata(str(script), new_script)
+        if meta_bytes is not None:
+            replacements[relative(meta)] = meta_bytes
         if binding_bytes is not None:
             replacements[relative(binding)] = binding_bytes
         if publication_bytes is not None:
@@ -709,9 +1238,7 @@ def publish_generated_script(data_dir, expected_token, expected_source_path,
     values read after generation. The cancellation route revokes this run under
     the same book lock, so either cancellation or this publication wins.
     """
-    from book_state_transaction import (apply_book_state_locked, reuse_book_state,
-                                        get_book_operation_token)
-    from chunk_status_journal import get_chunk_status_journal_path
+    from book_state_transaction import reuse_book_state, get_book_operation_token
     from project_scope_files import capture_scope_file
     from utils import file_lock
 
@@ -736,7 +1263,8 @@ def publish_generated_script(data_dir, expected_token, expected_source_path,
     manifest_path = root / 'annotated_script.json.threepass_manifest.json'
     with (reuse_book_state(data_dir), file_lock(str(root / 'state.json')),
           file_lock(str(root / 'annotated_script.json')),
-          file_lock(str(chunks)), file_lock(str(manifest_path))):
+          file_lock(str(chunks)), file_lock(str(root / BINDING_NAME)),
+          file_lock(str(root / 'voice_config.json')), file_lock(str(manifest_path))):
         state = _read_selection_state(data_dir, required=True)
         if (state.get('input_file_path') != expected_source_path
                 or get_book_operation_token(data_dir, state=state) != expected_token):
@@ -764,10 +1292,8 @@ def publish_generated_script(data_dir, expected_token, expected_source_path,
             raise ValueError(STALE_SOURCE_MESSAGE)
         binding = make_script_selection_binding(expected_token, expected_source_sha256,
                                                 script_bytes, source_path=expected_source_path)
-        journal = Path(get_chunk_status_journal_path(chunks))
-        for old in (chunks, journal):
-            if os.path.lexists(old) and (old.is_symlink() or not old.is_file()):
-                raise ValueError('Existing chunk artifact requires inspection')
+        old_script = _get_bound_generation_base(data_dir, state, expected_source_path,
+                                                expected_source_sha256)
         replacements = {
             'annotated_script.json': script_bytes,
             BINDING_NAME: json.dumps(binding, sort_keys=True, separators=(',', ':')).encode(),
@@ -806,5 +1332,4 @@ def publish_generated_script(data_dir, expected_token, expected_source_path,
             }
             replacements[manifest_path.name] = json.dumps(
                 manifest, ensure_ascii=False, indent=2, allow_nan=False).encode()
-        apply_book_state_locked(data_dir, replacements, [chunks.name, journal.name],
-                                before_replace=before_replace)
+        _apply_active_publication_locked(data_dir, replacements, old_script, before_replace=before_replace)

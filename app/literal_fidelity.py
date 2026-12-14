@@ -3,6 +3,11 @@ import re
 import unicodedata
 from itertools import chain, zip_longest
 
+from silent_word_characters import (SILENT_WORD_CHARACTERS,
+                                    ZERO_WIDTH_JOINER,
+                                    ZERO_WIDTH_NON_JOINER,
+                                    remove_silent_word_characters)
+
 # Keep case and lexical apostrophes; punctuation/emphasis delimiters are not
 # words. NFC and typographic apostrophes are the only character equivalences.
 _WORD = re.compile(r"[^\W_]+(?:['’][^\W_]+)*", re.UNICODE)
@@ -22,6 +27,8 @@ def _normalized_with_offsets(text):
     """
     decomposed = []
     for index, char in enumerate(text):
+        if char in SILENT_WORD_CHARACTERS:
+            continue
         for piece in unicodedata.normalize('NFD', char):
             decomposed.append((piece, index, index + 1))
     sequences, sequence, built = [], [], ''
@@ -46,9 +53,13 @@ def _normalized_with_offsets(text):
         raw_start = min(item[1] for item in sequence)
         raw_end = max(item[2] for item in sequence)
         for output in composed.replace('’', "'"):
-            pieces.append((output, raw_start, raw_end))
+            if output not in SILENT_WORD_CHARACTERS:
+                pieces.append((output, raw_start, raw_end))
     normalized = ''.join(piece[0] for piece in pieces)
-    baseline = unicodedata.normalize('NFC', text).replace('’', "'")
+    # Delete the silent characters BEFORE NFC so a base letter and its combining
+    # mark on either side of one can still compose (#2316).
+    baseline = unicodedata.normalize(
+        'NFC', remove_silent_word_characters(text)).replace('’', "'")
     if normalized != baseline:
         raise ValueError('Literal NFC offset alignment differs from whole-string NFC')
     return normalized, [(piece[1], piece[2]) for piece in pieces]
@@ -69,7 +80,11 @@ def _word_spans(value):
                     raise UnverifiableLexeme('Combining mark without a lexical base')
                 start = index
             continue
-        if char in ('\u200c', '\u200d'):
+        # Both joiners stay inside the literal word: a literal word is compared
+        # character for character, so deleting a glyph-joining hint would change
+        # it. The comparison key deletes ZWJ instead (silent_word_characters),
+        # because there the two spellings are the same word.
+        if char in (ZERO_WIDTH_NON_JOINER, ZERO_WIDTH_JOINER):
             if start is None or index + 1 == len(value):
                 raise UnverifiableLexeme('Unattached lexical joiner')
             following = value[index + 1]
@@ -100,7 +115,8 @@ def iter_literal_words(text):
 
 def _words(text):
     """Word-only path: whole-string NFC, no per-character offset vector."""
-    value = unicodedata.normalize('NFC', text).replace('’', "'")
+    value = unicodedata.normalize(
+        'NFC', remove_silent_word_characters(text)).replace('’', "'")
     for word, _, _ in _word_spans(value):
         yield word
 

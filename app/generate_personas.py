@@ -1,3 +1,7 @@
+if __name__ == '__main__':
+    from review_startup import install_path_free_excepthook
+    install_path_free_excepthook()
+
 import os
 from core import llm_timeout_seconds
 import sys
@@ -13,7 +17,7 @@ import hashlib
 from contextlib import nullcontext
 from book_state_transaction import (ensure_book_state, get_book_snapshot,
                                     require_book_snapshot_current, get_book_snapshot_token)
-from config_settings import load_app_config
+from config_settings import load_app_config, get_llm_retry_delay_settings
 from llm_provider import get_effective_authorization, make_run_client
 from generate_script import (LLMGenParams, call_llm_for_object, split_failed_chunk,
                              ensure_run_request_params)
@@ -22,6 +26,8 @@ from tts import TTSEngine, sanitize_filename, voice_is_set, VERSION_OVERLAY_EXCL
 from voice_candidates import get_entry_with_current_candidate
 from casting_catalog import get_persona_clone_entry
 from utils import atomic_json_write as _atomic_json_write, safe_load_json, extract_json_object, get_runtime_data_dir, get_app_config_path, file_lock
+from review_startup import get_safe_error, get_safe_file_name
+from validation_reporting import get_log_safe_value
 from persona_prompts import PERSONA_SYSTEM_PROMPT, PERSONA_USER_PROMPT, PERSONA_ADVANCED_PROMPT
 from persona_validation import (DESIGN_COUNT_MAX, validate_persona_payload, get_reference_samples,
                                get_design_text_candidates, get_design_text_range,
@@ -30,8 +36,11 @@ from persona_validation import (DESIGN_COUNT_MAX, validate_persona_payload, get_
 from speaker_traits import (find_state_target, get_entry_speaker, get_persona_state_targets, get_persona_state_entries,
                             get_state_spoken_lines,
                             get_state_version_identity, is_narrator_label, is_state_version_current)
-from speaker_identity import (is_speaker_merge_allowed, resolve_speaker_label, get_speaker_label_index,
-                              get_validated_alias_graph, get_safe_alias_proposals)
+from speaker_identity import (get_case_folded, is_speaker_merge_allowed, resolve_speaker_label,
+                              get_speaker_label_index,
+                              get_normalized_speaker_label, get_validated_alias_graph,
+                              get_safe_alias_proposals, resolve_alias_source,
+                              get_main_speaker_identity_key, get_speaker_identity_key)
 from lmstudio_settings import (ensure_ideal_settings, get_active_llm_config,
                                get_effective_max_tokens)
 
@@ -61,7 +70,7 @@ def normalize_speaker_name(name, strip_honorifics=True):
     """
     if not isinstance(name, str):
         return ""
-    s = unicodedata.normalize("NFC", name.strip().lower())
+    s = get_case_folded(unicodedata.normalize("NFC", name.strip()))
     if strip_honorifics:
         s = HONORIFIC_RE.sub('', s)
     s = ''.join(c for c in s if c.isalnum() or c.isspace()
@@ -75,9 +84,64 @@ def get_exact_alias_match(speaker, existing_names):
     if not speaker:
         return None
     allowed = [name for name in existing_names
-               if speaker.strip().casefold() == name.strip().casefold()
+               if get_case_folded(speaker.strip()) == get_case_folded(name.strip())
                or is_speaker_merge_allowed(speaker, name)]
     return resolve_speaker_label(speaker, allowed)
+
+
+def is_fold_only_claim_on_configured_name(speaker, candidate, voice_config):
+    """True when an accent-only match would replace a configured voice.
+
+    `get_exact_alias_match` excludes the speaker itself from the candidate
+    list, which is right: a name is not its own alias. That exclusion must not
+    also forget that the configured entries already carry this spelling, or a
+    fold-only sibling claims it and the saved `alias_of` sends the speaker to
+    the sibling's voice (#2464 A1). Main's pre-#2378 key tells the two shapes
+    apart: it matches case/punctuation variants, so those aliases stay
+    exactly main's, and it cannot match an accent-only sibling, which is the
+    shape this guard refuses. A speaker with no configured entry keeps the
+    disclosed #2378 fold fallback and is still served by the sibling.
+    """
+    speaker_key = get_main_speaker_identity_key(speaker)
+    if not speaker_key or speaker_key == get_main_speaker_identity_key(candidate):
+        return False
+    if get_speaker_identity_key(speaker) != get_speaker_identity_key(candidate):
+        return False  # a different name, not an accent-only spelling
+    return any(get_main_speaker_identity_key(name) == speaker_key
+               for name in voice_config)
+
+
+def get_exact_alias_proposal(speaker, voice_config):
+    """The step-1 alias proposal for one speaker, or None.
+
+    This is the one answer the persona path and the differential share: the
+    exact-name heuristic, minus the accent-only claim on a spelling the config
+    already carries (#2464 A1).
+    """
+    heuristic_alias = get_exact_alias_match(
+        speaker, [name for name in voice_config if name != speaker])
+    if heuristic_alias and is_fold_only_claim_on_configured_name(
+            speaker, heuristic_alias, voice_config):
+        return None
+    return heuristic_alias
+
+
+def get_unique_speakers(selected_speakers, resolved_aliases, voice_config,
+                        original_aliases):
+    """Speakers that still need a persona: no registry name of their own.
+
+    A spelling is an existing character only when main's key finds an alias
+    source for it (`resolve_alias_source`), so a project speaker the fold could
+    match to an accented alias stays a new character (#2464 r7 B3). The run's own
+    speakers and the configured keys are the known names: the person the caller
+    already has is never claimed by a fold-only edge. The human-alias guard in
+    `get_safe_alias_proposals` may drop a folded proposal for the same spelling;
+    the speaker then reaches this filter and is designed, so no voice is lost.
+    """
+    known_names = list(voice_config) + list(selected_speakers)
+    return [speaker for speaker in selected_speakers
+            if speaker not in resolved_aliases
+            and resolve_alias_source(speaker, original_aliases, known_names) is None]
 
 
 def honorifics_are_distinguishing(allowed):
@@ -146,7 +210,7 @@ def _resolve_to_canonical(raw_name: str, allowed: list, threshold=0.4) -> str | 
     # books that need it, which is most of them.
     keep = honorifics_are_distinguishing(allowed)
     allowed = [name for name in allowed
-               if raw_name.strip().casefold() == name.strip().casefold()
+               if get_case_folded(raw_name.strip()) == get_case_folded(name.strip())
                or is_speaker_merge_allowed(raw_name, name)]
     norm = lambda n: normalize_speaker_name(n, strip_honorifics=not keep)
 
@@ -276,10 +340,7 @@ def _persona_params(system_prompt, context_length, llm_config, max_tokens, tempe
         provider_extra_body=llm_config.get("provider_extra_body"),
         structured_output=llm_config.get("structured_output", "auto"),
         api_retry_limit=llm_config.get("api_retry_limit"),
-        retry_initial_delay_seconds=llm_config.get("retry_initial_delay_seconds", 1),
-        retry_multiplier=llm_config.get("retry_multiplier", 2),
-        retry_max_delay_seconds=llm_config.get("retry_max_delay_seconds", 30),
-        retry_jitter=llm_config.get("retry_jitter", 0.2),
+        **get_llm_retry_delay_settings(llm_config),
         on_api_exhaustion=llm_config.get("on_api_exhaustion", "fail"),
     )
 
@@ -580,7 +641,7 @@ def _resolve_aliases_batch(client, model_name, speakers_info, existing_names,
                     resolved[k.strip()] = v.strip()
             return resolved
     except Exception as e:
-        print(f"Warning: Batch alias resolution failed: {e}")
+        print(f"Warning: Batch alias resolution failed: {type(e).__name__}")
 
     return {}
 
@@ -598,13 +659,13 @@ def _as_list(value):
     return []
 
 
-def _unique_extend(existing, values, limit=80):
+def _unique_extend(existing, values, limit=80, *, key_fn=str.lower):
     existing = list(existing[:max(0, limit)])
-    seen = {str(v).strip().lower() for v in existing if str(v).strip()}
+    seen = {key_fn(str(v).strip()) for v in existing if str(v).strip()}
     for value in _as_list(values):
         if len(existing) >= limit:
             break
-        key = value.lower()
+        key = key_fn(value)
         if key not in seen:
             existing.append(value)
             seen.add(key)
@@ -658,7 +719,7 @@ def _load_character_ref(ref_dir, speaker):
 def _append_character_ref(ref_dir, speaker, batch_number, character_data):
     ref = _load_character_ref(ref_dir, speaker)
     ref["name"] = ref.get("name") or speaker
-    ref["aliases"] = _unique_extend(ref.get("aliases", []), character_data.get("aliases", []))
+    ref["aliases"] = _unique_extend(ref.get("aliases", []), character_data.get("aliases", []), key_fn=get_case_folded)
     ref["features"] = _unique_extend(ref.get("features", []), character_data.get("features", []), limit=120)
     ref["personality"] = _unique_extend(ref.get("personality", []), character_data.get("personality", []), limit=120)
     ref["voice_clues"] = _unique_extend(ref.get("voice_clues", []), character_data.get("voice_clues", []), limit=120)
@@ -802,7 +863,7 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
     try:
         wav_path, _ = engine.generate_voice_design(description=description, sample_text=ref_text)
     except Exception as e:
-        print(f"Error generating voice preview for {speaker}: {e}")
+        print(f"Error generating voice preview for {speaker}: {type(e).__name__}")
         voice_entry = voice_config.get(speaker, {})
         voice_entry.update({"type": "design", "description": description, "ref_text": ref_text,
                             "persona_status": "generated"})
@@ -836,7 +897,7 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
     except Exception as e:
         if preview_dir is not None:
             shutil.rmtree(preview_dir)
-        print(f"Error saving voice preview for {speaker}: {e}")
+        print(f"Error saving voice preview for {speaker}: {get_safe_error(e)}")
         return False
     finally:
         # generate_voice_design creates a unique, temporary Designer preview.
@@ -850,7 +911,7 @@ def _save_generated_preview(root, engine, voice_config, speaker, description, re
             except FileNotFoundError:
                 pass
 
-    print(f"Persona generated and preview saved for {speaker}: {dest_path}")
+    print(f"Persona generated and preview saved for {speaker}: {get_safe_file_name(dest_path)}")
     return True
 
 
@@ -1006,7 +1067,7 @@ def _discover_batch_characters(client, model_name, prompt, batch, batch_number,
             characters = _fallback_batch_characters(batch, batch_start)
         return characters
     except Exception as e:
-        print(f"Warning: discovery batch {batch_number} failed: {e}; using speaker fallback.")
+        print(f"Warning: discovery batch {batch_number} failed: {type(e).__name__}; using speaker fallback.")
         return _fallback_batch_characters(batch, batch_start)
 
 
@@ -1223,7 +1284,7 @@ def _run_advanced_speaker_generation(script, selected_speakers, samples, voice_c
                                            recovered["description"], recovered["ref_text"], book_id=book_id):
                 failures.append(recovered_speaker)
         except Exception as error:
-            print(f"Recovered persona failed for {recovered_speaker}: {error}")
+            print(f"Recovered persona failed for {recovered_speaker}: {type(error).__name__}")
             failures.append(recovered_speaker)
         selected_speakers.remove(recovered_speaker)
     if not selected_speakers:
@@ -1243,7 +1304,7 @@ def _run_advanced_speaker_generation(script, selected_speakers, samples, voice_c
     batch_count = (len(script) + batch_size - 1) // batch_size
     batches = _batch_entries(script, batch_size)
     print(f"Advanced persona generation enabled.")
-    print(f"Writing per-character reference files to: {ref_dir}")
+    print(f"Writing per-character reference files to: {get_safe_file_name(ref_dir)}")
     print(f"Processing {len(script)} script entries in {batch_count} batches of up to {max(1, int(args.batch_size or 40))}")
 
     # Phase 1: discover characters batch-by-batch, accumulating per-character refs.
@@ -1270,7 +1331,7 @@ def _run_advanced_speaker_generation(script, selected_speakers, samples, voice_c
                                                           (DESIGN_TEXT_MIN_CHARS, DESIGN_TEXT_MAX_CHARS))) is False:
                 failures.append(speaker)
         except Exception as error:
-            print(f"Unhandled error for {speaker}: {error}")
+            print(f"Unhandled error for {speaker}: {type(error).__name__}")
             failures.append(speaker)
     return failures
 
@@ -1311,11 +1372,26 @@ class StatePublisher:
 
 
 def get_requested_speakers(args):
-    """The speakers a run is limited to: the exact --speaker (names may hold
-    commas, #1040 review C20) or the comma-separated --speakers list."""
+    """The speakers a run is limited to, or None when the run is not limited.
+
+    None means no selector was provided (the default empty `--speaker` and
+    `--speakers`), so every script speaker stays a candidate. A selector that
+    WAS provided and filters down to nothing is an empty set, not None: an
+    explicit request for nobody must do no work instead of widening to the
+    whole cast (#2464 A3). The exact `--speaker` wins because names may hold
+    commas (#1040 review C20); a silent-only name carries no speaker, so the
+    shared emptiness rule drops it (#2408, #2464 F3).
+    """
     if getattr(args, "speaker", ""):
-        return {args.speaker.strip()}
-    return {s.strip() for s in (getattr(args, "speakers", "") or "").split(",") if s.strip()}
+        name = args.speaker.strip()
+        return {name} if get_normalized_speaker_label(name) else set()
+    speakers = getattr(args, "speakers", "") or ""
+    entries = [name.strip() for name in speakers.split(",") if name.strip()]
+    if not entries:
+        # An explicitly empty list is the existing all-cast contract, exactly
+        # as `--speakers ""` and the API's `characters: []` answer.
+        return None
+    return {name for name in entries if get_normalized_speaker_label(name)}
 
 
 def get_pending_state_targets(script, speaker, voice, new_only=False, version_id="", *, state_targets=None):
@@ -1391,7 +1467,7 @@ def run_advanced_persona_generation(script, selected_speakers, samples, voice_co
                 failed = _run_advanced_speaker_generation(entries, [speaker], state_samples,
                     state_config, client, model_name, engine, root, state_args, **state_options)
             except Exception as error:
-                print(f"State persona failed for {speaker}/{version_id}: {error}")
+                print(f"State persona failed for {speaker}/{version_id}: {type(error).__name__}")
                 failed = [speaker]
             if failed:
                 failures.append(f"{speaker}/{version_id}")
@@ -1527,7 +1603,7 @@ def main():
     app_config_path = get_app_config_path(data_dir, root, app_dir)
 
     if not os.path.exists(script_path):
-        print(f"Error: {script_path} not found. Generate script first.")
+        print(f"Error: {get_safe_file_name(script_path)} not found. Generate script first.")
         sys.exit(1)
 
     with ensure_book_state(data_dir), file_lock(voice_config_path):
@@ -1538,7 +1614,8 @@ def main():
     state_targets = get_persona_state_targets(script) if args.advanced or args.state_version else {}
     requested = get_requested_speakers(args)
     if args.state_version:
-        if not any(find_state_target(state_targets, speaker, args.state_version) for speaker in requested):
+        if not any(find_state_target(state_targets, speaker, args.state_version)
+                   for speaker in (requested or ())):
             raise ValueError("Character state changed before persona generation started")
 
     # Collect sample lines per speaker + first-appearance narrator context
@@ -1564,7 +1641,10 @@ def main():
     if args.new_only:
         selected_speakers = [s for s in selected_speakers if not voice_is_set(voice_config.get(s))
                              or (args.advanced and get_pending_state_targets(script, s, voice_config.get(s), True, state_targets=state_targets))]
-    if requested:
+    if requested is not None:
+        # A provided selector scopes the run even when it filtered down to
+        # nothing: an all-invalid request does no work rather than widening
+        # back to the whole cast (#2464 A3).
         selected_speakers = [s for s in selected_speakers if s in requested]
 
     if not selected_speakers:
@@ -1572,8 +1652,8 @@ def main():
         return
 
     if args.advanced:
-        selected_speakers = [speaker for speaker in selected_speakers
-                             if resolve_speaker_label(speaker, original_aliases) is None]
+        selected_speakers = get_unique_speakers(
+            selected_speakers, {}, voice_config, original_aliases)
         if not selected_speakers:
             print("No unique speakers to process; existing aliases are preserved.")
             return
@@ -1654,8 +1734,7 @@ def main():
     remaining_speakers = []
 
     for speaker in selected_speakers:
-        existing_names = [n for n in voice_config.keys() if n != speaker]
-        heuristic_alias = get_exact_alias_match(speaker, existing_names)
+        heuristic_alias = get_exact_alias_proposal(speaker, voice_config)
 
         if heuristic_alias:
             print(f"Exact-name alias detected: {speaker} -> {heuristic_alias}")
@@ -1699,11 +1778,16 @@ def main():
                 # LLM identified this as an alias!
                 all_possible = list(voice_config.keys()) + remaining_speakers
                 canonical_target = get_exact_alias_match(resolved_name, all_possible)
-                if canonical_target and canonical_target != speaker:
+                if (canonical_target and canonical_target != speaker
+                        and not is_fold_only_claim_on_configured_name(
+                            speaker, canonical_target, voice_config)):
                     print(f"Batch LLM alias detected: {speaker} -> {canonical_target}")
                     resolved_aliases[speaker] = canonical_target
+                elif canonical_target and canonical_target != speaker:
+                    print(f"[skip] {speaker} keeps its configured voice instead of "
+                          f"folding onto {canonical_target}")
                 else:
-                    print(f"Batch LLM mapped '{speaker}' to '{resolved_name}' but couldn't resolve canonical spelling. Treating as new.")
+                    print(f"Batch LLM mapped '{speaker}' to {get_log_safe_value(resolved_name)} but couldn't resolve canonical spelling. Treating as new.")
 
     raw_aliases = dict(resolved_aliases)
     resolved_aliases = get_safe_alias_proposals(
@@ -1720,9 +1804,18 @@ def main():
         voice_config[speaker] = voice_entry
 
     # Step 3: Generate personas for remaining truly unique speakers
-    unique_speakers = [s for s in selected_speakers
-                       if s not in resolved_aliases
-                       and resolve_speaker_label(s, original_aliases) is None]
+    unique_speakers = get_unique_speakers(
+        selected_speakers, resolved_aliases, voice_config, original_aliases)
+
+    def save_config(initial):
+        try:
+            save_generated_voice_config(voice_config_path, voice_config, initial,
+                                        samples.keys(), final_alias_proposals, book_snapshot=book_snapshot)
+            print(f"Updated voice_config saved to {get_safe_file_name(voice_config_path)}")
+        except Exception as error:
+            print(f"Failed to save voice_config.json: {get_safe_error(error)}")
+            raise
+
     print(f"Generating personas for {len(unique_speakers)} unique speakers...")
 
     if args.advanced:
@@ -1757,13 +1850,7 @@ def main():
                             if k not in {"versions", "candidates", "active_version", "active_candidate"}}
                 snapshot["age_group"] = args.age_group.strip()
                 current.setdefault("versions", {})[args.age_group.strip()] = snapshot
-        try:
-            save_generated_voice_config(voice_config_path, voice_config,
-                                        publisher.base, samples.keys(), final_alias_proposals, book_snapshot=book_snapshot)
-            print(f"Updated voice_config saved to {voice_config_path}")
-        except Exception as e:
-            print(f"Failed to save voice_config.json: {e}")
-            raise
+        save_config(publisher.base)
         if failures:
             raise RuntimeError("Persona generation failed for: " + ", ".join(failures))
         return
@@ -1819,7 +1906,7 @@ def main():
                     validated = validate_persona_payload(parsed)
                     description, ref_text = validated["description"], validated["ref_text"]
                 except ValueError as exc:
-                    print(f"Warning: persona integrity check failed for {speaker}: {exc}")
+                    print(f"Warning: persona integrity check failed for {speaker}: {type(exc).__name__}")
 
             if not description:
                 print(f"Warning: LLM did not return a valid persona for {speaker}; using fallback.")
@@ -1851,17 +1938,10 @@ def main():
                 current.setdefault("versions", {})[args.age_group.strip()] = snapshot
 
         except Exception as e:
-            print(f"Unhandled error for {speaker}: {e}")
+            print(f"Unhandled error for {speaker}: {type(e).__name__}")
             failures.append(speaker)
 
-    # Persist voice_config
-    try:
-        save_generated_voice_config(voice_config_path, voice_config,
-                                    initial_voice_config, samples.keys(), final_alias_proposals, book_snapshot=book_snapshot)
-        print(f"Updated voice_config saved to {voice_config_path}")
-    except Exception as e:
-        print(f"Failed to save voice_config.json: {e}")
-        raise
+    save_config(initial_voice_config)
 
     if failures:
         raise RuntimeError("Persona generation failed for: " + ", ".join(failures))

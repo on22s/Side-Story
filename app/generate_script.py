@@ -1,7 +1,14 @@
+if __name__ == '__main__':
+    from review_startup import install_path_free_excepthook
+    install_path_free_excepthook()
+
 import argparse
+from bisect import bisect_left
+from functools import partial
 import hashlib
 import uuid
-from chunk_status_journal import is_active_script_output, remove_chunk_snapshot
+from typing import Literal
+from chunk_status_journal import is_active_script_output
 from generation_checkpoint_shards import (GenerationCheckpointShards,
     load_generation_shard_checkpoint, remove_generation_shard_checkpoint)
 import os
@@ -12,16 +19,18 @@ import time
 import math
 from dataclasses import dataclass, field, replace
 from core import AUTO_PAUSE_MARKER, llm_timeout_seconds
+from review_startup import get_safe_file_name
 from generation_completion import get_file_sha256, get_generation_input
-from config_settings import load_app_config, get_generation_config
+from config_settings import load_app_config, get_generation_config, get_llm_retry_delay_settings
 from llm_provider import (make_llm_client, make_run_client, merge_provider_extra_body,
-                          get_provider_extra_body, get_effective_authorization)
+                          get_provider_extra_body, get_effective_authorization,
+                          get_completion_sampling_options)
 from llm_provider import classify_llm_error, get_retry_delay, get_run_model_binding, get_run_fingerprint_identity
 from llm_provider import (FailoverClient, RunProfileChanged, RunRequestAdmissionError,
-                          is_failover_eligible)
+                          get_reasoning_effort_error, is_failover_eligible)
 from chunk_quality import (validate_chunk_quality, is_trigram_only_near_miss, is_segment_near_miss,
                            get_near_miss_rank, get_chunk_schema_findings)
-from validation_reporting import format_validation_findings
+from validation_reporting import format_validation_findings, get_log_safe_value, get_text_fingerprint
 from default_prompts import DEFAULT_SYSTEM_PROMPT, DEFAULT_USER_PROMPT
 from dialogue_spans import apply_dialogue_map
 from narrator_prompt import (add_first_person_awareness, add_narrator_prior,
@@ -39,6 +48,7 @@ from source_normalization import (normalize_extreme_phrase_repetitions,
                                   strip_publisher_matter)
 from speaker_identity import (build_speaker_consistency_report,
                               stabilize_speaker_identities)
+from silent_word_characters import remove_silent_word_characters
 from script_preflight import (MAX_REPLACEMENT_SHARE, audit_script,
                               audit_unicode_text,
                               replacement_load_is_acceptable,
@@ -93,7 +103,9 @@ def get_llm_request_log_metadata(request_id, model_name, params, requested_max,
     """Project prepared arguments/state; never inspect client credentials.
 
     Provider wrappers can still add defaults, intersect budgets or adapt these
-    arguments. Unknown options are explicitly omitted, not treated as captured.
+    arguments. This snapshot keeps the typed sampling inputs. The log headline
+    reports the effective temperature for the selected provider.
+    Unknown options are explicitly omitted, not treated as captured.
     """
     options = {}
     for key in ('top_k', 'min_p', 'banned_tokens', 'reasoning_effort', 'seed'):
@@ -164,10 +176,34 @@ def get_llm_request_log_metadata(request_id, model_name, params, requested_max,
 def get_returned_values_note(quality):
     """Log-only note of what the model answered for each finding that records
     it; kept out of the retry feedback so logging never changes the prompt."""
-    returned = [f"entry {finding.get('entry_number')}: "
-                f"{json.dumps(finding['returned'], ensure_ascii=False)}"
+    returned = [f"entry {finding.get('entry_number')}: {get_log_safe_value(finding['returned'])}"
                 for finding in quality.get("findings", []) if "returned" in finding]
     return f"; returned=[{', '.join(returned)}]" if returned else ""
+
+
+def get_rejection_evidence_lines(quality):
+    """Log-only lines naming the rule, row and source span behind each Step 1
+    rejection (#2758). Kept out of the retry feedback, like the returned note.
+    The task log is posted publicly, so the span and phrase appear as
+    fingerprints with the span's length, never as book text (#2744)."""
+    def show(value):
+        return "none" if value is None else value
+    def fingerprint(text):
+        return "none" if text is None else get_text_fingerprint(text)
+    def counted(item):
+        # A duplicate names the phrase it counted and both counts (#2807).
+        if "phrase" not in item:
+            return ""
+        return (f" phrase={fingerprint(item.get('phrase'))}"
+                f" source_occurrences={show(item.get('source_occurrences'))}"
+                f" output_occurrences={show(item.get('output_occurrences'))}")
+    def span(text):
+        return "span=none" if text is None else f"span={fingerprint(text)} span_chars={len(text)}"
+    return [f"  Rejected by rule={item.get('rule')} check={item.get('check')} "
+            f"entry={show(item.get('entry_number'))} type={show(item.get('entry_type'))} "
+            f"offset={show(item.get('offset'))} "
+            f"{span(item.get('span'))}{counted(item)}"
+            for item in quality.get("rejection_evidence") or []]
 
 
 def build_generation_quality_manifest(status, fingerprint, accepted_chunks,
@@ -214,8 +250,9 @@ def validate_generation_output_path(input_path, output_path):
         raise ValueError('Generation output must not replace its source input')
 
 
-def publish_completed_generation(output_path, entries, manifest, input_path, input_sha256):
-    """Publish the verified output before binding its completion evidence."""
+def publish_completed_generation(output_path, entries, manifest, input_path, input_sha256, *,
+                                 data_dir=None, expected_token=None):
+    """Publish verified output. Active scripts require the token captured before generation."""
     validate_generation_output_path(input_path, output_path)
     if manifest.get('status') != 'verified':
         raise ValueError('Cannot publish an unverified generation')
@@ -226,7 +263,16 @@ def publish_completed_generation(output_path, entries, manifest, input_path, inp
     # protects the three-pass publication boundary.
     from script_selection_binding import require_unchanged_source
     require_unchanged_source(input_path, input_sha256)
-    atomic_json_write(entries, output_path, allow_nonatomic_fallback=False)
+    if data_dir is None:
+        data_dir = get_runtime_data_dir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if is_active_script_output(data_dir, output_path):
+        from script_selection_binding import publish_active_cli_generation
+        publish_active_cli_generation(
+            data_dir, json.dumps(entries, ensure_ascii=False, indent=2, allow_nan=False).encode(),
+            input_path, input_sha256, expected_token=expected_token,
+            before_replace=lambda: require_unchanged_source(input_path, input_sha256))
+    else:
+        atomic_json_write(entries, output_path, allow_nonatomic_fallback=False)
     save_generation_quality_manifest(output_path, {
         **manifest, 'status': 'complete',
         'completion_artifact': {'version': 1, 'input_sha256': input_sha256,
@@ -358,8 +404,10 @@ def _get_boundary_overlap(left_entries, right_entries, minimum_words=3):
             or not isinstance(left_entries[-1], dict)
             or not isinstance(right_entries[0], dict)):
         return []
-    left_text = str(left_entries[-1].get("text") or "")
-    right_text = str(right_entries[0].get("text") or "")
+    left_text = remove_silent_word_characters(
+        str(left_entries[-1].get("text") or ""))
+    right_text = remove_silent_word_characters(
+        str(right_entries[0].get("text") or ""))
     left_words = re.findall(r"\w+", left_text.casefold(), re.UNICODE)
     right_words = re.findall(r"\w+", right_text.casefold(), re.UNICODE)
     maximum = min(len(left_words), len(right_words))
@@ -370,8 +418,25 @@ def _get_boundary_overlap(left_entries, right_entries, minimum_words=3):
 
 
 def clean_json_string(text):
-    """Clean and combine adjacent complete JSON arrays from an LLM response."""
+    """Clean and combine adjacent complete JSON arrays from an LLM response,
+    skipping bracketed preamble notes that cannot hold the answer."""
+    def fix_control_chars(match):
+        s = match.group(0)
+        # Replace unescaped control characters
+        s = s.replace('\n', '\\n')
+        s = s.replace('\r', '\\r')
+        s = s.replace('\t', '\\t')
+        return s
+
+    def escape_control_characters(value):
+        # Escape literal newlines/tabs inside JSON strings (common LLM issue).
+        return re.sub(r'"[^"\\]*(?:\\.[^"\\]*)*"', fix_control_chars, value)
+
     def parse_array_span(value):
+        # Judge the span the same way the final payload is parsed: control
+        # characters inside strings are escaped below, so a reply that only
+        # needs that repair must not be mistaken for a bracketed note.
+        value = escape_control_characters(value)
         try:
             parsed = json.loads(value)
         except json.JSONDecodeError:
@@ -406,6 +471,25 @@ def clean_json_string(text):
         # keeps it only if every object in it is complete (#1111); cutting
         # back to the last "}," here silently dropped the final entry.
         return text[start:]
+
+    # A preamble may carry a bracketed note - "[Note]", "Labels [0]:",
+    # "Entry [0] is ANNA." - that is not the answer. A span that does not
+    # parse as an array holding at least one object cannot be the payload, so
+    # skip it and the prose around it (#2336). Only arrays that hold objects
+    # can make the reply ambiguous.
+    def holds_answer_objects(value):
+        return value is not None and any(isinstance(item, dict) for item in value)
+
+    while not holds_answer_objects(parse_array_span(span)):
+        next_start = text.find('[', start + len(span))
+        if next_start == -1:
+            return None
+        next_span = extract_balanced(text, '[', ']', next_start)
+        if next_span is None:
+            # Same rule as the leading span: let the parser judge a remainder
+            # that never closes instead of discarding a complete answer in it.
+            return text[next_start:]
+        start, span = next_start, next_span
 
     spans = [span]
     cursor = start + len(span)
@@ -443,17 +527,7 @@ def clean_json_string(text):
         item.strip()[1:-1] for item in spans) + "]"
 
     # Clean control characters inside strings (common LLM issue)
-    # Replace literal newlines/tabs inside JSON strings with escaped versions
-    def fix_control_chars(match):
-        s = match.group(0)
-        # Replace unescaped control characters
-        s = s.replace('\n', '\\n')
-        s = s.replace('\r', '\\r')
-        s = s.replace('\t', '\\t')
-        return s
-
-    # Fix control characters inside string values
-    json_text = re.sub(r'"[^"\\]*(?:\\.[^"\\]*)*"', fix_control_chars, json_text)
+    json_text = escape_control_characters(json_text)
 
     return json_text
 
@@ -595,7 +669,7 @@ def get_preprocessed_source(text, strip_front_matter=True):
         "publisher_matter": publisher_matter,
     }
 
-def _safe_cut_points(piece, convention=None):
+def _safe_cut_points(piece, convention=None, weak_dash=None):
     """Offsets in `piece` where a chunk may end without cutting a quotation:
     every newline, and every sentence end (.!?) followed by whitespace, that
     lies outside a spoken span. Spans come from dialogue_spans - the same
@@ -603,11 +677,15 @@ def _safe_cut_points(piece, convention=None):
     means the same thing here as it does there. `convention` is the book's,
     detected once on the whole text: detect_convention wants five spans and
     a single paragraph rarely has them, so with none given a piece that holds
-    quote marks is read as paired quotes."""
+    quote marks is read as paired quotes. `weak_dash` is likewise the book's
+    whole-book `--` decision, for the same reason."""
     from dialogue_spans import spoken_spans, detect_convention
     convention = convention or detect_convention(piece) or (
         "paired_quotes" if re.search(r'["\u201c\u201d]', piece) else None)
-    spans = spoken_spans(piece, convention) if convention else []
+    # Raw pair bounds: a cut must not land in the whitespace just inside a
+    # delimiter either, even though that whitespace is not speakable (#2470).
+    spans = (spoken_spans(piece, convention, weak_dash, strip_edges=False)
+             if convention else [])
 
     points = set(m.start() for m in re.finditer(r"\n", piece))
     points.update(m.end() for m in re.finditer(r"[.!?][\"'\u201d\u2019)]*(?=\s)", piece))
@@ -622,7 +700,42 @@ def _safe_cut_points(piece, convention=None):
     return cuts
 
 
-def split_into_chunk_records(text, max_size=3000):
+_RELOCATION_RANKS = ("cmdr",)
+_RANK_AND_NAME = re.compile(
+    rf"\b(?:{'|'.join(_RELOCATION_RANKS)})\.(?=\s+([^\W\d_][\w'’‐‑-]*))", re.I)
+_RELOCATION_TAIL = r"[a-z]{3,}[.!?]"
+_RELOCATION_END = re.compile(_RELOCATION_TAIL + "$")
+# Preserve the planner's existing sentence-tail filter except for an explicit
+# stop after a configured rank. The whole-source quote and sentence gates still apply.
+_RANK_RELOCATION_END = re.compile(
+    rf"(?:{_RELOCATION_TAIL}|\b(?i:{'|'.join(_RELOCATION_RANKS)})\.[!?]+)$")
+
+
+def _get_relocation_sentence_ends(text, additional_abbreviations, *, rank_boundary_policy=None):
+    """Sentence ends outside paired speech, including pairs continued into another paragraph."""
+    from dialogue_spans import spoken_spans
+    from pass_quality import get_single_quoted_speech_spans
+    from qwen_align import split_sentences, is_scene_quote_policy
+
+    spans = spoken_spans(text, "paired_quotes", strip_edges=False)
+    single = get_single_quoted_speech_spans(text, mixed_siblings=is_scene_quote_policy(rank_boundary_policy))
+    spans.extend((start, end) for start, _, _, end in single)
+    spans.sort()
+    index = 0
+    ends = set()
+    for _, end in split_sentences(text, additional_abbreviations=additional_abbreviations,
+                                  rank_boundary_policy=rank_boundary_policy):
+        while index < len(spans) and spans[index][1] <= end:
+            index += 1
+        if index == len(spans) or end <= spans[index][0]:
+            ends.add(end)
+    return ends
+
+
+def split_into_chunk_records(text, max_size=3000, *, relocate_source_cuts=False, fits_relocated_chunk=None,
+                             legacy_spelling=False, fits_relocated_pair=None,
+                             fits_relocated_group=None, allow_split=True, verify_relocated_seams=True,
+                             protect_abbreviated_ranks=True, rank_boundary_policy="event_phrase"):
     """Split text with explicit oversized-paragraph continuation metadata.
 
     A paragraph longer than `max_size` is cut only at a newline or a sentence
@@ -632,10 +745,18 @@ def split_into_chunk_records(text, max_size=3000):
     same quotation in different chunks). When a stretch between safe cuts is
     itself longer than `max_size` the old space split applies and the record
     says so (`cut_inside_quote`)."""
-    from dialogue_spans import detect_convention
+    from dialogue_spans import (detect_convention,
+                                _weak_dash_dialogue_established)
+    from qwen_align import RANK_NAME_POLICIES, is_rank_name_join, is_scene_quote_policy
     max_size = get_valid_chunk_size(max_size)
     convention = detect_convention(text)
-    paragraphs = re.split(r'\n\s*\n', text)
+    # Asked once on the whole book: a paragraph cannot tell `--` dialogue from
+    # a `--` ToC row, and an em-dash book also detects `dash_lines`
+    # (#2447 gate 3 blocker 1). This is the one name for that question
+    # (#2447 gate 4 nit 2).
+    weak_dash = (convention == "dash_lines"
+                 and _weak_dash_dialogue_established(text))
+    paragraphs = re.split(r'\n\s*\n', text.strip())
     records = []
     current_chunk = ""
 
@@ -648,52 +769,227 @@ def split_into_chunk_records(text, max_size=3000):
                 record["cut_inside_quote"] = True
             records.append(record)
 
-    def split_long_piece(piece):
+    def get_rank_start(spans, offset):
+        previous = bisect_left(spans, (offset,)) - 1
+        if previous >= 0 and offset < spans[previous][1]:
+            return spans[previous][0]
+        return None
+
+    def split_long_piece(piece, protected, offset):
         pieces = []
-        remaining = piece.strip()
+        remaining = piece.lstrip()
+        offset += len(piece) - len(remaining)
+        remaining = remaining.rstrip()
         while len(remaining) > max_size:
             cut = remaining.rfind(" ", 0, max_size + 1)
             if cut <= 0:
                 cut = max_size
+            rank_start = get_rank_start(protected, offset + cut)
+            if rank_start is not None:
+                # Retreat to a word boundary before the title. If it starts
+                # this piece, the configured size cannot hold the name.
+                cut = rank_start - offset
+                while cut and not remaining[cut - 1].isspace():
+                    cut -= 1
+                if not cut:
+                    raise ValueError("The chunk size is too small to keep an abbreviated rank and name together.")
             pieces.append(remaining[:cut].strip())
-            remaining = remaining[cut:].strip()
+            tail = remaining[cut:].lstrip()
+            offset += len(remaining) - len(tail)
+            remaining = tail
         if remaining:
             pieces.append(remaining)
         return pieces
 
-    def split_paragraph(para):
+    relocation_ends = None
+
+    def split_paragraph(para, last_paragraph, paragraph_start):
         """-> [(piece, cut_inside_quote)] for an oversized paragraph."""
-        cuts = _safe_cut_points(para, convention)
-        units, last = [], 0
-        for cut in cuts:
-            units.append(para[last:cut]); last = cut
-        units.append(para[last:])
-        out = []
-        for unit in units:
+        nonlocal relocation_ends
+        cuts = _safe_cut_points(para, convention, weak_dash)
+        # Preserve a rejected rank/name seam through sentence packing and
+        # through the bounded whitespace fallback for an overlong sentence.
+        protected = []
+        if relocate_source_cuts and verify_relocated_seams and rank_boundary_policy in RANK_NAME_POLICIES:
+            for match in _RANK_AND_NAME.finditer(para):
+                if is_rank_name_join(para, match.end() - 1, _RELOCATION_RANKS, rank_boundary_policy):
+                    start = match.start()
+                    if protected and protected[-1][1] > start:
+                        start = protected.pop()[0]
+                    protected.append((start, match.end(1)))
+            if protected:
+                cuts = [offset for offset in cuts if get_rank_start(protected, offset) is None]
+        out: list[tuple[str, bool, int]] = []
+        start = 0
+        for end in [*cuts, len(para)]:
+            unit_start, start = start, end
+            unit = para[unit_start:end]
             if not unit.strip():
                 continue
             if len(unit.strip()) > max_size:
-                for piece in split_long_piece(unit):
-                    out.append([piece, True])
+                for piece in split_long_piece(unit, protected, unit_start):
+                    out.append((piece, True, unit_start))
                 continue
             if out and len(out[-1][0]) + len(unit) <= max_size:
-                out[-1][0] += unit                  # a flagged piece keeps its flag
+                previous, flagged, offset = out[-1]
+                out[-1] = (previous + unit, flagged, offset)
             else:
-                out.append([unit, False])
-        return [(piece.strip(), flagged) for piece, flagged in out if piece.strip()]
+                out.append((unit, False, unit_start))
+        if relocate_source_cuts:
+            from pass_quality import (DOTTED_TITLE_PREFIXES, SEAM_PUNCTUATION,
+                                      get_risky_destination_cut, is_attested_destination_cut)
+            from qwen_align import split_sentences
+            # Replay each sealed plan's own seam punctuation; older plans used periods only.
+            punctuation = "." if legacy_spelling else {
+                "clause_v1": ".,;", "clause": ".,;:!?", "rank_name": ".,;:!?—…",
+                "progressive": SEAM_PUNCTUATION, "grounded": SEAM_PUNCTUATION,
+                "conferred": SEAM_PUNCTUATION, "recipient": SEAM_PUNCTUATION,
+                "goal": SEAM_PUNCTUATION, "attachment": SEAM_PUNCTUATION,
+                "fronted_person": SEAM_PUNCTUATION, "directional": SEAM_PUNCTUATION,
+                "headed_dative": SEAM_PUNCTUATION,
+                "compound_dative": SEAM_PUNCTUATION, "possessive_dative": SEAM_PUNCTUATION,
+                "sculptural_relief": SEAM_PUNCTUATION, "relief_complement": SEAM_PUNCTUATION,
+                "attached_artwork": SEAM_PUNCTUATION, "spatial_recipient": SEAM_PUNCTUATION,
+                "role_clause": SEAM_PUNCTUATION, "placement": SEAM_PUNCTUATION,
+                "complete_placement": SEAM_PUNCTUATION, "timed_placement": SEAM_PUNCTUATION,
+                "temporal_head": SEAM_PUNCTUATION, "event_phrase": SEAM_PUNCTUATION}.get(rank_boundary_policy, ".")
+            risky_cut = partial(get_risky_destination_cut, punctuation=punctuation)
+            attested_cut = partial(is_attested_destination_cut, punctuation=punctuation,
+                                   mixed_siblings=is_scene_quote_policy(rank_boundary_policy))
+            # The two unflagged pieces still carry their original whitespace.
+            # Keep every chunk outside the relocated pair intact.
+            def prior_text(index):
+                if index < len(records):
+                    return records[index]["text"]
+                return out[index - len(records)][0].strip()
 
-    for para in paragraphs:
+            def fits_replacement(pieces, index, last_pair):
+                stripped = tuple(piece.strip() for piece in pieces)
+                if verify_relocated_seams:
+                    if previous and attested_cut(previous, stripped[0]) != preceding_attested:
+                        return False
+                    if following and attested_cut(stripped[-1], following) != following_attested:
+                        return False
+                    if risky_cut(stripped[0], stripped[1]):
+                        return False
+                if fits_relocated_chunk is not None and not all(
+                        fits_relocated_chunk(piece) for piece in stripped):
+                    return False
+                if fits_relocated_group is not None:
+                    return fits_relocated_group(stripped, index, prior_text, last_pair)
+                if fits_relocated_pair is not None and len(stripped) == 2:
+                    return fits_relocated_pair(stripped[0], stripped[1], index, prior_text, last_pair)
+                return True
+
+            end_pattern = (_RANK_RELOCATION_END if verify_relocated_seams and protect_abbreviated_ranks
+                           and rank_boundary_policy is not None else _RELOCATION_END)
+            safe_offsets = None
+            i = 0
+            while i < len(out) - 1:
+                left, flagged, start = out[i]
+                right, next_flagged, right_start = out[i + 1]
+                cut = (None if flagged or next_flagged
+                       or para[start:right_start + len(right)] != left + right
+                       else risky_cut(left, right.lstrip(), legacy_spelling=legacy_spelling))
+                if (cut and rank_boundary_policy in RANK_NAME_POLICIES
+                        and not get_risky_destination_cut(left, right.lstrip(), punctuation=".,;:!?")
+                        and not attested_cut(left, right.lstrip(), evidence=lambda: para[:right_start])):
+                    cut = None
+                if not cut:
+                    i += 1
+                    continue
+                if safe_offsets is None:
+                    if verify_relocated_seams:
+                        if relocation_ends is None:
+                            relocation_ends = _get_relocation_sentence_ends(
+                                text, _RELOCATION_RANKS if protect_abbreviated_ranks else (),
+                                rank_boundary_policy=rank_boundary_policy)
+                        ordered_offsets = [offset for offset in cuts if paragraph_start + offset in relocation_ends]
+                    else:
+                        ordered_offsets = cuts
+                    safe_offsets = set(ordered_offsets)
+                if verify_relocated_seams:
+                    # Replacing a neighbor can remove the badge or name that
+                    # made an unchanged seam refuse. Preserve both verdicts.
+                    previous = out[i - 1][0].strip() if i else None
+                    following = out[i + 2][0].strip() if i + 2 < len(out) else None
+                    preceding_attested = previous and attested_cut(previous, left.strip())
+                    following_attested = following and attested_cut(right.strip(), following)
+                opener = re.match(r"\s*\S+", right)
+                opener_end = opener.end() if opener else len(right)
+                last_pair = last_paragraph and i + 2 == len(out)
+                step = 1
+                for _, end in reversed(split_sentences(left)[:-1]):
+                    rest = left[end:]
+                    if not allow_split and len((rest + right).strip()) > max_size:
+                        break
+                    if allow_split and len((rest + right[:opener_end]).strip()) > max_size:
+                        break
+                    # Avoid quote closers (a reporting clause can follow), title
+                    # abbreviations, and cuts inside dialogue from the book convention.
+                    if not (start + end in safe_offsets and end_pattern.search(left, 0, end)
+                            and rest.lstrip()[:1].isupper()):
+                        continue
+                    if len((rest + right).strip()) <= max_size:
+                        if fits_replacement((left[:end], rest + right), len(records) + i, last_pair):
+                            out[i] = (left[:end], False, start)
+                            out[i + 1] = (rest + right, False, start + end)
+                            break
+                        continue
+                    if not allow_split:
+                        break
+                    # When moving the sentence into `right` exceeds max_size, split
+                    # `rest + right` at the latest safe sentence cut strictly past
+                    # the opening word so every resulting chunk stays <= max_size.
+                    first = bisect_left(ordered_offsets, right_start + opener_end)
+                    stop = bisect_left(ordered_offsets, right_start + len(right), lo=first)
+                    moved = False
+                    for pos in range(stop - 1, first - 1, -1):
+                        right_end = ordered_offsets[pos] - right_start
+                        middle, tail = rest + right[:right_end], right[right_end:]
+                        middle_text, tail_text = middle.strip(), tail.strip()
+                        if (not middle_text or not tail_text
+                                or len(middle_text) > max_size or len(tail_text) > max_size):
+                            continue
+                        if right_end == opener_end:
+                            if cut[1].lower() in DOTTED_TITLE_PREFIXES | {"rev"}:
+                                continue
+                        elif not end_pattern.search(right, 0, right_end):
+                            continue
+                        if not (tail_text[:1].isupper() or tail_text.startswith(('“', '"', '‘', "'", '«'))):
+                            continue
+                        if risky_cut(middle, tail_text, legacy_spelling=legacy_spelling):
+                            continue
+                        if not fits_replacement((left[:end], middle, tail), len(records) + i, last_pair):
+                            continue
+                        out[i:i + 2] = [
+                            (left[:end], False, start),
+                            (middle, False, start + end),
+                            (tail, False, right_start + right_end),
+                        ]
+                        step = 2
+                        moved = True
+                        break
+                    if moved:
+                        break
+                i += step
+        return [(piece.strip(), flagged) for piece, flagged, _ in out if piece.strip()]
+
+    paragraph_end = 0
+    for paragraph_index, para in enumerate(paragraphs):
         para = para.strip()
         if not para:
             continue
 
+        paragraph_start = text.index(para, paragraph_end)
+        paragraph_end = paragraph_start + len(para)
         if len(current_chunk) + len(para) + 2 > max_size:
             if current_chunk:
                 emit(current_chunk)
                 current_chunk = ""
 
             if len(para) > max_size:
-                paragraph_pieces = split_paragraph(para)
+                paragraph_pieces = split_paragraph(para, paragraph_index + 1 == len(paragraphs), paragraph_start)
                 for index, (piece, flagged) in enumerate(paragraph_pieces):
                     emit(piece, continues_from=index > 0,
                          continues_to=index + 1 < len(paragraph_pieces),
@@ -727,20 +1023,20 @@ class LLMGenParams:
     top_k=20) and always constructs this explicitly, so don't rely on these
     defaults for review — pass review's values in.
     """
-    system_prompt: str = None
-    user_prompt_template: str = None
+    system_prompt: str | None = None
+    user_prompt_template: str | None = None
     max_tokens: int = 4096
     temperature: float = 0.6
     top_p: float = 0.8
-    top_k: int = None
-    min_p: float = None
+    top_k: int | None = None
+    min_p: float | None = None
     presence_penalty: float = 0.0
-    banned_tokens: list = None
-    context_length: int = None
+    banned_tokens: list | None = None
+    context_length: int | None = None
     hard_max_tokens: int = 16384
-    segment_temperature: float = None
-    attribute_temperature: float = None
-    instruct_temperature: float = None
+    segment_temperature: float | None = None
+    attribute_temperature: float | None = None
+    instruct_temperature: float | None = None
     segment_output_ratio: float = 3.0
     # pass-1 mode (three_pass_generate.SEGMENTATION_MODES); the single-pass
     # path never pre-segments, so "llm" here
@@ -752,32 +1048,32 @@ class LLMGenParams:
     # seen, a reasoning model's allowance is unknown, so Pass 2/3 requests stay
     # at the full max_tokens (three_pass_generate.resolve_index_output_ceiling).
     observed_calls: int = 0
-    reasoning_effort: str = None
+    reasoning_effort: str | None = None
     # LM Studio honours seed: same seed twice is identical, a different seed
     # differs, no seed varies. That is what lets sampled voting stay
     # reproducible instead of trading determinism for accuracy.
-    seed: int = None
+    seed: int | None = None
     # Kept at the end so legacy positional constructors retain their meaning.
-    attribute_system_prompt: str = None
+    attribute_system_prompt: str | None = None
     # Wire format the model is asked to emit: "json" (shipped) or "lines".
     # See response_codecs; the compact form drops ~25% of output tokens on real
     # scripts, all of it wrapper around prose the quality gate measures anyway.
     output_format: str = "json"
-    provider_extra_body: dict = None
+    provider_extra_body: dict | None = None
     # "auto" sends response_schema (when a pass sets one) as a request-level
     # JSON schema and falls back for the run if the server rejects it; "off"
     # never sends it. response_schema is set per pass, not from config.
     structured_output: str = "auto"
-    response_schema: dict = None
-    api_retry_limit: int = None
+    response_schema: dict | None = None
+    api_retry_limit: int | None = None
     retry_initial_delay_seconds: float = 0
     retry_multiplier: float = 2
     retry_max_delay_seconds: float = 30
     retry_jitter: float = 0
-    segment_system_prompt: str = None
-    segment_user_prompt_template: str = None
-    instruct_system_prompt: str = None
-    instruct_user_prompt_template: str = None
+    segment_system_prompt: str | None = None
+    segment_user_prompt_template: str | None = None
+    instruct_system_prompt: str | None = None
+    instruct_user_prompt_template: str | None = None
     # What to do when the API retry budget runs out on a RETRYABLE error (rate
     # limit, 5xx, timeout): "fail" gives the chunk up as today; "pause" freezes
     # the run in place so an operator can fix the provider and press Resume,
@@ -797,26 +1093,26 @@ class LLMGenParams:
     unquoted_must_be_narrator: bool = True
     request_admission: object = field(default=None, repr=False, compare=False)
     # Appended to preserve positional constructors from older releases.
-    max_input_tokens: int = None
+    max_input_tokens: int | None = None
     # Preserve task policy independently of a serving profile override.
-    task_max_tokens: int = None
-    task_hard_max_tokens: int = None
+    task_max_tokens: int | None = None
+    task_hard_max_tokens: int | None = None
     # A request-specific safety ceiling survives serving-profile switches.
-    request_output_ceiling: int = None
+    request_output_ceiling: int | None = None
     # Explicit literal annotation policy; default speech transformations unchanged.
     literal_source_preserving: bool = False
     # Initial window allowance; truncation retries retain the task hard ceiling.
-    request_initial_max_tokens: int = None
+    request_initial_max_tokens: int | None = None
     # Experimental review transport; full-text boundary editing remains default.
     review_labels_only: bool = False
     # Pure resolver(params, profile_bound=False), refreshed after profile changes.
     request_params_resolver: object = field(default=None, repr=False, compare=False)
-    reasoning_reservation: dict = field(default=None, repr=False, compare=False)
+    reasoning_reservation: dict | None = field(default=None, repr=False, compare=False)
     # Pass 2's user template from a default-shaped attribution preset. Its own
     # field because user_prompt_template is the Pass 1/3 fallback, and a
     # {roster}/{batch} template there crashed Pass 1 with KeyError 'roster'.
     # compare=False: review receipts compare params, and review never sets it.
-    attribute_user_prompt_template: str = field(default=None, compare=False)
+    attribute_user_prompt_template: str | None = field(default=None, compare=False)
     # Shared live run-capability state, like schema_rejected_by; replace()
     # callers intentionally see the same endpoint-specific negotiation result.
     ordered_schema_rejected_by: set = field(default_factory=set, repr=False,
@@ -826,10 +1122,18 @@ class LLMGenParams:
     delivery_direction: str = "off"
     # Appended so all legacy positional constructors retain their meaning.
     cast_aliases: bool = False
-    cast_alias_groups: list = None
+    cast_alias_groups: list | None = None
     # Experimental compact request instructions, separate from ordinary Pass 1.
-    compact_system_prompt: str = None
-    compact_user_prompt_template: str = None
+    compact_system_prompt: str | None = None
+    compact_user_prompt_template: str | None = None
+    # Derived from the issuing plan on replay. compare=False: review receipts
+    # compare params, and review never sets it (#2625).
+    auto_quote_roles: bool | Literal["mixed_v1", "grounded_v1", "attached_v1", "governing_v1", "clause_v1", "reading_v1", "bound_v1", "reader_event_v1", "adjacent_v1"] = field(default=True, compare=False)
+    # The book's whole-bracket paragraph choice (bracket_roles.get_bracket_roles),
+    # None at the default. compare=False: review receipts compare params, and
+    # review never sets it (#2808).
+    bracket_roles: dict | None = field(default=None, compare=False)
+    model_system: bool = field(default=False, compare=False)
 
 
 
@@ -961,6 +1265,8 @@ def create_completion(client, response_format, schema_rejected_by=None,
         try:
             return client.chat.completions.create(response_format=response_format, **kwargs)
         except Exception as error:  # noqa: BLE001 - classified below
+            if get_reasoning_effort_error(error):
+                raise
             if portable_response_format and is_ordered_schema_rejection(error):
                 if ordered_schema_rejected_by is not None:
                     ordered_schema_rejected_by.add(endpoint)
@@ -989,6 +1295,38 @@ def build_extra_body(params):
         "seed": params.seed,
     }.items() if v is not None}
     return merge_provider_extra_body(params.provider_extra_body, request_extra_body)
+
+
+def get_effective_request_temperature(params, model_name, client, extra_body, *,
+                                      run_profile_index=None):
+    """Return the planned provider's numeric temperature or a safe log label.
+
+    The value is the one the SDK puts on the wire. A typed argument wins over
+    a profile default, including a copy of that default in extra_body.
+    Other request body values overlay typed arguments, and the reasoning
+    adapter may remove sampling entirely. Labels ("omitted",
+    "null", "invalid", "manual") keep diagnostics from claiming a numeric
+    temperature that was not sent.
+    """
+    sampling = get_completion_sampling_options(client, {
+        "model": model_name,
+        "temperature": params.temperature,
+        "top_p": params.top_p,
+        "presence_penalty": params.presence_penalty,
+        "extra_body": extra_body,
+    }, run_profile_index=run_profile_index)
+    if sampling is None:
+        return "manual"
+    # The SDK overlays explicit extra_body onto its typed JSON body.
+    extra_sampling = sampling.get("extra_body") or {}
+    if "temperature" not in sampling and "temperature" not in extra_sampling:
+        return "omitted"
+    temperature = extra_sampling.get("temperature", sampling.get("temperature"))
+    if type(temperature) is int or type(temperature) is float and math.isfinite(temperature):
+        return temperature
+    if temperature is None:
+        return "null"
+    return "invalid"
 
 
 def is_overlong_index_response(quality):
@@ -1068,20 +1406,23 @@ def _is_near_miss_recall(metrics):
     return recall is not None and recall >= NEAR_MISS_RECALL_THRESHOLD
 
 
-def _describe_missing_spans(spans):
+def _describe_missing_spans(spans, for_log=False):
     """Render chunk_quality.py's missing_source_spans as a plain-English
     clause quoting where the dropped source content begins, so the retry
     message points at specific text instead of only a coverage percentage.
-    Returns "" when there are no spans (message unchanged from before)."""
-    clauses = [f'the passage beginning "{span["preview"]} ..." '
-               f'(about {span["token_count"]} {span.get("unit", "words")})'
+    Returns "" when there are no spans (message unchanged from before).
+    The task log (`for_log`) names each span by its position, not its words."""
+    clauses = [(f'the passage at {"character" if span.get("unit") == "characters" else "word"} '
+                f'{span.get("start_token")} '
+                if for_log else f'the passage beginning "{span["preview"]} ..." ')
+               + f'(about {span["token_count"]} {span.get("unit", "words")})'
                for span in spans or [] if span.get("preview")]
     if not clauses:
         return ""
     return " The missing content includes " + "; ".join(clauses) + "."
 
 
-def _build_retry_feedback_message(quality):
+def _build_retry_feedback_message(quality, for_log=False):
     """Plain-English retry instruction instead of a raw JSON findings dump -
     the model has to act on this, not parse it. Diagnosed from a real
     production incident (2026-07-19): fresh single attempts against a known
@@ -1095,6 +1436,10 @@ def _build_retry_feedback_message(quality):
     types outside the dominant incomplete-output cluster, and to the
     original JSON dump only if no messages exist at all (never worse than
     before this change).
+
+    `for_log` renders the same message for the task log, which users post
+    (#2744): source text is named by position or fingerprint, never quoted.
+    The retry prompt itself is unchanged.
     """
     findings = quality.get("findings", [])
     truncation_codes = {"low_source_token_recall", "low_ordered_trigram_recall",
@@ -1104,7 +1449,7 @@ def _build_retry_feedback_message(quality):
         metrics = quality.get("metrics", {})
         recall = metrics.get("source_token_recall")
         coverage = f"about {recall * 100:.0f}%" if recall is not None else "too little"
-        spans_hint = _describe_missing_spans(quality.get("missing_source_spans"))
+        spans_hint = _describe_missing_spans(quality.get("missing_source_spans"), for_log)
         if _is_near_miss_recall(metrics):
             return (f"Your previous response was close but only covered {coverage} "
                     "of the source text, missing some content or phrasing precisely. "
@@ -1116,12 +1461,14 @@ def _build_retry_feedback_message(quality):
                 "and do not summarize any part of it." + spans_hint)
     if "missing_source_run" in codes:
         return ("Your previous response left out part of the source text."
-                + _describe_missing_spans(quality.get("missing_source_spans"))
+                + _describe_missing_spans(quality.get("missing_source_spans"), for_log)
                 + " Convert every sentence of the chunk, in order, keeping the author's "
                   "wording - do not drop or summarize any part of it.")
-    formatted = format_validation_findings(findings)
+    formatted = format_validation_findings(findings, quote_source=not for_log)
     if formatted:
         return formatted
+    if for_log:
+        return "findings: " + ", ".join(str(finding.get("code")) for finding in findings)
     return json.dumps(findings, ensure_ascii=False)
 
 
@@ -1230,18 +1577,17 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
     if codec is None:
         from response_codecs import get_codec
         codec = get_codec("json")
+    from llm_request_budget import (get_reasoning_token_count, get_suspect_prompt_tokens,
+                                    get_suspect_prompt_tokens_message, get_usage_count)
     resume_state = _resume_state or {}
+    if resume_state.get("run_profile_index") != run_profile_index:
+        resume_state = {}
     retry_feedback = resume_state.get("retry_feedback")
     requested_max = resume_state.get("requested_max", params.max_tokens)
     consecutive_severe = resume_state.get("consecutive_severe", 0)
     response_fingerprints = dict(resume_state.get("response_fingerprints", {}))
     attempt_offset = resume_state.get("attempt_offset", 0)
-    # Prompts already sent on this batch. At temperature 0 the model is
-    # deterministic, so re-sending a prompt it has already rejected must
-    # produce the same rejected answer - the retry cannot succeed and only
-    # costs wall time. Observed on owarimonogatari3's pass-2: attempts 3 and 4
-    # sent the same 764-token prompt and got the same 325-token completion,
-    # then the batch was failed anyway. Rule 10: decide the policy once.
+    # Completed zero-temperature requests on this invocation's profile.
     attempted_prompts = set(resume_state.get("attempted_prompts", ()))
     # Persists across attempts: a reasoning model gets exactly one larger
     # budget before the batch is failed (Rule 10 - one retry policy).
@@ -1254,6 +1600,7 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
         state = None
         if preserve_retry_state:
             state = {
+                "run_profile_index": run_profile_index,
                 "retry_feedback": retry_feedback,
                 "requested_max": requested_max,
                 "consecutive_severe": consecutive_severe,
@@ -1270,11 +1617,85 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
             retry_decider=retry_decider, near_miss_sink=near_miss_sink, codec=codec,
             _resume_state=state, _schema_rejected_by=schema_rejected_by)
 
+    def _serving_profile_changed():
+        return (run_profile_index is not None
+                and run_profile_index != client.get_active_profile_index())
+
+    def _stop_identical_retry():
+        print(f"  {label}: identical prompt and budget already "
+              f"rejected at temperature 0; further retries cannot "
+              f"differ", flush=True)
+
+    base_messages = [
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": user_prompt}
+    ]
+
+    def _attempt_prompt(feedback):
+        """The user prompt the next attempt would send, feedback included."""
+        prompt = user_prompt
+        if feedback:
+            prompt += ("\n\nYour previous response was rejected by deterministic "
+                       "quality checks. Return the complete result in the required output format. "
+                       f"Failures: {feedback}")
+        return prompt
+
+    def _prepare_attempt(feedback, max_tokens):
+        """The prompt, messages, completion budget and temperature-0 guard key.
+
+        The prompt is derived HERE from `feedback`, so the messages, the guard
+        key and the prompt a caller logs cannot disagree about what was sent
+        (Rule 15). One function so the loop and the pre-retry check cannot
+        disagree about what "the same request" means either: the key is the
+        prompt AND the completion budget, because a truncated response raises
+        requested_max for the retry and that retry is a different request even
+        though its prompt is byte-identical.
+        """
+        prompt = _attempt_prompt(feedback)
+        prepared = base_messages if not feedback else [
+            base_messages[0], {"role": "user", "content": prompt}
+        ]
+        effective = get_effective_max_tokens(
+            max_tokens, params.context_length, prepared,
+            params.hard_max_tokens, scale_to_context=False,
+            max_input_tokens=params.max_input_tokens)
+        return prompt, prepared, effective, (run_profile_index, prompt, effective)
+
+    def _identical_retry_would_be_blocked(effective_temperature):
+        """True when the retry the loop would send now was already rejected.
+
+        Re-sending is useless only when the request the provider receives is a
+        deterministic repeat: the exact (prompt, budget) pair the next attempt
+        would carry on this profile is already in attempted_prompts and the
+        planned request sends temperature 0. Feedback can change the prompt,
+        and truncation can raise the budget. Either creates a different
+        request. Use the same key as the guard at the top of the loop.
+        """
+        _prompt, _messages, _effective, key = _prepare_attempt(
+            retry_feedback, requested_max)
+        return effective_temperature == 0 and key in attempted_prompts
+
     attempt = resume_state.get("quality_attempt", 0) - 1
     advance_quality = True
     api_failures = 0
     request_attempt = 0
+    retry_blocked = False
+
+    def _may_retry():
+        """Whether this reply may still spend a retry request.
+
+        False when the loop's own budget is spent, and also when the
+        missing-payload branch stopped the retry because the deterministic
+        repeat guard would block the identical request one iteration later.
+        The reply is still parsed, transformed and quality-gated - and the
+        last-attempt salvage still runs - but no second identical request is
+        sent, and the log does not pretend this attempt was a retry.
+        """
+        return attempt < max_retries and not retry_blocked
+
     while True:
+        if _serving_profile_changed():
+            return _retry_same_request()
         if advance_quality:
             attempt += 1
             api_failures = 0
@@ -1288,40 +1709,33 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
         # The budget this attempt was sent with, before any truncation bump.
         attempt_requested_max = requested_max
         attempt_record = None
+        provider_response_received = False
+        prompt_tokens = completion_tokens = None
         effective_max = None
         request_id = None
+        attempt_prompt = None
+        effective_temperature = "unprepared"
         try:
-            base_messages = [
-                {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": user_prompt}
-            ]
-            attempt_prompt = user_prompt
-            if retry_feedback:
-                attempt_prompt += ("\n\nYour previous response was rejected by deterministic "
-                                   "quality checks. Return the complete result in the required output format. "
-                                   f"Failures: {retry_feedback}")
-            messages = base_messages if not retry_feedback else [
-                base_messages[0], {"role": "user", "content": attempt_prompt}
-            ]
-            effective_max = get_effective_max_tokens(
-                requested_max, params.context_length, messages,
-                params.hard_max_tokens, scale_to_context=False,
-                max_input_tokens=params.max_input_tokens)
-            # Only when the sampler is deterministic. Above 0 a repeated prompt
-            # is a legitimate second sample and must still be sent. The key is
-            # the prompt AND the completion budget: a truncated response raises
-            # requested_max for the retry, and that retry is a different
-            # request even though its prompt is byte-identical. Keyed on the
-            # prompt alone, this guard cancelled every budget escalation at
-            # temperature 0 - measured 2026-09-12 on Muse at batch 25, where
-            # 70% of windows hit max_tokens and none was ever re-sent larger.
-            attempt_key = (attempt_prompt, effective_max)
-            if not params.temperature:
-                if attempt_key in attempted_prompts:
-                    print(f"  {label}: identical prompt and budget already "
-                          f"rejected at temperature 0; further retries cannot "
-                          f"differ", flush=True)
-                    break
+            attempt_prompt, messages, effective_max, attempt_key = _prepare_attempt(
+                retry_feedback, requested_max)
+            extra_body = build_extra_body(params)
+            effective_temperature = get_effective_request_temperature(
+                params, model_name, client, extra_body,
+                run_profile_index=run_profile_index)
+            # Only when the provider actually receives a zero temperature. The
+            # manual transport and reasoning profiles that strip the sampling
+            # controls are not deterministic, so their repeats must still go
+            # out. The key is the prompt AND the completion budget: a truncated
+            # response raises requested_max for the retry, and that retry is a
+            # different request even though its prompt is byte-identical.
+            # Keyed on the prompt alone, this guard cancelled every budget
+            # escalation at temperature 0 - measured 2026-09-12 on Muse at
+            # batch 25, where 70% of windows hit max_tokens and none was ever
+            # re-sent larger.
+            if (effective_temperature == 0 and attempt_key in attempted_prompts
+                    and not _serving_profile_changed()):
+                _stop_identical_retry()
+                break
             # Close the prepared request block before provider work, so a
             # timeout or terminated worker does not erase what was asked.
             # Do not hold the log lock across inference or retry/fallback.
@@ -1332,7 +1746,6 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
             portable_response_format = get_response_format(params, client, portable=True)
             if portable_response_format == response_format:
                 portable_response_format = None
-            extra_body = build_extra_body(params)
             try:
                 log_path = get_response_log_path(log_name)
                 os.makedirs(os.path.dirname(log_path), exist_ok=True)
@@ -1347,7 +1760,7 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
                     with open(request_log_path, "a", encoding="utf-8") as rf:
                         rf.write(f"\n{'='*80}\n")
                         rf.write(f"{label} | attempt {attempt_number} | request={request_id} | "
-                                 f"model={model_name} | temperature={params.temperature} | "
+                                 f"model={model_name} | temperature={effective_temperature} | "
                                  f"max_tokens={effective_max} | scope=prepared_logical_attempt\n")
                         rf.write('REQUEST_METADATA_JSON: ' + metadata_json + '\n')
                         for message in messages:
@@ -1371,6 +1784,10 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
                 max_tokens=effective_max,
                 extra_body=extra_body
             )
+            provider_response_received = True
+            usage = getattr(response, "usage", None)
+            prompt_tokens = get_usage_count(usage, "prompt_tokens")
+            completion_tokens = get_usage_count(usage, "completion_tokens")
             # Some OpenAI-compatible providers return a successful HTTP
             # response with no choices (or a JSON null response) during a
             # transient outage. Raise a clear provider error so the existing
@@ -1386,9 +1803,9 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
             # a generic api_error - so the one-escalation-then-overflow policy
             # never ran on the exact responses it exists for.
             text = (choice.message.content or "").strip()
-            if not params.temperature:
-                # Only a real response proves this deterministic prompt cannot
-                # differ. Connection/API failures must retain their retry budget.
+            if effective_temperature == 0:
+                # Successful dispatch used the planned profile. A switch
+                # during the call cannot assign this response to the secondary.
                 attempted_prompts.add(attempt_key)
 
             response_fingerprint = hashlib.sha256(
@@ -1397,17 +1814,16 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
                 response_fingerprints.get(response_fingerprint, 0) + 1)
             repeat_count = response_fingerprints[response_fingerprint]
             finish_reason = choice.finish_reason
-            usage = getattr(response, 'usage', None)
+            suspect_prompt_tokens = get_suspect_prompt_tokens(messages, usage)
             # Reasoning models bill thinking tokens to completion_tokens but
             # return them in message.reasoning_content, so they are invisible
             # to any budget sized on the visible response.
-            usage_details = getattr(usage, "completion_tokens_details", None)
-            reasoning_tokens = getattr(usage_details, "reasoning_tokens", None)
+            reasoning_tokens = get_reasoning_token_count(usage)
             reasoning_tokens_source = 'provider' if reasoning_tokens is not None else 'unreported'
             # llama.cpp returns the trace in message.reasoning_content but
             # reports no reasoning_tokens in usage, so the allowance never
             # grew and a short chunk's ceiling (512) was spent entirely on
-            # thinking: Re:Zero vol. 3 failed pass 1 that way on 2026-09-15
+            # thinking: local_title_001 vol. 3 failed pass 1 that way on 2026-09-15
             # under Muse reasoning low. Estimate from the trace when the
             # server does not count it.
             if reasoning_tokens is None:
@@ -1439,7 +1855,11 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
                         lf.write(f"\n{'='*80}\n")
                         lf.write(f"{label} | attempt {attempt_number} | finish_reason={finish_reason} | request={request_id}\n")
                         if usage:
-                            lf.write(f"tokens: prompt={getattr(usage, 'prompt_tokens', '?')} completion={getattr(usage, 'completion_tokens', '?')}\n")
+                            lf.write(f"tokens: prompt={prompt_tokens if prompt_tokens is not None else '?'} "
+                                     f"completion={completion_tokens if completion_tokens is not None else '?'}\n")
+                        if suspect_prompt_tokens:
+                            lf.write(f"prompt_tokens_suspect: reported={suspect_prompt_tokens['prompt_tokens_reported']} "
+                                     f"estimate={suspect_prompt_tokens['prompt_tokens_estimate']}\n")
                         lf.write('RESPONSE_METADATA_JSON: ' + metadata_json + '\n')
                         lf.write(f"{'─'*80}\n")
                         lf.write(text)
@@ -1451,8 +1871,11 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
 
             print(f"  finish_reason={finish_reason}", end="")
             if usage:
-                print(f" | tokens: prompt={getattr(usage, 'prompt_tokens', '?')} completion={getattr(usage, 'completion_tokens', '?')}", end="")
+                print(f" | tokens: prompt={prompt_tokens if prompt_tokens is not None else '?'} "
+                      f"completion={completion_tokens if completion_tokens is not None else '?'}", end="")
             print(f" | took {time.time() - t0:.1f}s")
+            if suspect_prompt_tokens:
+                print(f"  {get_suspect_prompt_tokens_message(suspect_prompt_tokens)}", flush=True)
             if attempt_observer:
                 attempt_record = {
                     "attempt": attempt_number,
@@ -1462,8 +1885,12 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
                     "finish_reason": finish_reason,
                     "requested_max_tokens": requested_max,
                     "effective_max_tokens": effective_max,
-                    "prompt_tokens": getattr(usage, "prompt_tokens", None) if usage else None,
-                    "completion_tokens": getattr(usage, "completion_tokens", None) if usage else None,
+                    "effective_temperature": effective_temperature,
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    **({"prompt_tokens_suspect": True,
+                        "prompt_tokens_estimate": suspect_prompt_tokens["prompt_tokens_estimate"]}
+                       if suspect_prompt_tokens else {}),
                     "reasoning_tokens": reasoning_tokens,
                     "reasoning_tokens_source": reasoning_tokens_source,
                     "error": None,
@@ -1517,6 +1944,7 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
                 error_details = {"category": category, "status_code": None, "retryable": False}
             else:
                 error_details = classify_llm_error(e)
+            diagnostic = error_details.get("error", e)
             api_retry_limit = (params.api_retry_limit if params.api_retry_limit is not None
                                else max_retries)
             can_retry = error_details["retryable"] and api_failures < api_retry_limit
@@ -1527,36 +1955,50 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
                 jitter=params.retry_jitter)
                 if can_retry else None)
             if attempt_observer:
+                # A reply can report usage even when it has no usable choices.
+                # If it was already observed above, do not record its usage twice.
+                unrecorded_reply = provider_response_received and attempt_record is None
                 attempt_observer({"attempt": attempt_number,
                                   "request_id": request_id,
                                   "elapsed_seconds": round(time.time() - t0, 3),
                                   "finish_reason": None, "requested_max_tokens": requested_max,
-                                  "effective_max_tokens": None, "prompt_tokens": None,
-                                  "completion_tokens": None,
+                                  "effective_max_tokens": None,
+                                  "prompt_tokens": prompt_tokens if unrecorded_reply else None,
+                                  "effective_temperature": effective_temperature,
+                                  "completion_tokens": completion_tokens if unrecorded_reply else None,
+                                  **({"provider_response_received": True} if unrecorded_reply else {}),
                                   **({"reasoning_reservation": dict(params.reasoning_reservation)}
                                      if getattr(params, "reasoning_reservation", None) is not None else {}),
-                                  "error": f"{type(e).__name__}: {e}",
+                                  "error": f"{type(e).__name__}: {diagnostic}",
+                                  **{key: error_details[key] for key in ("message_key", "message_values")
+                                     if key in error_details},
                                   "error_category": error_details["category"],
                                   "http_status": error_details["status_code"],
                                   "retryable": error_details["retryable"],
                                   "next_retry_seconds": retry_delay,
+                                  # Diagnostic snapshot of the attempt. A
+                                  # numeric temperature reflects the prepared
+                                  # request. Labels are diagnostic only, and
+                                  # "unprepared" means planning did not finish.
                                   "request": {
                                       "model": model_name,
                                       "system_prompt": sys_prompt,
-                                      "user_prompt": attempt_prompt,
-                                      "temperature": params.temperature,
+                                      "user_prompt": (attempt_prompt
+                                                      if attempt_prompt is not None
+                                                      else _attempt_prompt(retry_feedback)),
+                                      "temperature": effective_temperature,
                                       "top_p": params.top_p,
                                       "presence_penalty": params.presence_penalty,
                                       "max_tokens": effective_max,
+                                      "extra_body_scope": "configured_before_provider_adaptation",
                                       "extra_body": redact_recovery_value(build_extra_body(params)),
                                   },
                                   "outcome": "api_error",
                                   "failure_codes": (["api_error"] if error_details["category"] == "api_error"
                                                     else ["api_error", error_details["category"]])})
             print(f"Error calling LLM API (attempt {attempt_number}) after {time.time() - t0:.1f}s "
-                  f"[{error_details['category']}]: {e}")
-            if (run_profile_index is not None
-                    and run_profile_index != client.get_active_profile_index()):
+                  f"[{error_details['category']}]: {diagnostic}")
+            if _serving_profile_changed():
                 return _retry_same_request()
             if can_retry:
                 advance_quality = False
@@ -1594,7 +2036,8 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
                 attempt_record["failure_codes"] = ["adjacent_array_overlap"]
             retry_feedback = f"adjacent_array_overlap: {exc}"
             print(f"Warning: {label} repeats text across adjacent arrays "
-                  f"(attempt {attempt_number}): {exc}")
+                  f"(attempt {attempt_number}): {len(str(exc).split())} words, "
+                  f"{get_text_fingerprint(exc)}")
             if attempt < max_retries and (finish_reason != "length" or truncation_retry_available):
                 print(retry_line(attempt, max_retries))
                 continue
@@ -1609,8 +2052,19 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
             print(f"Warning: Could not find {codec.name} payload in {label} "
                   f"response (attempt {attempt_number})")
             if attempt < max_retries and (finish_reason != "length" or truncation_retry_available):
-                print(retry_line(attempt, max_retries))
-                continue
+                if _serving_profile_changed():
+                    return _retry_same_request()
+                if _identical_retry_would_be_blocked(effective_temperature):
+                    # The guard would stop this retry before sending it. Stop
+                    # it here instead, but keep the reply: the last-attempt
+                    # raw-array salvage below is still allowed to run. Do not
+                    # fake the loop index - the acceptance log must not claim
+                    # this was a retry.
+                    _stop_identical_retry()
+                    retry_blocked = True
+                else:
+                    print(retry_line(attempt, max_retries))
+                    continue
             # Last-attempt recovery: clean_json_string deliberately rejects
             # ambiguous multi-array structure, but repair_json_array can still
             # extract complete objects from the raw array region. It remains
@@ -1619,7 +2073,7 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
             json_text = codec.raw_fallback(text)
             raw_fallback_used = True
             if not json_text:
-                print(f"Response preview: {text[:300]}...")
+                print(f"Response: {len(text)} chars, {get_text_fingerprint(text)}")
                 return []
             print("  Trying quality-gated raw-array salvage after retries exhausted")
 
@@ -1649,7 +2103,7 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
                     retry_feedback = "unresolved_safe_repair"
                     print(f"Warning: {label} has unresolved deterministic repairs "
                           f"(attempt {attempt_number}): {transformed['unresolved']}")
-                    if attempt < max_retries:
+                    if _may_retry():
                         print(retry_line(attempt, max_retries))
                         continue
                     return []
@@ -1678,36 +2132,37 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
                         attempt_record["quality_metrics"] = quality.get("metrics", {})
                     retry_feedback = _build_retry_feedback_message(quality)
                     metrics = quality.get("metrics", {})
-                    completion_tokens = (getattr(usage, "completion_tokens", None)
-                                         if usage else None)
                     retry_policy = get_quality_retry_policy(
                         finish_reason, completion_tokens, effective_max, quality)
                     if retry_policy == "retry_same_budget" and is_severe_chunk_truncation(quality):
                         consecutive_severe += 1
                     else:
                         consecutive_severe = 0
-                    if attempt < max_retries and retry_policy == "increase_tokens":
+                    if _may_retry() and retry_policy == "increase_tokens":
                         next_max = get_next_retry_max_tokens(
                             requested_max, "incomplete_output", params.hard_max_tokens)
                         if next_max != requested_max:
                             print(f"  Increasing token budget after incomplete output: "
                                   f"{requested_max} -> {next_max}")
                             requested_max = next_max
-                    elif attempt < max_retries:
+                    elif _may_retry():
                         if is_overlong_index_response(quality):
                             # The length finish above already raised the budget;
                             # an overlong answer was not cut short, so undo it.
                             requested_max = attempt_requested_max
                         print(f"  Retry policy: {retry_policy}; token budget remains {requested_max}")
                     print(f"Warning: {label} failed quality validation "
-                          f"(attempt {attempt_number}): {retry_feedback}; metrics={metrics}"
+                          f"(attempt {attempt_number}): "
+                          f"{_build_retry_feedback_message(quality, for_log=True)}; metrics={metrics}"
                           f"{get_returned_values_note(quality)}")
+                    for line in get_rejection_evidence_lines(quality):
+                        print(line)
                     retry_evidence = max(consecutive_severe, repeat_count)
                     if (retry_decider
                             and retry_decider(quality, retry_evidence) == "split"):
                         print("  Repeated unproductive response; switching to adaptive split")
                         return []
-                    if attempt < max_retries:
+                    if _may_retry():
                         print(retry_line(attempt, max_retries))
                         continue
                     return []
@@ -1715,7 +2170,7 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
                 if attempt_record is not None:
                     attempt_record["outcome"] = "response_rejected"
                     attempt_record["failure_codes"] = ["token_truncated"]
-                if attempt < max_retries and truncation_retry_available:
+                if _may_retry() and truncation_retry_available:
                     print("Retrying truncated response with a larger token budget...")
                     continue
                 return []
@@ -1734,9 +2189,9 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
         if attempt_record is not None:
             attempt_record["outcome"] = "response_rejected"
             attempt_record["failure_codes"] = ["malformed_json"]
-        print(f"JSON preview: {json_text[:300]}...")
+        print(f"JSON: {len(json_text)} chars, {get_text_fingerprint(json_text)}")
 
-        if attempt < max_retries and (finish_reason != "length" or truncation_retry_available):
+        if _may_retry() and (finish_reason != "length" or truncation_retry_available):
             print(retry_line(attempt, max_retries))
             continue
         if finish_reason == "length":
@@ -1768,6 +2223,8 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
                         attempt_record["outcome"] = "quality_rejected"
                     codes = ", ".join(finding["code"] for finding in quality["findings"])
                     print(f"Regex-salvaged response failed quality validation: {codes}")
+                    for line in get_rejection_evidence_lines(quality):
+                        print(line)
                     return []
             accepted_metadata = get_transform_metadata(transformed)
             if attempt_record is not None and accepted_metadata is not None:
@@ -2098,7 +2555,7 @@ def process_chunk_adaptively(client, model_name, chunk, chunk_num, total_chunks,
             continue
         combined.extend(part_entries)
     if any_part_failed:
-        # A PART THAT NEARLY SUCCEEDED USED TO BE THROWN AWAY. grimgar06 failed
+        # A PART THAT NEARLY SUCCEEDED USED TO BE THROWN AWAY. seriesb06 failed
         # five times on chunk 27 this way: the full chunk never produced a
         # trigram-only near-miss (its recall was below 0.90 too, so two codes
         # fired), the split produced one part at 0.8868 - a clean trigram-only
@@ -2164,7 +2621,7 @@ def _report_near_miss(near_miss, near_miss_out):
     A split part that reaches a trigram-only near-miss still returns [] - it did
     not clear the 0.90 gate - but the parent may be able to rebuild the whole
     chunk from it. Without this the material is simply lost, which is how
-    grimgar06 forfeited a book five times over a chunk one of whose halves was
+    seriesb06 forfeited a book five times over a chunk one of whose halves was
     at 0.8868.
     """
     if near_miss_out is None or not near_miss:
@@ -2223,10 +2680,11 @@ def main():
     args = parser.parse_args()
 
     input_file_path = args.input_file
-    print(f"Processing book from: {input_file_path}")
+    input_name = get_safe_file_name(input_file_path)
+    print(f"Processing book from: {input_name}")
 
     if not os.path.exists(input_file_path):
-        print(f"Error: Input file not found: {input_file_path}")
+        print(f"Error: Input file not found: {input_name}")
         sys.exit(1)
 
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -2238,6 +2696,8 @@ def main():
     except ValueError as exc:
         parser.error(str(exc))
 
+    from book_state_transaction import get_book_operation_token
+    active_token = get_book_operation_token(data_dir) if is_active_script_output(data_dir, output_path) else None
     book_content, input_sha256 = get_generation_input(input_file_path)
 
     book_content, preprocessing = get_preprocessed_source(
@@ -2252,7 +2712,7 @@ def main():
     # so a published book's chunk 1 was its legal notice. The model has no way
     # to turn "This book is a work of fiction. Names, characters..." into
     # annotated dialogue, and the coverage gate then failed the chunk for not
-    # reproducing it - index18 retried chunk 1 eight times before this.
+    # reproducing it - setcx18 retried chunk 1 eight times before this.
     publisher_matter = preprocessing["publisher_matter"]
     if publisher_matter["front_paragraphs"] or publisher_matter["back_paragraphs"]:
         print(f"Stripped publisher matter: "
@@ -2267,7 +2727,7 @@ def main():
     # twenty minutes in, and reads like a model problem. Daisy Miller died at
     # chunk 2 of 22 because its apostrophes had been stripped - "She s got to
     # give me some candy" - and 17 of the 28 public-domain novels carry the
-    # same damage. index18 needed five separate fixes before it would generate
+    # same damage. setcx18 needed five separate fixes before it would generate
     # at all. None of that was visible when the user picked the file.
     preflight = preflight_source(book_content)
     for line in preflight["messages"]:
@@ -2284,7 +2744,7 @@ def main():
               f"details={source_unicode}")
         sys.exit(1)
     # Replacement characters are graded rather than absolute. A file decoded
-    # with the wrong codec loses every non-ASCII character, and index18 - one
+    # with the wrong codec loses every non-ASCII character, and setcx18 - one
     # of the four gold-annotated books - was excluded from every measurement
     # because of 6,662 of them, 1.40% of the file. Deterministic repair brings
     # that to 0.26%, and the remainder is genuinely ambiguous: accented
@@ -2301,7 +2761,7 @@ def main():
         print(f"Error: source is {replacement_share:.2%} replacement "
               f"characters ({replacement_count}), above the "
               f"{MAX_REPLACEMENT_SHARE:.2%} limit.")
-        print(replacement_repair_hint(input_file_path))
+        print(replacement_repair_hint())
         sys.exit(1)
     if replacement_count:
         print(f"WARNING: source carries {replacement_count} replacement "
@@ -2354,7 +2814,7 @@ def main():
     # WHO IS NARRATING. On two weak first-person PDNC books this took
     # attribution from 61.7% to 79.4% over 720 gold rows, and generation has
     # never passed it - the helper existed, nothing called it. It matters most
-    # for exactly the failure seen on mushoku18: a first-person book where the
+    # for exactly the failure seen on seriesa18: a first-person book where the
     # narrator also speaks aloud, and 70% of dialogue stayed with NARRATOR.
     #
     # The name is checked against the book before it is used. A narrator who
@@ -2479,10 +2939,7 @@ def main():
         provider_extra_body=(get_provider_extra_body(llm_config) or llm_config.get("provider_extra_body")),
         structured_output=llm_config.get("structured_output", "auto"),
         api_retry_limit=llm_config.get("api_retry_limit"),
-        retry_initial_delay_seconds=llm_config.get("retry_initial_delay_seconds", 1),
-        retry_multiplier=llm_config.get("retry_multiplier", 2),
-        retry_max_delay_seconds=llm_config.get("retry_max_delay_seconds", 30),
-        retry_jitter=llm_config.get("retry_jitter", 0.2),
+        **get_llm_retry_delay_settings(llm_config),
         on_api_exhaustion=llm_config.get("on_api_exhaustion", "fail"),
     )
 
@@ -2646,21 +3103,14 @@ def main():
             input_sha256=input_sha256, strip_front_matter=args.strip_front_matter)
         final_manifest["literal_source_policy"] = all_entries[0]["_literal_source_policy"]
     publish_completed_generation(output_path, all_entries, final_manifest,
-                                 input_file_path, input_sha256)
+                                 input_file_path, input_sha256, data_dir=data_dir, expected_token=active_token)
     clear_generation_checkpoint(output_path)
-
-    # Clear chunks whenever publication replaced the active script, including
-    # an explicit spelling of its default path.
-    if is_active_script_output(data_dir, output_path):
-        chunks_path = os.path.join(data_dir, "chunks.json")
-        if remove_chunk_snapshot(chunks_path):
-            print("Cleared old chunks.json")
 
     # Summary (check both "speaker" and "type" fields)
     speakers = set(entry.get("speaker") or entry.get("type") or "UNKNOWN" for entry in all_entries)
     print(f"\nGenerated {len(all_entries)} script entries")
     print(f"Speakers found: {', '.join(sorted(speakers))}")
-    print(f"Output saved to: {output_path}")
+    print(f"Output saved to: {get_safe_file_name(output_path)}")
 
 
 if __name__ == '__main__':

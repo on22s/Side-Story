@@ -196,14 +196,56 @@ def stop_owned_subprocess(process, interrupt=False, timeout=5, *, force_after_gr
             process.wait(timeout=timeout)
 
 
-class _OwnedCaptureCancelled(ValueError):
-    """The capture callback requested cancellation."""
+class OwnedSubprocessCancelled(ValueError):
+    """Cancellation of owned work; it outranks a later stop failure (#1874)."""
+
+
+@contextmanager
+def _keep_cancellation_primary(error, cancellation_types=(OwnedSubprocessCancelled,)):
+    """Raise a stop failure, unless it would replace a cancellation in flight.
+
+    A cancelled job must still be reported as cancelled, so the stop failure
+    becomes the cancellation's ``__cause__`` and stays visible.
+    """
+    try:
+        yield
+    except BaseException as cleanup_error:
+        if isinstance(error, cancellation_types):
+            raise error from cleanup_error
+        raise
+
+
+def keep_export_cancellation_primary(error, cancellation_errors=()):
+    """Guard only a failed stop. Owner close must still reach the task runner."""
+    # Queue and remote launchers deploy subprocess_ownership by itself.
+    from audio_generation_owner import ExportCancelled
+    return _keep_cancellation_primary(error, (OwnedSubprocessCancelled, ExportCancelled, cancellation_errors))
+
+
+def release_owned_subprocess(process, error=None):
+    """Stop a still-running owned worker, then close its owner control.
+
+    ``error`` is the exception in flight, if any. A stop failure keeps a
+    cancellation primary, as in run_owned_capture. The control is always
+    closed and its failure is never demoted: a Windows owner cleanup error
+    must reach the task runner, which retains the owner and its leases.
+    """
+    if process is None:
+        return
+    try:
+        with _keep_cancellation_primary(error):
+            if process.poll() is None:
+                stop_owned_subprocess(process, timeout=1)
+    finally:
+        control = getattr(process, '_alexandria_control', None)
+        if control is not None:
+            control.close()
 
 
 def run_owned_capture(command, *, timeout, cancel_check=None, **kwargs):
     """Capture a bounded command, stopping and reaping its owned descendants."""
     if cancel_check is not None and cancel_check():
-        raise _OwnedCaptureCancelled("Owned capture cancelled")
+        raise OwnedSubprocessCancelled("Owned capture cancelled")
     process = start_owned_subprocess(
         command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         start_new_session=(os.name == 'posix'),
@@ -217,7 +259,7 @@ def run_owned_capture(command, *, timeout, cancel_check=None, **kwargs):
                 deadline = None if timeout is None else time.monotonic() + timeout
                 while True:
                     if cancel_check():
-                        raise _OwnedCaptureCancelled("Owned capture cancelled")
+                        raise OwnedSubprocessCancelled("Owned capture cancelled")
                     remaining = None if deadline is None else deadline - time.monotonic()
                     try:
                         stdout, stderr = process.communicate(
@@ -229,12 +271,8 @@ def run_owned_capture(command, *, timeout, cancel_check=None, **kwargs):
                                 error.cmd, timeout, output=error.output,
                                 stderr=error.stderr) from error
         except BaseException as error:
-            try:
+            with _keep_cancellation_primary(error):
                 stop_owned_subprocess(process, timeout=1)
-            except BaseException as cleanup_error:
-                if isinstance(error, _OwnedCaptureCancelled):
-                    raise error from cleanup_error
-                raise
             raise
         return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
     finally:
@@ -384,6 +422,15 @@ def get_process_identity(pid):
 def ensure_procfs_descendant_support():
     """Refuse work if Linux cannot enumerate the live reaper's children."""
     pid = os.getpid()
+    # NStgid lists process IDs from the procfs mount's PID namespace down
+    # to ours. Even equal numbers in two namespaces are unsafe for pidfds.
+    try:
+        status = Path("/proc/self/status").read_bytes()
+    except OSError as error:
+        raise OSError(error.errno, "Subprocess ownership requires a readable procfs status to check the PID namespace") from error
+    ids = next((line.split()[1:] for line in status.splitlines() if line.startswith(b"NStgid:")), [])
+    if ids != [str(pid).encode()]:
+        raise OSError(errno.ENOTSUP, "Subprocess ownership requires procfs in the current PID namespace")
     try:
         Path(f"/proc/{pid}/task/{pid}/children").read_text()
     except OSError as error:

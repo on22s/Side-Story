@@ -18,23 +18,29 @@ Usage:
         --epochs 50 --lr 1e-6 --lora_r 64 --lora_alpha 128
 """
 
+if __name__ == '__main__':
+    from review_startup import install_path_free_excepthook
+    install_path_free_excepthook()
+
 import argparse
 import gc
 import hashlib
+import importlib.metadata
 import json
 import math
 import os
+from pathlib import Path
 import random
 import re
 import shutil
 import subprocess
 import sys
 import time
-import traceback
 
 from device_utils import (enable_rocm_optimizations, is_oom_failure,
                           normalize_device, resolve_device)
-from dataset_metadata import get_training_metadata, get_training_reference_path
+from dataset_metadata import get_training_metadata, get_training_reference_path, get_training_reference_text
+from review_startup import get_safe_error, get_safe_file_name
 from voice_manifest import validate_adapter_training_output
 from utils import is_path_inside
 from adapter_checkpoint_transaction import save_adapter_checkpoint, validate_adapter_checkpoint_generation
@@ -124,11 +130,44 @@ def deduplicate_evaluation_candidates(output_dir, records):
     return retained, skipped, production_hash
 
 
-from dataset_metadata import get_training_reference_preview, get_training_reference_text
+# Qwen loads the processor and the speech tokenizer separately. Give all three
+# loaders one local snapshot so none can resolve a moving branch a second time.
+_BASE_SUFFIXES = (".safetensors", ".bin", ".json", ".txt", ".model", ".tiktoken", ".jinja")
+
+
+def resolve_training_base(model_name):
+    from huggingface_hub import snapshot_download
+
+    folder = Path(model_name)
+    if not folder.is_dir():
+        # user-chosen base; the resolved snapshot commit is recorded in training_meta.
+        folder = Path(snapshot_download(  # nosec B615
+            repo_id=model_name, allow_patterns=[f"*{ext}" for ext in _BASE_SUFFIXES]))
+    return folder
+
+
+def get_training_base_metadata(folder):
+    import torch
+
+    revision = None
+    if folder.parent.name == "snapshots" and re.fullmatch("[0-9a-f]{40}", folder.name):
+        revision = folder.name
+    hashes = {}
+    for path in sorted(folder.rglob("*")):
+        if path.suffix in _BASE_SUFFIXES and not path.is_dir():
+            hashes[path.relative_to(folder).as_posix()] = get_file_sha256(str(path))
+    versions = {"torch": str(torch.__version__), "torch_hip": torch.version.hip, "torch_cuda": torch.version.cuda}
+    for package in ("transformers", "peft", "qwen_tts", "accelerate", "soundfile"):
+        try:
+            versions[package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            versions[package] = None
+    return {"base_revision": revision, "base_files_sha256": hashes, "package_versions": versions}
 
 
 def get_training_checkpoint_metadata(args, samples, ref_audio_path, ref_sample_text,
-                                     epochs_completed, avg_loss, best_loss, training_time, total_oom_skips):
+                                     epochs_completed, avg_loss, best_loss, training_time, total_oom_skips,
+                                     *, base_metadata=None):
     def _json_safe(x):
         # /api/lora/models serializes with allow_nan=False, so a NaN final_loss
         # (an all-OOM-skipped run leaves avg_loss=NaN) or the initial inf best_loss
@@ -153,6 +192,7 @@ def get_training_checkpoint_metadata(args, samples, ref_audio_path, ref_sample_t
         "ref_sample_audio": ref_audio_path,
         "ref_sample_text": ref_sample_text,
         **get_code_lineage(),
+        **(base_metadata or {}),
     }
     return meta
 
@@ -338,11 +378,11 @@ def load_dataset(data_dir, hf_model, processor, device, dtype, max_audio_seconds
         if os.path.exists(held):
             with open(held, encoding="utf-8") as f:
                 n_held = sum(1 for line in f if line.strip())
-        print(f"[DATA] Found {len(entries)} entries in train/metadata.jsonl "
-              f"({n_held} held out in val/ and NOT trained on)", flush=True)
+        print(f"[DATA] Found {len(entries)} training entries "
+              f"({n_held} held out for validation and NOT trained on)", flush=True)
     else:
         print(f"[DATA] Found {len(entries)} entries in metadata.jsonl "
-              f"(no train/ split in this dataset; nothing is held out)",
+              f"(no training split in this dataset, nothing is held out)",
               flush=True)
 
     # ── Extract speaker embedding from ref_audio (consistent across all samples) ──
@@ -351,10 +391,10 @@ def load_dataset(data_dir, hf_model, processor, device, dtype, max_audio_seconds
     try:
         ref_audio_path = get_training_reference_path(data_dir, entries)
     except ValueError as error:
-        print(f"[ERROR] {error}", flush=True)
+        print(f"[ERROR] {get_safe_error(error)}", flush=True)
         sys.exit(1)
 
-    print(f"[DATA] Using reference audio: {os.path.basename(ref_audio_path)}", flush=True)
+    print(f"[DATA] Using reference audio: {get_safe_file_name(ref_audio_path)}", flush=True)
 
     ref_duration = get_training_audio_duration(ref_audio_path)
     if ref_duration > max_audio_seconds:
@@ -386,22 +426,23 @@ def load_dataset(data_dir, hf_model, processor, device, dtype, max_audio_seconds
     for i, entry in enumerate(entries):
         audio_rel = entry.get("audio_filepath") or entry.get("audio", "")
         audio_path = os.path.realpath(os.path.join(data_dir, audio_rel))
+        audio_name = get_safe_file_name(audio_rel)
         if not is_path_inside(audio_path, data_dir):
-            print(f"[DATA] SKIP {i+1}/{len(entries)}: {audio_rel} (escapes dataset directory)", flush=True)
+            print(f"[DATA] SKIP {i+1}/{len(entries)}: {audio_name} (escapes dataset directory)", flush=True)
             skipped_missing += 1
             continue
         text = entry["text"]
 
         if not os.path.exists(audio_path):
-            print(f"[DATA] SKIP {i+1}/{len(entries)}: {audio_rel} (file not found)", flush=True)
+            print(f"[DATA] SKIP {i+1}/{len(entries)}: {audio_name} (file not found)", flush=True)
             skipped_missing += 1
             continue
 
-        print(f"[DATA] Tokenizing {i+1}/{len(entries)}: {os.path.basename(audio_path)}", flush=True)
+        print(f"[DATA] Tokenizing {i+1}/{len(entries)}: {get_safe_file_name(audio_path)}", flush=True)
 
         duration = get_training_audio_duration(audio_path)
         if duration > max_audio_seconds:
-            print(f"[DATA] SKIP {i+1}/{len(entries)}: {audio_rel} ({duration:.1f}s > {max_audio_seconds}s)", flush=True)
+            print(f"[DATA] SKIP {i+1}/{len(entries)}: {audio_name} ({duration:.1f}s > {max_audio_seconds}s)", flush=True)
             skipped_too_long += 1
             continue
 
@@ -409,7 +450,7 @@ def load_dataset(data_dir, hf_model, processor, device, dtype, max_audio_seconds
         audio, sr = librosa.load(audio_path, sr=None, mono=True, duration=decode_seconds)
         duration = len(audio) / sr
         if duration > max_audio_seconds:
-            print(f"[DATA] SKIP {i+1}/{len(entries)}: {audio_rel} ({duration:.1f}s > {max_audio_seconds}s)", flush=True)
+            print(f"[DATA] SKIP {i+1}/{len(entries)}: {audio_name} ({duration:.1f}s > {max_audio_seconds}s)", flush=True)
             skipped_too_long += 1
             continue
 
@@ -780,8 +821,10 @@ def train(args):
     print("[TRAIN] Loading Base model...", flush=True)
     from qwen_tts import Qwen3TTSModel
 
+    base_dir = resolve_training_base(args.model_name)
+    base_metadata = get_training_base_metadata(base_dir)
     model = Qwen3TTSModel.from_pretrained(
-        args.model_name,
+        str(base_dir),
         device_map=device if device != "cpu" else None,
         dtype=dtype,
         attn_implementation="eager",
@@ -888,7 +931,8 @@ def train(args):
                                      for parameter in trainable_parameters):
             raise RuntimeError("Training produced non-finite adapter weights; refusing publication")
         metadata = get_training_checkpoint_metadata(args, samples, ref_audio_path, ref_sample_text,
-            epochs_completed, avg_loss, best_loss, time.time() - training_start, total_oom_skips)
+            epochs_completed, avg_loss, best_loss, time.time() - training_start, total_oom_skips,
+            base_metadata=base_metadata)
         return save_training_checkpoint(model, args.output_dir, ref_audio_path, ref_sample_text,
             metadata, candidate_records, args.candidate_checkpoints, epoch, avg_loss,
             keep_candidate=keep_candidate, finalize=finalize)
@@ -1071,7 +1115,7 @@ def train(args):
         print(f"[TRAIN] Evaluation candidate {skipped_candidate['id']} skipped: "
               f"duplicate of {skipped_candidate['duplicate_of']}", flush=True)
 
-    print(f"[DONE] Adapter saved to {args.output_dir} "
+    print(f"[DONE] Adapter saved to {get_safe_file_name(args.output_dir)} "
           f"(best_loss={best_loss:.4f}, time={training_time:.0f}s)", flush=True)
 
 
@@ -1080,6 +1124,7 @@ if __name__ == "__main__":
     try:
         train(args)
     except Exception as e:
-        print(f"[ERROR] {e}", flush=True)
-        traceback.print_exc()
+        from review_startup import get_path_free_text
+        print(f"[ERROR] {get_path_free_text(e)}", flush=True)
+        sys.excepthook(*sys.exc_info())
         sys.exit(1)

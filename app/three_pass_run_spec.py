@@ -7,8 +7,10 @@ import hashlib
 import json
 from urllib.parse import urlsplit
 
+from bracket_roles import MODEL_SYSTEM_KEY
 from generate_script import LLMGenParams, get_failover_request_policy
-from three_pass_generate import (get_segment_chunk_digests, get_segment_chunk_records,
+from three_pass_generate import (LEGACY_CUT_PLAN, NATIVE_QUOTE_PLANS, get_context_cut_plan, get_saved_plan_fields,
+                                 get_segment_chunk_digests, get_segment_chunk_records,
                                  three_pass_fingerprint)
 
 
@@ -40,6 +42,14 @@ def safe_endpoint(url):
     return endpoint._replace(netloc=endpoint.netloc.rpartition('@')[2],
                              query='', fragment=('query-sha256=' + fingerprint
                                                  if fingerprint else '')).geturl()
+
+
+def get_safe_llm_profile(profile):
+    """The profile fields a receipt binds; credentials stay out."""
+    safe = {key: value for key, value in (profile or {}).items() if key in _SAFE_LLM_KEYS}
+    if 'base_url' in safe:
+        safe['base_url'] = safe_endpoint(safe['base_url'])
+    return safe
 
 
 def get_provider_request_digest(primary, secondary):
@@ -84,21 +94,28 @@ def canonical_spec(*, prepared_text, model_name, chunk_size, params, options,
                    source_path=None, source_sha256=None, book_token=None, run_id=None,
                    fingerprint=None, secondary_model=None, secondary_endpoint=None,
                    attribution=None, context_rescue=None, provider_request_sha256=None,
-                   legacy_runtime=False):
+                   legacy_runtime=False, relocate_source_cuts=False):
     """Return the complete resolved spec, worker chunking and exact fingerprint."""
     resolved_params = params if params is not None else LLMGenParams()
-    records = get_segment_chunk_records(prepared_text, chunk_size, resolved_params)
+    if relocate_source_cuts and relocate_source_cuts not in (LEGACY_CUT_PLAN, *NATIVE_QUOTE_PLANS):
+        from dataclasses import replace
+        resolved_params = replace(resolved_params, literal_source_preserving=bool(
+            (options or {}).get('literal_source_preserving')))
+    relocate_source_cuts = get_context_cut_plan(relocate_source_cuts, chunk_size, resolved_params)
+    records = get_segment_chunk_records(prepared_text, chunk_size, resolved_params,
+                                        relocate_source_cuts=relocate_source_cuts)
     if fingerprint is None:
         fingerprint = three_pass_fingerprint(
             prepared_text, model_name or '', chunk_size, resolved_params,
             cast_sha256=cast_sha256, keep_scope=keep_scope)
     param_fields = {key: value for key, value in vars(resolved_params).items()
                     if isinstance(value, (str, int, float, bool, type(None), list, dict))
-                    and not _is_secret_key(key)}
-    safe_profile = {key: value for key, value in (llm_profile or {}).items()
-                    if key in _SAFE_LLM_KEYS}
-    if 'base_url' in safe_profile:
-        safe_profile['base_url'] = safe_endpoint(safe_profile['base_url'])
+                    and not _is_secret_key(key) and key != "auto_quote_roles"
+                    # The book's bracket choice only off its default (#2808), so
+                    # every receipt admitted before it existed still matches.
+                    and not (key == "bracket_roles" and value is None)
+                    and not (key == MODEL_SYSTEM_KEY and value is False)}
+    safe_profile = get_safe_llm_profile(llm_profile)
     spec = redact_secrets({
         'model_name': model_name or '', 'chunk_size': chunk_size,
         'params': param_fields, 'options': dict(options or {}),
@@ -115,6 +132,7 @@ def canonical_spec(*, prepared_text, model_name, chunk_size, params, options,
         'overrides': overrides or {}, 'source_path': source_path,
         'source_sha256': source_sha256, 'book_token': book_token, 'run_id': run_id,
         'chunk_count': len(records),
+        **get_saved_plan_fields(relocate_source_cuts, params=resolved_params),
         'chunk_digests': get_segment_chunk_digests(records),
     })
     return {'spec': spec, 'fingerprint': fingerprint,

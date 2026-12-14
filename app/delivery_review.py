@@ -5,7 +5,9 @@ import uuid
 from collections import defaultdict, deque
 
 from project import (CHUNK_GENERATION_FIELDS, NARRATOR_GENERATION_FIELDS,
-                     get_chunk_text_key, get_narrator_generation_context, group_into_chunks)
+                     get_chunk_text_key,
+                     get_narrator_generation_context, group_into_chunks)
+from stored_company_grouping import find_stored_chunk_grouping
 from literal_policy import CHUNK_POLICY_KEY, ensure_literal_chunk, get_literal_policy
 
 
@@ -60,19 +62,17 @@ def get_delivery_retry_chunks(before, after, chunks):
         raise ValueError(DELIVERY_RETRY_REFUSAL)
     if chunks is None:
         return None
-    # Recognise stored canonical layouts before the CJK limits or narration
-    # coalescing changed. Preserve their boundaries; rebuilds use new defaults.
-    # Current rules win when several profiles reconstruct the stored layout.
-    for cjk_limits, coalesce_unlocated in (
-            (True, True), (True, False), (False, True), (False, False)):
-        old_groups = group_into_chunks(before, include_source_indices=True,
-                                       cjk_limits=cjk_limits, coalesce_unlocated=coalesce_unlocated)
-        if is_stored_grouping(old_groups, chunks):
-            break
-    else:
+    # Recognise stored canonical layouts before the sentence cut, the CJK
+    # limits or narration coalescing changed. Preserve their boundaries; the
+    # retry's follow-on grouping uses the matched profile so edited rows are
+    # regrouped under the same rules. Current rules win when several profiles
+    # reconstruct the stored layout.
+    profile, old_groups = find_stored_chunk_grouping(
+        before, chunks, is_stored_grouping)
+    if old_groups is None:
         raise ValueError("Editor text or delivery changed; review those edits before retrying delivery.")
     new_groups = group_into_chunks(after, include_source_indices=True,
-                                   cjk_limits=cjk_limits, coalesce_unlocated=coalesce_unlocated)
+                                   **profile)
     policy = get_literal_policy(before)
     for chunk in chunks:
         ensure_literal_chunk(chunk, policy)

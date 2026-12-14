@@ -13,6 +13,10 @@ here. Refuses a source over the limit rather than truncating it. Opt-in
 
     python -u cast_list.py book.txt --out cast.json [--no-strip-front-matter]
 """
+if __name__ == '__main__':
+    from review_startup import install_path_free_excepthook
+    install_path_free_excepthook()
+
 import argparse
 import hashlib
 import json
@@ -21,6 +25,7 @@ import re
 import sys
 import time
 
+from speaker_identity import get_normalized_speaker_label
 from utils import atomic_json_write, file_lock
 
 PROMPT = ("Below is a complete novel. List every character who SPEAKS a quoted line at least "
@@ -39,12 +44,14 @@ def parse_cast_list(content):
     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", (content or "").strip())
     data = json.loads(text)
     if not isinstance(data, list) or not all(
-            isinstance(x, dict) and isinstance(x.get("name"), str) and x["name"].strip()
+            isinstance(x, dict) and isinstance(x.get("name"), str)
+            and get_normalized_speaker_label(x["name"])
             and isinstance(x.get("aliases", []), list)
             and all(isinstance(a, str) for a in x.get("aliases", [])) for x in data):
         raise ValueError("reply is not a list of {name, aliases}")
     return [{"name": str(x["name"]).strip().upper(),
-             "aliases": [str(a).strip().upper() for a in x.get("aliases") or [] if str(a).strip()]}
+             "aliases": [str(a).strip().upper() for a in x.get("aliases") or []
+                         if get_normalized_speaker_label(a)]}
             for x in data]
 
 
@@ -224,7 +231,8 @@ def merge_cast_window(previous, contribution):
 
 def request_incremental_cast(client, model, text, source_chars, max_tokens, *, limits=None,
                              report=lambda message: None, instruction=INCREMENTAL_PROMPT):
-    from llm_request_budget import get_prompt_token_estimate
+    from llm_request_budget import (get_prompt_token_estimate, get_suspect_prompt_tokens,
+                                    get_suspect_prompt_tokens_message, get_usage_count)
     from cast_list_settings import get_cast_list_settings
     get_cast_list_settings({}, incremental=True, source_chars=source_chars, max_tokens=max_tokens)
     cast, windows, dropped = [], [], []
@@ -255,13 +263,19 @@ def request_incremental_cast(client, model, text, source_chars, max_tokens, *, l
         for alias, name, reason in refused:
             report(f"Dropped alias {alias} from {name}: {reason}.")
         usage = getattr(response, "usage", None)
+        suspect = get_suspect_prompt_tokens(messages, usage)
+        if suspect:
+            report(get_suspect_prompt_tokens_message(suspect))
         windows.append({"start": start, "end": end, "status": "completed", "attempts": attempts,
                         "discarded_finish_reasons": ["length"] * (attempts - 1),
                         "source_sha256": hashlib.sha256(part.encode()).hexdigest(),
                         "request_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
                         "finish_reason": response.choices[0].finish_reason,
-                        "usage": {"prompt_tokens": getattr(usage, "prompt_tokens", None),
-                                  "completion_tokens": getattr(usage, "completion_tokens", None)}})
+                        "usage": {"prompt_tokens": get_usage_count(usage, "prompt_tokens"),
+                                  "completion_tokens": get_usage_count(usage, "completion_tokens")},
+                        **({"prompt_tokens_suspect": True,
+                            "prompt_tokens_estimate": suspect["prompt_tokens_estimate"]}
+                           if suspect else {})})
     return cast, windows, dropped
 
 
@@ -275,11 +289,15 @@ def get_cast_list_path(input_file, data_dir):
     with open(input_file, "rb") as handle:
         for block in iter(lambda: handle.read(1 << 20), b""):
             digest.update(block)
-    return os.path.join(data_dir, CAST_LISTS_DIRNAME, digest.hexdigest() + ".json")
+    return get_cast_list_path_for_digest(digest.hexdigest(), data_dir)
+
+
+def get_cast_list_path_for_digest(source_sha256, data_dir):
+    return os.path.join(data_dir, CAST_LISTS_DIRNAME, f"{source_sha256}.json")
 
 
 def save_cast_list(path, cast, provenance=None, *, lock=True, source_guard=None):
-    """Validate with the generator's own validator, then write atomically.
+    """Validate and write atomically, then return any identity collisions.
 
     Raises ValueError and writes nothing when generation would refuse the list.
     Takes the list's file lock, so this build and the Editor's save and delete
@@ -287,17 +305,18 @@ def save_cast_list(path, cast, provenance=None, *, lock=True, source_guard=None)
     lock=False.
     """
     from three_pass_generate import get_cast_from_data
-    get_cast_from_data(cast)
+    collisions = get_cast_from_data(cast)["identity_collisions"]
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     if not lock:
         if source_guard:
             source_guard()
         atomic_json_write({"cast": cast, "provenance": provenance or {}}, path, allow_nonatomic_fallback=False)
-        return
+        return collisions
     with file_lock(path):
         if source_guard:
             source_guard()
         atomic_json_write({"cast": cast, "provenance": provenance or {}}, path, allow_nonatomic_fallback=False)
+    return collisions
 
 
 def main(argv=None):
@@ -312,7 +331,9 @@ def main(argv=None):
                         help="Maximum source characters per paragraph-aligned window, including separators; "
                              "increase or supply blank-line breaks if a paragraph cannot fit. "
                              "Excludes roster/instructions")
+    parser.add_argument("--source-name", help="Original upload basename for discovery provenance")
     parser.add_argument("--source-sha256", help="Refuse if the selected source identity changed")
+    parser.add_argument("--batch-config-sha256", help=argparse.SUPPRESS)
     parser.add_argument("--strip-front-matter", action=argparse.BooleanOptionalAction,
                         default=True)
     args = parser.parse_args(argv)
@@ -338,6 +359,13 @@ def main(argv=None):
     app_dir = os.path.dirname(os.path.abspath(__file__))
     root = os.path.dirname(app_dir)
     config = load_app_config(get_app_config_path(get_runtime_data_dir(root), root, app_dir))
+    if args.batch_config_sha256 is not None:
+        from three_pass_generate import get_batch_config_digest
+        # Batch discovery runs with the settings that sized the book, or not at all.
+        if get_batch_config_digest(config) != args.batch_config_sha256:
+            print("Error: Batch generation settings changed after sizing. Run preflight again. "
+                  "Nothing was saved.")
+            return 1
     llm = get_active_llm_config(config)
     manual = llm.get("transport") == "manual"
     try:
@@ -359,8 +387,10 @@ def main(argv=None):
     windows, dropped = [], []
     response = None
     attempts = 0
+    whole_book_prompt = None
     try:
-        from llm_request_budget import get_request_limits
+        from llm_request_budget import (get_request_limits, get_suspect_prompt_tokens,
+                                        get_suspect_prompt_tokens_message, get_usage_count)
         limits = get_request_limits(llm)
         if settings["incremental"]:
             cast, windows, dropped = request_incremental_cast(
@@ -368,9 +398,10 @@ def main(argv=None):
                 limits=limits, report=lambda message: print(message, flush=True),
                 instruction=prompt_settings["incremental_prompt"])
         else:
+            whole_book_prompt = prompt_settings["whole_book_prompt"] + text
             cast, response, attempts = request_cast_list(
                 client, llm.get("model_name"), text, settings["max_tokens"],
-                prompt=prompt_settings["whole_book_prompt"] + text, limits=limits)
+                prompt=whole_book_prompt, limits=limits)
     except KeyboardInterrupt:
         print("Cast build cancelled. Previous complete cast preserved.")
         return 1
@@ -381,6 +412,12 @@ def main(argv=None):
         print(f"Error: cast build refused: {exc}. Nothing was saved.")
         return 1
     usage = getattr(response, "usage", None)
+    suspect = None
+    if whole_book_prompt is not None:
+        suspect = get_suspect_prompt_tokens(
+            [{"role": "user", "content": whole_book_prompt}], usage)
+        if suspect:
+            print(get_suspect_prompt_tokens_message(suspect), flush=True)
     usage_totals = {}
     for field in ("prompt_tokens", "completion_tokens"):
         values = [window["usage"][field] for window in windows]
@@ -399,15 +436,18 @@ def main(argv=None):
         **({"windows": windows, "complete": True, "window_boundary_policy": "paragraph-v1",
             "empty_window_policy": "skip-whitespace-v1"}
            if settings["incremental"] else {}),
-        "source": os.path.basename(args.source),
+        "source": os.path.basename(args.source_name or args.source),
         "prepared_source_sha256": hashlib.sha256(text.encode()).hexdigest(),
         "strip_front_matter": args.strip_front_matter,
         "finish_reason": response.choices[0].finish_reason if response else None,
         "attempts": sum(w["attempts"] for w in windows) if windows else attempts,
         **({"usage_scope": "accepted_window_responses_only", "usage": usage_totals}
-           if settings["incremental"] else {"usage": {
-               "prompt_tokens": getattr(usage, "prompt_tokens", None),
-               "completion_tokens": getattr(usage, "completion_tokens", None)}}),
+           if settings["incremental"] else {
+               "usage": {"prompt_tokens": get_usage_count(usage, "prompt_tokens"),
+                         "completion_tokens": get_usage_count(usage, "completion_tokens")},
+               **({"prompt_tokens_suspect": True,
+                   "prompt_tokens_estimate": suspect["prompt_tokens_estimate"]}
+                  if suspect else {})}),
         "elapsed_s": round(time.time() - started, 1)}
     cast, legacy_dropped = get_cast_without_refused_aliases(cast)
     dropped.extend(legacy_dropped)

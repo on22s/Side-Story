@@ -215,6 +215,11 @@ class SoundDesignAssetStore:
 
     @contextmanager
     def open_verified_asset(self, asset_id, *, cancel_check=None):
+        with self.open_verified_files(asset_id, cancel_check=cancel_check) as (_, pcm, descriptor, evidence):
+            yield pcm, descriptor, evidence
+
+    @contextmanager
+    def open_verified_files(self, asset_id, *, cancel_check=None):
         """Verify and retain original/canonical files with detached admitted facts.
 
         Evidence comes from the same validated manifest row and held descriptors,
@@ -239,7 +244,7 @@ class SoundDesignAssetStore:
                 ('sha256', 'frames', 'frame_rate', 'channels', 'sample_width')}}
             _check_cancelled(cancel_check)
             evidence = {'source': dict(row['source']), 'canonical': dict(row['canonical'])}
-            yield opened[-1][1], descriptor, evidence
+            yield opened[0][1], opened[1][1], descriptor, evidence
             _check_cancelled(cancel_check)
             for path, stream, before in opened:
                 _ensure_plain_path(path, self.root)
@@ -295,10 +300,12 @@ class SoundDesignAssetStore:
                 display_name, cancel_check)
 
     def _import_source(self, document, facts, copy_into, display_name, cancel_check):
-        from sound_design_decode import decode_sound_design_asset, CONVERSION
+        from sound_design_decode import decode_sound_design_asset, is_current_sound_design_conversion
+        # An asset from an older conversion is kept for the cues that pin it,
+        # but re-importing its source builds a current one (#2841).
         for row in document['assets']:
             if (row['state'] == 'ready' and row['source'] == facts
-                    and row['canonical']['conversion'] == CONVERSION):
+                    and is_current_sound_design_conversion(row['canonical']['conversion'])):
                 with self.open_canonical(row['asset_id'], cancel_check=cancel_check) as (_, descriptor):
                     return descriptor
         if (len(document['assets']) >= MAX_ASSETS or get_sound_asset_storage_bytes(document)
