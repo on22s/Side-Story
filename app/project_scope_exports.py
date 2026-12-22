@@ -201,17 +201,32 @@ def _receipt_key(root, path):
 
 @contextmanager
 def export_reader_admission(root):
-    from book_state_transaction import ensure_book_state, is_book_state_admitted
+    from book_state_transaction import (ensure_book_state, is_book_state_admitted,
+                                        raise_if_book_journal_invalid)
     root = os.path.abspath(root)
     if is_book_state_admitted(root):
         yield
         return
+    entered = False
     try:
-        with ensure_book_state(root, timeout=0, recover=False):
+        with ensure_book_state(root, timeout=0, recover=False,
+                               guard=lambda: raise_if_book_journal_invalid(root)):
+            entered = True
             yield
     except TimeoutError as error:
         from fastapi import HTTPException
         raise HTTPException(status_code=409, detail='Book metadata is busy; retry the download.') from error
+    except ValueError as error:
+        if entered:
+            raise
+        from voice_storage import raise_book_fault
+        raise_book_fault(error)
+        from core import AppError
+        raise AppError(
+            409,
+            'Saved book state is unreadable. Reload or switch books before continuing; saved progress and audio have been preserved.',
+            key='error.book.chunk_snapshot_unreadable',
+        ) from error
 
 
 def read_book_state_bounded(root):
@@ -636,7 +651,7 @@ def set_journal_members(root, targets, backups, *, staged=None, receipts=None, s
     return members
 
 
-def write_set_journal(root, targets, backups, prior_ledger=None, committed=False, *,
+def write_set_journal(root, targets, backups, committed=False, *,
                       staged=None, sources=None, commit_check=None):
     root = Path(os.path.abspath(root))
     if committed:

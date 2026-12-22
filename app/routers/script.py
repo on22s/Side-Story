@@ -44,28 +44,30 @@ from xml.sax.saxutils import quoteattr
 from fastapi import APIRouter, BackgroundTasks, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from review_startup import (ReviewStartupTrace, CURRENT as REVIEW_STARTUP, read_trace, get_failure_log_path,
-                            record_failure, record_run_event, report_diagnostic_sink_failure)
+                            get_path_free_text, record_failure, record_run_event, report_diagnostic_sink_failure)
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, create_model
 
 from speaker_identity import get_normalized_speaker_label, get_saveable_alias_graph
-from speech_policy import SCENE_BREAK_MARKER, get_scene_break_text
+from scene_breaks import is_scene_break_ornament
+from speech_policy import SCENE_BREAK_MARKER
 from alias_registry_apply import (alias_registry_admission, get_alias_reasons,
                                   get_nickname_book_key, save_alias_reasons)
 from diagnostics import redact_text
-from llm_provider import (MANUAL_DATA_DIR_ENV, manual_llm_dir, is_manual_request_owner_alive,
+from llm_provider import (MANUAL_DATA_DIR_ENV, SERVING_EFFORT_LEVELS, _REASONING_EFFORT_MESSAGES,
+                          manual_llm_dir, is_manual_request_owner_alive,
                           get_effective_authorization, read_manual_pending_locked)
 from generation_checkpoint_deltas import load_generation_delta_checkpoint
 from generation_checkpoint_shards import (get_generation_checkpoint_artifacts,
                                            remove_generation_shard_checkpoint)
 from config_settings import load_app_config, get_llm_retry_delay_settings
-from generate_script import fix_mojibake, validate_generation_output_path
+from generate_script import fix_mojibake, get_display_finish_reason, validate_generation_output_path
 from lmstudio_settings import (ensure_ideal_settings, get_active_llm_config,
                                 get_failover_llm_config, get_planned_request_context)
 from llm_provider import get_run_fingerprint_identity
 from narrator_prompt import get_valid_narrator_name, is_narrator_attested
 from bracket_roles import (BRACKET_ROLES, BRACKET_ROLES_KEY, BRACKET_SHAPES, MODEL_SYSTEM_KEY,
-                           get_book_bracket_roles, get_bracket_gate_rows,
-                           get_bracket_paragraphs, get_bracket_role_rows, get_bracket_roles,
+                           get_book_bracket_roles, get_bracket_paragraphs,
+                           get_bracket_role_rows, get_bracket_roles,
                            get_html_hint_prompt, get_model_system_prompt, get_model_system_rows,
                            is_model_system_allowed, is_segment_type_allowed)
 from script_preflight import audit_unicode_text
@@ -87,6 +89,9 @@ from three_pass_generate import (_load_three_pass_checkpoint,
                                   get_receipt_checkpoint_fingerprint,
                                   get_named_from_answer,
                                   get_source_cut_plan, get_interrupted_checkpoint_cut,
+                                  get_layout_output_estimate, get_output_estimate_fields,
+                                  get_missing_resolutions, is_missing_resolutions,
+                                  get_step1_quote_resolutions, is_spec_literal_source_preserving,
                                   iter_chunk_quote_analyses, get_saved_plan_fields,
                                   get_segment_auto_quote_policy, get_inert_parser_fields,
                                   get_segment_chunk_digests,
@@ -116,12 +121,14 @@ import three_pass_run_spec
 from cast_list import get_cast_list_path, get_cast_list_path_for_digest, save_cast_list
 from default_prompts import (load_segment_prompts, load_attribute_prompts,
                              load_instruct_prompts)
-from pass_quality import (analyze_outer_quote_regions, get_checkpoint_segment_cut, get_system_mask_views,
+from pass_quality import (analyze_outer_quote_regions, get_checkpoint_segment_cut,
+                          get_segment_chunk_quality, get_system_mask_views,
                           get_system_quote_analysis,
                           index_head_check,
                           is_completed_prefix_matching as _completed_prefix_matches,
+                          is_segment_quality_accepted,
                           validate_attribution,
-                          validate_instruct, validate_segment_quality)
+                          validate_instruct)
 from speaker_identity import stabilize_speaker_identities
 from generate_script import LLMGenParams
 from utils import file_lock, is_nonverbal_text, is_path_inside
@@ -230,7 +237,8 @@ from review_script import (get_review_batching, get_review_entry_windows,
                            get_validated_context_setting, CONTEXT_MODE_CHARS, CONTEXT_MODE_ENTRIES,
                            DEFAULT_CONTEXT_ENTRIES)
 from utils import atomic_json_write, safe_load_json, secure_filename
-from voice_storage import raise_book_fault as _raise_script_book_fault, translate_voice_storage_errors
+from voice_storage import (raise_book_fault as _raise_script_book_fault, translate_book_storage_errors,
+                           translate_voice_storage_errors)
 
 
 logger = logging.getLogger("AlexandriaUI")
@@ -591,6 +599,7 @@ class _HTMLTextExtractor(HtmlFlowParser):
         self._skip_stack = []
         self._anchor_ids = frozenset(anchor_ids or ())
         self.anchor_counts = {}
+        self.hidden_anchors = set()
         # Ruby is narrated by ruby_text's rule (a kana reading replaces its
         # base), the same rule the read-aloud mapper applies.
         self._ruby = None
@@ -697,6 +706,11 @@ class _HTMLTextExtractor(HtmlFlowParser):
         if self._ruby is not None and self._ruby.end_tag(tag):
             self._flush_ruby()
 
+    def on_hidden_start(self, tag, attrs):
+        anchor_id = _get_anchor_id(tag, attrs) if self._anchor_ids else None
+        if anchor_id in self._anchor_ids:
+            self.hidden_anchors.add(anchor_id)
+
     @staticmethod
     def _is_explicit_divider(attrs):
         # Like _is_footnote_container, both checks recognize only literal
@@ -729,16 +743,7 @@ class _HTMLTextExtractor(HtmlFlowParser):
         return bool(set(attributes.get('class', '').split())
                     & cls.FOOTNOTE_CLASS_TOKENS)
 
-    @staticmethod
-    def _is_scene_break_ornament(text):
-        """Whether the text is the book's own scene-break rendering.
-
-        The speech splitter folds ornaments to a pause marker even when
-        punctuation surrounds them. Require a marker and no words or numbers
-        so an ornament embedded in prose leaves the rule's pause intact.
-        """
-        folded = get_scene_break_text(text or '')
-        return SCENE_BREAK_MARKER in folded and is_nonverbal_text(folded)
+    _is_scene_break_ornament = staticmethod(is_scene_break_ornament)
 
     @classmethod
     def _has_trailing_scene_break_ornament(cls, text):
@@ -1278,6 +1283,11 @@ def get_epub_resource_text_with_anchors(html_bytes, href, media_type, anchor_ids
         # Ruby is the one collector that must still emit at EOF.
         extractor.flush_unclosed_ruby()
         text, positions = extractor.get_text_with_anchor_positions()
+        if media_type != 'application/xhtml+xml':
+            # XHTML counts these in its own XML pass, before the extractor.
+            xml_stats.update(hidden_elements=extractor.hidden_elements,
+                             first_hidden_location=extractor.first_hidden_location,
+                             hidden_anchors=extractor.hidden_anchors)
         return text, positions, extractor.anchor_counts
 
     xml_stats = _get_new_xml_stats()
@@ -3213,8 +3223,8 @@ class GenerateScriptRequest(BaseModel):
     # Automatic replacement after a scoped Cancel. An explicit idle Start
     # Over keeps the existing request shape.
     expected_restart_claim_id: Optional[str] = Field(default=None, pattern=r'^[0-9a-f]{32}$')
-    # Explicit acknowledgment for a checkpoint predating selection identity.
-    # Both tokens must still match the checkpoint and selected book at retry.
+    # Confirmation for legacy Retry or a Generate conflict. A prompted Start
+    # over also binds the checkpoint token to the destination source and run.
     legacy_checkpoint_token: Optional[str] = Field(default=None, pattern=r'^[0-9a-f]{64}$')
     legacy_book_token: Optional[str] = Field(default=None, pattern=r'^[0-9a-f]{64}$')
 
@@ -3689,6 +3699,49 @@ def _require_script_sizing(refusal):
         raise HTTPException(status_code=400, detail=refusal)
 
 
+def _is_completed_other_selection_checkpoint(current_state, input_file):
+    """Return True when the on-disk checkpoint is a completed run for a different
+    verified selection (no unfinished work to preserve)."""
+    if not isinstance(current_state, dict):
+        return False
+    saved_selection = current_state.get('script_generation_selection')
+    if not isinstance(saved_selection, dict):
+        return False
+    from script_selection_binding import capture_generation_selection
+    try:
+        captured = capture_generation_selection(DATA_DIR, input_file)
+    except (OSError, ValueError):
+        return False
+    if saved_selection == captured:
+        return False
+    manifest = safe_load_json(three_pass_manifest_path(SCRIPT_PATH), None)
+    if (not isinstance(manifest, dict) or manifest.get('status') != 'complete'
+            or manifest.get('diagnostic_failures')):
+        return False
+    if get_script_recovery_manifest() is not None:
+        return False
+    try:
+        checkpoint = load_generation_delta_checkpoint(
+            three_pass_checkpoint_path(SCRIPT_PATH), locked=True)
+    except (OSError, ValueError, UnicodeError):
+        return False
+    return (isinstance(checkpoint, dict)
+            and checkpoint.get('stage') == 'done'
+            and checkpoint.get('failed') is None)
+
+
+def _get_discard_confirmation(captured, state):
+    """Bind the prompt to the interrupted run and new upload under both locks."""
+    return {
+        'book_token': captured['book_token'],
+        'checkpoint_token': get_script_recovery_token({
+            'selection': captured,
+            'attempt': _get_recovery_attempt_id(state),
+            'checkpoint': get_current_generation_checkpoint(locked=True),
+        }),
+    }
+
+
 def start_script_generation(background_tasks: BackgroundTasks, input_file: str,
                             request: Optional[GenerateScriptRequest],
                             require_recovery: bool = False, *, defer_start_over_cleanup=False):
@@ -3737,10 +3790,10 @@ def start_script_generation(background_tasks: BackgroundTasks, input_file: str,
             except (OSError, ValueError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        # Auto can require a model under one issuing policy and skip it under
-        # another. Size a resumed run only after obtaining its saved plan.
-        check_saved_plan = settings["segmentation"] in ("auto", "quotes")
-        sized_fresh = (not check_saved_plan or (request and request.start_over)
+        # Size a resumed run only after obtaining its saved plan: Auto can
+        # require a model under one issuing policy and skip it under another,
+        # and every mode replays its saved layout on its saved estimate (#3433).
+        sized_fresh = ((request and request.start_over)
                        or not os.path.lexists(three_pass_checkpoint_path(SCRIPT_PATH)))
         if sized_fresh:
             _require_script_sizing(check_sizing(settings))
@@ -3751,6 +3804,11 @@ def start_script_generation(background_tasks: BackgroundTasks, input_file: str,
         with ensure_book_state(DATA_DIR), file_lock(three_pass_checkpoint_path(SCRIPT_PATH)):
             starts_over = request is not None and request.start_over
             explicit_discard = starts_over and not require_recovery
+            if (not explicit_discard and not require_recovery
+                    and os.path.isfile(three_pass_checkpoint_path(SCRIPT_PATH))):
+                initial_state = safe_load_json(os.path.join(DATA_DIR, "state.json"), {})
+                if _is_completed_other_selection_checkpoint(initial_state, input_file):
+                    explicit_discard = True
             resumes_checkpoint = os.path.lexists(three_pass_checkpoint_path(SCRIPT_PATH)) and not explicit_discard
             # A fenced checkpoint must never be replayed by any launcher path
             # that can reuse it, not just explicit Retry. Ordinary Generate
@@ -3826,11 +3884,10 @@ def start_script_generation(background_tasks: BackgroundTasks, input_file: str,
                 saved_receipt = None
             saved_checkpoint = (get_current_generation_checkpoint(locked=True)
                                 if resumes_checkpoint and saved_receipt is None else None)
-            if not require_recovery and check_saved_plan:
+            if not require_recovery:
                 if resumes_checkpoint:
-                    plan = (get_source_cut_plan(saved_receipt["spec"]) if saved_receipt
-                            else get_native_checkpoint_plan(saved_checkpoint))
-                    _require_script_sizing(check_sizing({**settings, "relocate_source_cuts": plan}))
+                    _require_script_sizing(check_sizing(get_resume_sizing_settings(
+                        {**settings, "saved_layout": True}, saved_receipt, saved_checkpoint)))
                 elif not sized_fresh:
                     _require_script_sizing(check_sizing(settings))
             if saved_receipt is None and reads_recovery:
@@ -3858,12 +3915,19 @@ def start_script_generation(background_tasks: BackgroundTasks, input_file: str,
                              if startup_cancel['allows_restart'] else None)
                 if grant != {'claim_id': expected_restart, 'selection': captured}:
                     _refuse_script_restart()
-            if (not require_recovery and not (request is not None and request.start_over)
+            if (not require_recovery and not explicit_discard
                     and os.path.isfile(three_pass_checkpoint_path(SCRIPT_PATH))
                     and current_state.get('script_generation_selection') != captured):
-                raise HTTPException(status_code=409, detail=(
-                    'Existing generation progress belongs to another or unverified selection. '
-                    'The checkpoint was preserved; review it before starting over.'))
+                raise AppError(409,
+                               'Saved progress could not be verified for resume; the checkpoint was preserved. '
+                               'Start over discards the saved progress and starts a new run.',
+                               key='safety.generation.recovery_evidence_refusal',
+                               data={'discard_confirmation': _get_discard_confirmation(captured, current_state)})
+            if starts_over and (request.legacy_checkpoint_token or request.legacy_book_token):
+                confirmation = _get_discard_confirmation(captured, current_state)
+                if (request.legacy_checkpoint_token != confirmation['checkpoint_token']
+                        or request.legacy_book_token != confirmation['book_token']):
+                    _refuse_script_restart()
             original = current_state.get('script_generation_selection') if require_recovery else captured
             if require_recovery and original is None:
                 checkpoint = get_current_generation_checkpoint(locked=True)
@@ -3888,14 +3952,14 @@ def start_script_generation(background_tasks: BackgroundTasks, input_file: str,
                     base, _ = capture_scope_file(DATA_DIR, os.path.relpath(SCRIPT_PATH, DATA_DIR),
                                                  limit=512 * 1024**2)
                 if (os.path.isfile(three_pass_checkpoint_path(SCRIPT_PATH))
-                        and not (request is not None and request.start_over and not require_recovery)
+                        and not explicit_discard
                         and 'script_generation_base_sha256' in current_state
                         and current_state['script_generation_base_sha256'] != base['sha256']):
                     raise HTTPException(status_code=409, detail=(
                         'The script changed since this checkpoint was started. '
                         'The edit and saved progress were preserved; use Start over in Generate to begin again.'))
                 if (os.path.isfile(three_pass_checkpoint_path(SCRIPT_PATH))
-                        and not (request is not None and request.start_over and not require_recovery)):
+                        and not explicit_discard):
                     from three_pass_generate import _refuse_checkpoint_replay_over_edited_publication
                     try:
                         _refuse_checkpoint_replay_over_edited_publication(SCRIPT_PATH)
@@ -3966,7 +4030,7 @@ def start_script_generation(background_tasks: BackgroundTasks, input_file: str,
                 # A fresh run establishes a new cast baseline, clearing any
                 # stale-recovery flag left by a roster approval.
                 if not require_recovery and (
-                        starts_over
+                        explicit_discard
                         or not os.path.isfile(three_pass_checkpoint_path(SCRIPT_PATH))):
                     state.pop(RECOVERY_CAST_INVALIDATED, None)
                 state.pop(_SCRIPT_RESTART_GRANT, None)
@@ -4476,12 +4540,90 @@ def get_script_recovery_token(checkpoint):
                                      allow_nan=False).encode("utf-8")).hexdigest()
 
 
+_ROW_ROLE_RULES = ("quoted_must_be_spoken", "unquoted_must_be_narrator")
+_RECOVERY_QUOTE_RULES = {
+    "quote_region_misclassified": (*_ROW_ROLE_RULES, "auto_quote_roles", "displayed_object",
+                                   "sibling_regions", "nested_pair_only", "unverified_dash_speech"),
+    "mixed_quote_region": (*_ROW_ROLE_RULES, "unresolved_single_boundary"),
+    "crosses_quote_boundary": _ROW_ROLE_RULES,
+}
+
+
+def get_recovery_quote_rules(record):
+    """Only publish known rule names beside codes this unit actually failed."""
+    evidence = record.get("rejection_evidence")
+    codes = record.get("failure_codes")
+    if not isinstance(evidence, list) or not isinstance(codes, list):
+        return {}
+    rules = {}
+    for item in evidence:
+        if not isinstance(item, dict):
+            continue
+        code, rule = item.get("check"), item.get("rule")
+        if (isinstance(code, str) and rule in _RECOVERY_QUOTE_RULES.get(code, ())
+                and code in codes):
+            names = rules.setdefault(code, [])
+            if rule not in names:
+                names.append(rule)
+    return rules
+
+
+def get_recovery_error_message(record):
+    """Return only allowlisted provider diagnostic keys and safe values."""
+    if not isinstance(record, dict):
+        return {}
+    key = record.get("message_key")
+    if type(key) is not str or key not in _REASONING_EFFORT_MESSAGES:
+        return {}
+    values = {}
+    if key == "error.llm.effort_levels":
+        raw_values = record.get("message_values")
+        raw_levels = raw_values.get("levels") if isinstance(raw_values, dict) else None
+        if not isinstance(raw_levels, str):
+            return {}
+        levels = [part.strip() for part in raw_levels.split(",")]
+        if (len(levels) > len(SERVING_EFFORT_LEVELS)
+                or any(level not in SERVING_EFFORT_LEVELS for level in levels)):
+            return {}
+        values = {"levels": ", ".join(levels)}
+    return {
+        "message_key": key,
+        "message_values": values,
+        "error": _REASONING_EFFORT_MESSAGES[key].format(**values),
+    }
+
+
 def build_recovery_detail(checkpoint):
     """What the recovery panel shows for the failed chunk (issue #522 s23):
     where it failed, every attempt with its HTTP status and category, the
     chunk's source, and the exact pass-1 prompt so it can be copied."""
     failed = checkpoint["failed"]
-    attempts = failed.get("attempts") or []
+    attempts = []
+    diagnostics = {}
+    segment = failed.get("pass") == "segment"
+    for attempt in failed.get("attempts") or []:
+        row = {k: attempt.get(k) for k in (
+            "attempt", "outcome", "error_category", "http_status", "error",
+            "failure_codes", "finish_reason", "completion_tokens",
+            "effective_max_tokens", "next_retry_seconds", "elapsed_seconds")}
+        # A provider can put arbitrary reply text in the finish reason on any step (#3386).
+        row["finish_reason"] = get_display_finish_reason(row["finish_reason"])
+        if segment:
+            # Provider exceptions can contain local paths. Keep the category and HTTP status.
+            row["error"] = None
+            if rules := get_recovery_quote_rules(attempt):
+                row["quote_rules"] = rules
+        if error_message := get_recovery_error_message(attempt):
+            row.update(error_message)
+        attempts.append(row)
+    if segment:
+        if rules := get_recovery_quote_rules(failed):
+            diagnostics["quote_rules"] = rules
+        reason = failed.get("stop_reason")
+        if reason in ("deterministic_repeat", "retries_exhausted", "split_exhausted",
+                      "token_budget_exhausted", "reasoning_overflow", "source_cut",
+                      "recombination_rejected", "api_error"):
+            diagnostics["stop_reason"] = reason
     last = attempts[-1] if attempts else {}
     llm = get_active_llm_config(load_app_config(CONFIG_PATH))
     if failed.get("pass") in ("attribute", "instruct"):
@@ -4496,7 +4638,7 @@ def build_recovery_detail(checkpoint):
             # API-error attempts retain the actual dispatched request, including
             # custom templates, surround and retry feedback. Do not reconstruct
             # that request using today's settings or default prompts.
-            request = last.get("request") or {}
+            request = failed["attempts"][-1].get("request") if attempts else None
             if (isinstance(request, dict)
                     and isinstance(request.get("system_prompt"), str)
                     and isinstance(request.get("user_prompt"), str)):
@@ -4525,17 +4667,17 @@ def build_recovery_detail(checkpoint):
         **({MODEL_SYSTEM_KEY: True} if is_model_system_allowed(failed) else {}),
         **unit,
         "chunks_done": checkpoint.get("chunks_done"),
+        **diagnostics,
         "failure_codes": failed.get("failure_codes") or [],
         "reason": failed.get("reason"),
         "last_error": {"category": last.get("error_category"),
                        "http_status": last.get("http_status"),
                        "outcome": last.get("outcome"),
-                       "error": last.get("error")},
-        "attempts": [{k: a.get(k) for k in (
-            "attempt", "outcome", "error_category", "http_status", "error",
-            "failure_codes", "finish_reason", "completion_tokens",
-            "effective_max_tokens", "next_retry_seconds", "elapsed_seconds")}
-            for a in attempts],
+                       "error": last.get("error"),
+                       **({"message_key": last["message_key"],
+                           "message_values": last["message_values"]}
+                          if "message_key" in last else {})},
+        "attempts": attempts,
         "prompt": {"system": sys_prompt, "user": user_prompt},
         "retry_profile": {
             "api_retry_limit": llm.get("api_retry_limit"),
@@ -4559,7 +4701,7 @@ _IDENTITY_KEYS = frozenset({field.name for field in dataclasses.fields(LLMGenPar
     'chunks_attempted', 'chunks_total', 'digest', 'failover_model', 'failover_used', 'fingerprint',
     'first_person_narrator', 'instruct_context_chars', 'instruct_system', 'instruct_target_chars',
     'instruct_user', 'keep_scope', 'literal_source_preserving', 'llm_profile', 'model_binding',
-    'model_name', 'model_profile', 'options', 'overrides', 'params', 'pipeline',
+    'model_name', 'model_profile', 'native_cut_plan', 'options', 'overrides', 'params', 'pipeline',
     'prepared_text_sha256', 'primary_model', 'profile_context_length', 'profile_output_ceiling',
     'prompts', 'relocate_source_cuts', 'run_id', 'schema', 'secondary_endpoint', 'secondary_model',
     'segment_system', 'segment_user', 'settings', 'settings_sha256', 'sha256', 'source_path',
@@ -4696,8 +4838,8 @@ def _refuse_recovery_evidence(cause=None, *, field=None, expected=_NOT_COMPARED,
                               found=_NOT_COMPARED):
     record_recovery_refusal('evidence', field, expected, found)
     raise AppError(409,
-                   'The failed batch evidence is malformed; the checkpoint was preserved. '
-                   'Start a new run.',
+                   'Saved progress could not be verified for resume; the checkpoint was preserved. '
+                   'Start over discards the saved progress and starts a new run.',
                    key='safety.generation.recovery_evidence_refusal') from cause
 
 
@@ -4875,6 +5017,7 @@ def _get_admitted_chunk_records(prepared_text, spec=None):
     if spec is not None:
         params = LLMGenParams(**spec['params'])
         chunk_size = spec['chunk_size']
+        context_windows = (spec.get('context_rescue') or {}).get('context_rescue_windows')
     else:
         config = load_app_config(CONFIG_PATH)
         settings = resolve_three_pass_generation_settings(config)
@@ -4883,12 +5026,36 @@ def _get_admitted_chunk_records(prepared_text, spec=None):
         params = get_three_pass_run_params(
             config, {'context_length': llm.get('context_length')},
             get_active_reasoning_effort(), settings)
+        context_windows, _ = get_context_rescue_settings(config.get('generation') or {})
+    # Without a receipt this reads live settings for a run admitted before
+    # receipts, whose layout was planned with the old estimate (#3433).
     return get_segment_chunk_records(prepared_text, chunk_size, params,
-                                     relocate_source_cuts=get_source_cut_plan(spec))
+                                     relocate_source_cuts=get_source_cut_plan(spec),
+                                     count_unspaced_scripts=get_layout_output_estimate(spec),
+                                     context_windows=context_windows)
 
 
 def _admitted_chunk_texts(prepared_text, spec=None):
     return [record['text'] for record in _get_admitted_chunk_records(prepared_text, spec)]
+
+
+def get_resume_sizing_settings(settings, saved_receipt, checkpoint):
+    """Size a run that has saved progress on the layout its worker plans (#3433):
+    the saved cut plan and the estimate that planned it, every chunk counted.
+
+    The worker plans with these whether it resumes the checkpoint or starts the
+    same layout again, so nothing here depends on that choice."""
+    if saved_receipt is not None:
+        saved = saved_receipt["spec"]
+        plan = get_source_cut_plan(saved)
+    else:
+        saved = (checkpoint or {}).get("fingerprint")
+        plan = get_native_checkpoint_plan(checkpoint)
+    try:
+        count_unspaced = get_layout_output_estimate(saved if isinstance(saved, dict) else None)
+    except ValueError as error:
+        _refuse_recovery_identity(error, field='checkpoint.fingerprint.output_estimate')
+    return {**settings, "relocate_source_cuts": plan, "count_unspaced_scripts": count_unspaced}
 
 
 def get_native_checkpoint_plan(checkpoint):
@@ -4901,6 +5068,12 @@ def get_native_checkpoint_plan(checkpoint):
 
 def get_spec_auto_quote_policy(spec):
     return get_segment_auto_quote_policy(spec["params"], get_source_cut_plan(spec))
+
+
+def get_spec_segment_controls(spec):
+    """-> the Step 1 controls an admitted run's worker used, for recovery checks."""
+    return dict(spec['params'], auto_quote_roles=get_spec_auto_quote_policy(spec),
+                literal_source_preserving=is_spec_literal_source_preserving(spec))
 
 
 def _get_verified_checkpoint_cut(checkpoint, admitted_records, spec, *, legacy=False):
@@ -4917,10 +5090,18 @@ def _get_verified_checkpoint_cut(checkpoint, admitted_records, spec, *, legacy=F
         _refuse_recovery_evidence(
             field='checkpoint.stage.partial_segment' if in_range else 'checkpoint.chunks_done.range',
             expected=len(admitted_records), found=chunks_done)
+    segment_controls = get_spec_segment_controls(spec)
+    chunk_texts = [record['text'] for record in admitted_records]
+    quote_resolutions = get_step1_quote_resolutions(chunk_texts, segment_controls, chunks_done)
     if not _completed_prefix_matches(
-            checkpoint.get('segmented'), [record['text'] for record in admitted_records],
+            checkpoint.get('segmented'), chunk_texts,
             chunks_done, auto_quote_roles=get_spec_auto_quote_policy(spec),
-            bracket_roles=spec["params"].get("bracket_roles"), model_system=is_model_system_allowed(spec["params"])):
+            bracket_roles=spec["params"].get("bracket_roles"), model_system=is_model_system_allowed(spec["params"]),
+            segment_controls=segment_controls,
+            quote_resolutions=quote_resolutions,
+            resolutions=(get_missing_resolutions(quote_resolutions) if is_missing_resolutions(checkpoint)
+                         else checkpoint.get('resolutions')),
+            segment_chunk_counts=checkpoint.get('segment_chunk_counts')):
         _refuse_recovery_evidence(field='checkpoint.segmented')
     params = spec['params']
     # Older workers could save the failed unit's quote controls without a
@@ -5050,10 +5231,13 @@ def resolve_authoritative_run_spec(prepared_text, input_file, options, captured,
     }
     if saved_receipt:
         plan = get_source_cut_plan(saved_receipt['spec'])
+        count_unspaced = get_layout_output_estimate(saved_receipt['spec'])
     elif legacy_runtime or legacy_layout:
         plan = native_plan
+        count_unspaced = get_layout_output_estimate(native_identity if isinstance(native_identity, dict) else None)
     else:
         plan = True
+        count_unspaced = True
     if legacy_runtime:
         from dataclasses import replace
         narrator = options.get('first_person_narrator')
@@ -5068,6 +5252,7 @@ def resolve_authoritative_run_spec(prepared_text, input_file, options, captured,
             **dict(fingerprint_controls, attribute_prompt_texts=identity_texts,
                    first_person_narrator=narrator, speaker_traits=is_speaker_traits_prompt(attribute_texts)))
         native_fingerprint.update(get_saved_plan_fields(plan, params=identity_params))
+        native_fingerprint.update(get_output_estimate_fields(count_unspaced, prepared_text))
         # The saved identity is the receipt's, or the native checkpoint's on upgrade.
         saved_identity = saved_receipt['fingerprint'] if saved_receipt is not None else native_identity
         if isinstance(saved_identity, dict):
@@ -5081,7 +5266,7 @@ def resolve_authoritative_run_spec(prepared_text, input_file, options, captured,
             **fingerprint_controls)
     secondary = get_failover_llm_config(config) or {}
     resolved = three_pass_run_spec.canonical_spec(
-        relocate_source_cuts=plan,
+        relocate_source_cuts=plan, count_unspaced_scripts=count_unspaced,
         prepared_text=prepared_text, model_name=llm.get('model_name'),
         chunk_size=settings['chunk_size'], params=params, options=options,
         settings=settings, llm_profile=llm,
@@ -5237,8 +5422,7 @@ def _get_interrupted_legacy_cut(checkpoint, state):
     spec = verified['spec']
     records = _get_admitted_chunk_records(prepared, spec)
     try:
-        return get_interrupted_checkpoint_cut(records, checkpoint, dict(
-            spec['params'], auto_quote_roles=get_spec_auto_quote_policy(spec)))
+        return get_interrupted_checkpoint_cut(records, checkpoint, get_spec_segment_controls(spec))
     except ValueError:
         _refuse_recovery_evidence(field='checkpoint.segmented.cut')
 
@@ -5590,11 +5774,7 @@ def ensure_recovery_identity_pair(checkpoint, manifest, state, *, allow_retry_on
             if expected_pass == 'instruct':
                 if not isinstance(annotated, list) or len(annotated) > len(named):
                     _refuse_recovery_evidence(field='checkpoint.annotated')
-                # This cannot fire today. Every index passed the segmented range
-                # check and named has the same length. Keep guarding named[index]
-                # in case either earlier check changes.
-                if any(type(index) is not int or not 0 <= index < len(named) for index in indices):
-                    _refuse_recovery_evidence(field='checkpoint.failed.indices.named_range')
+                # The segmented range check covers named too after the length check.
                 for position, index in enumerate(indices):
                     retained = named[index]
                     frozen_entry = entries[position]
@@ -5637,11 +5817,19 @@ def ensure_recovery_identity_pair(checkpoint, manifest, state, *, allow_retry_on
                                           found=progress['chunks_completed'])
             chunks = manifest.get('chunks')
             resolutions = checkpoint.get('resolutions') or []
+            is_unlabelled = is_missing_resolutions(checkpoint)
+            if is_unlabelled:
+                # The quote marks still settle some labels; None marks a label
+                # that nothing left can prove (#3645).
+                resolutions = get_step1_quote_resolutions(
+                    admitted_chunks, get_spec_segment_controls(spec), checkpoint['chunks_done'])
+                resolutions += ['fail'] if expected_pass == 'segment' else []
             if isinstance(chunks, list):
-                if len(chunks) != len(resolutions) or any(
+                if not isinstance(resolutions, list) or len(chunks) != len(resolutions) or any(
                         not isinstance(row, dict) or (
                             row.get('resolution') != value
-                            and row.get('resolution') != 'pending')
+                            and row.get('resolution') != 'pending'
+                            and not (is_unlabelled and value is None))
                         for row, value in zip(chunks, resolutions)):
                     _refuse_recovery_identity(field='manifest.chunks')
     return fingerprint, chunk_count, retry_only, admitted_records, source_cut, spec
@@ -5880,6 +6068,140 @@ def _recovery_boundary_guard(snapshot):
     return guard
 
 
+_SKIP_ELISION = re.compile(r"(?:[OdDlLjnscmt]|qu)")
+_SKIP_ENDING = re.compile(r"(?ai:s|t|re|ve|ll|d|m)")
+
+
+def _is_skip_word_apostrophe(word, index):
+    stem, tail = word[:index], word[index + 1:]
+    # Check the base of the preceding letter without changing the saved text.
+    left = len(stem) - 1
+    while left >= 0 and unicodedata.category(stem[left]).startswith("M"):
+        left -= 1
+    if left < 0 or not tail:
+        return False
+
+    before, after = stem[left], tail[0]
+    if any(not c.isalpha() or not unicodedata.name(c, "").startswith(("LATIN ", "GREEK ", "CYRILLIC "))
+           for c in (before, after)):
+        return False
+
+    # A combining mark cannot end an ASCII suffix, but the complete
+    # grapheme can still start an elided name such as O'Ṫoole.
+    return bool((_SKIP_ENDING.fullmatch(tail) and unicodedata.name(before).startswith("LATIN "))
+                or _SKIP_ELISION.fullmatch(stem))
+
+
+# Skip may save unmarked text as one narration row (#3267). This is an allow
+# list, not a list of quote look-alikes: any other character, in the source
+# or its NFKC form, keeps the gate's refusal. Dashes and line separators
+# other than LF can mark dialogue, so they are not on it.
+_SKIP_PLAIN_PUNCTUATION = frozenset(".,!?;:()\u2026")
+_SKIP_PLAIN_WHITESPACE = frozenset(" \t\n\r")
+_SKIP_APOSTROPHES = frozenset("'\u2019")
+_SKIP_LETTERS = ("Lu", "Ll", "Lt", "Lo")
+# Letters drawn like quote marks or dashes inside a run of their own
+# script, which the script rule below cannot see: the Latin saltillo pair,
+# the Canadian syllabics finals U+141E-U+142A (acute, grave, half rings,
+# double strokes, a horizontal stroke) and the Devanagari headstroke. A
+# look-alike from another script is the script rule's job; don't add it here.
+_SKIP_QUOTE_LIKE_LETTERS = frozenset(
+    "\ua78b\ua78c\ua8fb" + "".join(chr(code) for code in range(0x141E, 0x142B)))
+
+
+def _get_skip_char_kinds(text, *, composed=False):
+    """Classify each character for Skip: "plain", "apostrophe" or None.
+
+    A combining mark is plain only on a letter. In the composed form it must
+    also belong to its letter's script. A generic mark's name starts with
+    COMBINING, never a script, so one that NFKC could not fold into the
+    letter stays None."""
+    kinds = []
+    base = None
+    for index, char in enumerate(text):
+        category = unicodedata.category(char)
+        if category in ("Mn", "Mc"):
+            same_script = base and unicodedata.name(char, "").split(" ")[0] == base
+            kinds.append("plain" if base and (not composed or same_script) else None)
+            continue
+        if char in _SKIP_APOSTROPHES:
+            kind = "apostrophe"
+        elif ((category in _SKIP_LETTERS and char not in _SKIP_QUOTE_LIKE_LETTERS) or category == "Nd"
+              or char in _SKIP_PLAIN_WHITESPACE or char in _SKIP_PLAIN_PUNCTUATION):
+            kind = "plain"
+        elif char == "-":
+            # Only a hyphen inside a word: a letter (with any marks) before it
+            # and a letter after it.
+            after = text[index + 1:index + 2]
+            kind = "plain" if base and after and unicodedata.category(after) in _SKIP_LETTERS else None
+        else:
+            kind = None
+        base = unicodedata.name(char, "").split(" ")[0] if kind and category in _SKIP_LETTERS else None
+        kinds.append(kind)
+    return kinds
+
+
+def _is_unmarked_skip_source(source):
+    if not source.strip():
+        return False
+    for composed, text in ((False, source), (True, unicodedata.normalize("NFKC", source))):
+        # Classify every character before any word evidence. Even two
+        # apparent contractions can delimit speech across words.
+        kinds = _get_skip_char_kinds(text, composed=composed)
+        if None in kinds or kinds.count("apostrophe") > 1:
+            return False
+        start = 0
+        mark = None
+        for index, char in enumerate(text + " "):
+            if index < len(text) and kinds[index] == "apostrophe":
+                mark = index - start
+                continue
+            if char.isalnum() or unicodedata.category(char).startswith("M"):
+                continue
+            if mark is not None:
+                if not _is_skip_word_apostrophe(text[start:index], mark):
+                    return False
+                mark = None
+            start = index + 1
+    return _has_consistent_skip_scripts(unicodedata.normalize("NFC", source))
+
+
+def _get_skip_letter_script(char):
+    """Return a letter's script, the first word of its name, or None for Hangul jamo."""
+    name = unicodedata.name(char, "")
+    if name.startswith(("HANGUL ", "HALFWIDTH HANGUL ")) and not name.startswith("HANGUL SYLLABLE "):
+        return None
+    return name.split(" ")[0]
+
+
+def _has_consistent_skip_scripts(text):
+    """Check that each letter run is one script and each script has a word.
+
+    A letter of another script drawn like a quote mark or a dash (a Duployan
+    affix, CJK "one", a Runic twig) stands alone or sticks to a word of the
+    text's own script, or is doubled like a dash. Every script in the text
+    must therefore appear in a run of two or more different letters, and a
+    run must not mix scripts. Combining marks stay in their run but are not
+    counted; anything else ends it. Korean prose is written in syllables,
+    so a Hangul jamo letter refuses."""
+    has_word = {}
+    run = []
+    for char in text + " ":
+        category = unicodedata.category(char)
+        if category in _SKIP_LETTERS:
+            letter_script = _get_skip_letter_script(char)
+            if letter_script is None:
+                return False
+            run.append((letter_script, char))
+        elif run and not category.startswith("M"):
+            scripts = {letter_script for letter_script, _ in run}
+            if len(scripts) > 1:
+                return False
+            has_word[run[0][0]] = has_word.get(run[0][0], False) or len({char for _, char in run}) > 1
+            run = []
+    return all(has_word.values())
+
+
 def apply_manual_recovery(entries, resolution, expected_checkpoint_token=None,
                           *, pass_fallback=False, admission_selection=None,
                           admission_snapshot=None):
@@ -5913,6 +6235,11 @@ def apply_manual_recovery(entries, resolution, expected_checkpoint_token=None,
         fingerprint, chunk_count, _, admitted_records, source_cut, spec = ensure_recovery_identity_pair(
             checkpoint, manifest, get_recovery_state())
         ensure_recovery_selection_unchanged(admission_selection)
+        if admitted_records and is_missing_resolutions(checkpoint):
+            # The next check reads a label for every completed chunk (#3645).
+            checkpoint["resolutions"] = get_missing_resolutions(get_step1_quote_resolutions(
+                [record["text"] for record in admitted_records], get_spec_segment_controls(spec),
+                checkpoint["chunks_done"]))
         failed = checkpoint["failed"]
         if source_cut is not None and failed.get("pass") != "segment":
             return {"accepted": False, "report": {"passed": False, "findings": [source_cut]}}
@@ -5977,13 +6304,16 @@ def apply_manual_recovery(entries, resolution, expected_checkpoint_token=None,
                                     'inside a quotation, so a skipped or pasted split cannot be checked. '
                                     'Use Start over to generate the script again. The checkpoint was preserved.',
                                key='safety.generation.recovery_quote_depth_unknown')
-            quoted = failed.get("quoted_must_be_spoken", True)
-            unquoted = failed.get("unquoted_must_be_narrator", True)
             chunk_analysis = marks = None
-            policy = get_spec_auto_quote_policy(spec)
-            controls = (spec or {}).get("params") or {}
-            bracket_roles = get_bracket_roles(controls.get("bracket_roles"))
-            model_system = is_model_system_allowed(controls)
+            segment_controls = get_spec_segment_controls(spec)
+            # Older workers could save the failed unit's quote controls without a
+            # receipt; keep them, as the failed unit's own gate did.
+            segment_controls["quoted_must_be_spoken"] = failed.get("quoted_must_be_spoken", True)
+            segment_controls["unquoted_must_be_narrator"] = failed.get("unquoted_must_be_narrator", True)
+            policy = segment_controls["auto_quote_roles"]
+            bracket_roles = get_bracket_roles(segment_controls.get("bracket_roles"))
+            model_system = is_model_system_allowed(segment_controls)
+            unmarked_skip = False
             if admitted_records:
                 analyses = iter_chunk_quote_analyses(
                     [record["text"] for record in admitted_records], auto_quote_roles=policy or False,
@@ -5997,35 +6327,47 @@ def apply_manual_recovery(entries, resolution, expected_checkpoint_token=None,
                          else analyze_outer_quote_regions(failed["source"]))
                 entries = [{"type": r["type"], "text": r["text"].strip()}
                            for r in marks["regions"] if r.get("text", "").strip()]
-            # The run's bracket choice (#2808), read and applied as generation
-            # does: the gate reads its view, and the saved rows carry the role.
+                # Skip itself authorizes one intact row for unmarked text
+                # (#3267). Never replace a split or a partially answered unit.
+                if (not marks["regions"] and not marks["initial_depth"] and not failed.get("entries")
+                        and (failed["chunk"] > 1 or not checkpoint.get("segmented"))
+                        and not is_marks_split_unvouched(chunk_analysis or marks)
+                        and _is_unmarked_skip_source(failed["source"])):
+                    entries = [{"type": "NARRATOR", "text": failed["source"]}]
+                    unmarked_skip = True
+            # The gate still reads the run's bracket choice (#2808). Only
+            # Skip's intact narration row bypasses the later role rewrite.
+            system_analysis = chunk_analysis
             if model_system and isinstance(entries, list):
-                chunk_analysis = get_system_quote_analysis(
+                system_analysis = get_system_quote_analysis(
                     failed["source"], entries, chunk_analysis or analyze_outer_quote_regions(
                         failed["source"], auto_quote_roles=policy or False), auto_quote_roles=policy or False)
-            # Each smallest SYSTEM mask is one reading of the chunk, with its
-            # own bracket view; the reply must pass under each (#3130).
-            reports = []
-            for number, view in enumerate(get_system_mask_views(chunk_analysis)):
-                paragraphs = (get_bracket_paragraphs(
-                    failed["source"], view or analyze_outer_quote_regions(failed["source"]), bracket_roles)
-                    if bracket_roles and isinstance(entries, list) else [])
-                if not number:
-                    bracket_paragraphs = paragraphs
-                # Step 1's analysis carries the opening depth and limits unpaired
-                # stretches to Auto, with the same book-end handling (#2713, #2815).
-                reports.append(validate_segment_quality(
-                    failed["source"], get_bracket_gate_rows(failed["source"], entries, paragraphs)
-                    if paragraphs else entries, source_cut=source_cut, model_system=model_system,
-                    quote_analysis=view,
-                    auto_quote_roles=policy if view and view.get("auto_quote_spans") else False,
-                    quoted_must_be_spoken=quoted, unquoted_must_be_narrator=unquoted))
-            # A dropped run of words (#1921) triggers retries during generation;
-            # a pasted recovery reply with only that finding is accepted as before.
-            for report in reports:
-                if not report.get("passed") and {
-                        finding.get("code") for finding in report.get("findings") or []} != {"missing_source_run"}:
-                    return {"accepted": False, "report": report}
+            paragraph_view = next(iter(get_system_mask_views(system_analysis)), None)
+            bracket_paragraphs = (get_bracket_paragraphs(
+                failed["source"], paragraph_view or analyze_outer_quote_regions(failed["source"]), bracket_roles)
+                if bracket_roles and isinstance(entries, list) else [])
+            # One gate for paste and recovery (Rule 15): the run's own controls,
+            # including literal source preservation, bracket roles, the SYSTEM
+            # readings and lexical quote classification. A dropped run of words
+            # (#1921) triggers retries during generation; recovery refuses those
+            # rows too (#3250), so a paste must pass the same gate the next
+            # recovery check applies. The gate report is returned so the user
+            # can fix the paste on the same page. An older checkpoint without
+            # admitted records keeps its analysis-free quote gate.
+            gate_analysis = chunk_analysis
+            gate_controls = segment_controls
+            if gate_analysis is None:
+                if model_system:
+                    gate_analysis = system_analysis
+                elif segment_controls.get("segmentation") == "lexical":
+                    gate_analysis = analyze_outer_quote_regions(
+                        failed["source"], auto_quote_roles=policy or False)
+                else:
+                    gate_controls = dict(segment_controls, auto_quote_roles=False)
+            report = get_segment_chunk_quality(
+                failed["source"], entries, gate_analysis, gate_controls, source_cut=source_cut)
+            if not is_segment_quality_accepted(report):
+                return {"accepted": False, "report": report}
             if pass_fallback and is_marks_split_unvouched(marks):
                 # Skip may not guess where the quote decision abstains, with
                 # or without the quote controls (#2700).
@@ -6033,13 +6375,20 @@ def apply_manual_recovery(entries, resolution, expected_checkpoint_token=None,
                     "code": "unvouched_quote_split", "entry_number": 1,
                     "message": "The quote marks do not settle which text is speech."}]}}
             rows = [{"type": e["type"], "text": e["text"]} for e in entries]
-            if bracket_paragraphs:
+            if bracket_paragraphs and not unmarked_skip:
                 rows, _ = get_bracket_role_rows(
                     failed["source"], rows, bracket_paragraphs, origin="marks" if pass_fallback else "paste")
             if model_system:
                 rows = get_model_system_rows(rows)
             checkpoint["segmented"] = list(checkpoint.get("segmented") or []) + rows
             checkpoint["chunks_done"] = int(failed["chunk"])
+            if isinstance(checkpoint.get("segment_chunk_counts"), list):
+                chunk_counts = list(checkpoint["segment_chunk_counts"])
+                if len(chunk_counts) >= failed["chunk"]:
+                    chunk_counts[failed["chunk"] - 1] = len(rows)
+                else:
+                    chunk_counts.append(len(rows))
+                checkpoint["segment_chunk_counts"] = chunk_counts
             resolutions = list(checkpoint.get("resolutions") or [])
             if len(resolutions) >= failed["chunk"]:
                 resolutions[failed["chunk"] - 1] = resolution
@@ -6159,7 +6508,8 @@ def _require_failed_unit(chunk):
 @router.get("/api/generate_script/recovery/detail")
 async def generate_script_recovery_detail():
     """The failed chunk in full: attempts, source, prompt, retry profile."""
-    return await asyncio.to_thread(ensure_script_recovery_response, detail_only=True)
+    with translate_book_storage_errors():
+        return await asyncio.to_thread(ensure_script_recovery_response, detail_only=True)
 
 
 @router.post("/api/generate_script/inject")
@@ -6224,7 +6574,9 @@ async def generate_script_skip(request: SkipChunkRequest):
     decision cannot vouch for is refused instead (#2700). Pass 2: the batch's
     spoken lines are labelled UNKNOWN - the fallback the run refused to apply
     on its own because the LLM was unavailable, now applied by the user."""
-    checkpoint, admission_selection, admission_snapshot = await asyncio.to_thread(_require_failed_unit, request.chunk)
+    with translate_book_storage_errors():
+        checkpoint, admission_selection, admission_snapshot = await asyncio.to_thread(
+            _require_failed_unit, request.chunk)
     failed = checkpoint["failed"]
     if failed.get("pass") == "attribute":
         entries = [{"n": i, "speaker": "NARRATOR" if e.get("type") == "NARRATOR" else "UNKNOWN"}
@@ -6237,10 +6589,11 @@ async def generate_script_skip(request: SkipChunkRequest):
         # Pass 1: apply_manual_recovery builds the rows under the book lock,
         # from the same quote analysis it checks them against.
         entries = None
-    result = await asyncio.to_thread(apply_manual_recovery, entries, "narrated_as_is",
-                                     get_script_recovery_token(checkpoint), pass_fallback=True,
-                                      admission_selection=admission_selection,
-                                      admission_snapshot=admission_snapshot)
+    with translate_book_storage_errors():
+        result = await asyncio.to_thread(
+            apply_manual_recovery, entries, "narrated_as_is",
+            get_script_recovery_token(checkpoint), pass_fallback=True,
+            admission_selection=admission_selection, admission_snapshot=admission_snapshot)
     if not result["accepted"]:
         findings = result["report"].get("findings", [])
         # The unvouched check runs only after the gate passed (#2713).
@@ -7415,29 +7768,35 @@ def get_batch_script_sizing_identity(text, settings, context_windows, context_le
     if settings.get("delivery_direction", "off") != "off":
         inputs["delivery_prompts"] = load_instruct_prompts(settings["delivery_direction"])
     chunk_size = settings.get("chunk_size", 0)
-    if ((chunk_size and len(text) > chunk_size) or is_three_pass_context_required(
-            chunk_size, settings.get("attribute_context_chars", 0),
-            settings.get("attribute_target_chars", 0), settings.get("instruct_target_chars", 0),
-            settings.get("instruct_context_chars", 0))):
+    # Even a single target can split or lose a rescue when context becomes known.
+    if (chunk_size or settings.get("reasoning_effort")
+            or is_three_pass_context_required(
+                chunk_size, settings.get("attribute_context_chars", 0),
+                settings.get("attribute_target_chars", 0), settings.get("instruct_target_chars", 0),
+                settings.get("instruct_context_chars", 0))):
         inputs["context_length"] = context_length
     return hashlib.sha256(json.dumps(inputs, sort_keys=True, ensure_ascii=False,
                                     allow_nan=False).encode("utf-8")).hexdigest()
 
 
 def get_script_sizing_settings(config):
-    """Size every pass with the prompts the worker selects from this config."""
-    from three_pass_generate import resolve_attribute_prompt
+    """Size every pass with the prompts and reasoning profile the worker selects."""
+    from three_pass_generate import _get_effective_reasoning_effort, resolve_attribute_prompt
     settings = resolve_three_pass_generation_settings(config)
+    llm = get_active_llm_config(config)
     # The worker's own resolver picks Pass 1 and Pass 3 (preset or delivery prompt).
-    params = get_three_pass_run_params(config, {}, generation_settings=settings)
+    params = get_three_pass_run_params(
+        config, {}, reasoning_effort=llm.get("reasoning_effort") or None, generation_settings=settings)
     prompts = {field: getattr(params, field) for field in (
         'segment_system_prompt', 'segment_user_prompt_template',
         'instruct_system_prompt', 'instruct_user_prompt_template')}
     variant, texts = resolve_attribute_prompt(config)
+    reasoning_effort = _get_effective_reasoning_effort(params) or None
     return {**settings, **{field: value for field, value in prompts.items() if value},
             'attribute_prompt_variant': variant,
             **({'attribute_prompt_texts': texts} if texts else {}),
-            **({'speaker_traits': True} if is_speaker_traits_prompt(texts) else {})}
+            **({'speaker_traits': True} if is_speaker_traits_prompt(texts) else {}),
+            **({'reasoning_effort': reasoning_effort} if reasoning_effort else {})}
 
 
 def get_cast_sizing_settings(settings, cast_path, cast_settings=None):
@@ -7472,13 +7831,25 @@ def get_batch_script_sizing(job, text, settings, context, context_windows, cast_
     digest = None
     if job.get("output_path"):
         plan, checkpoint, digest = get_output_source_cut_plan(job["output_path"], text, True)
-        settings = {**settings, "relocate_source_cuts": plan}
-    identity = get_batch_script_sizing_identity(text, settings, context_windows, context)
-    if digest is not None:
-        identity = (identity, job["output_path"], digest)
+        settings = ({**settings, "relocate_source_cuts": plan} if checkpoint is None
+                    else get_resume_sizing_settings(settings, None, checkpoint))
+
+    def get_sizing_identity(length):
+        key = get_batch_script_sizing_identity(text, settings, context_windows, length)
+        return (key, job["output_path"], digest) if digest is not None else key
+
+    identity = get_sizing_identity(context)
     receipt = (job.get("prepared_source") or {}).get("preflight")
-    if receipt and receipt["identity"] == identity:
-        return get_three_pass_preflight_capacity(receipt["report"], context, 1), identity
+    if receipt:
+        report = receipt["report"]
+        # One deterministic chunk has no model split or rescue to reconsider.
+        # An unconstrained forecast stays valid if every later request fits.
+        if receipt["identity"] == identity or (
+                not report["context_length"] and report["chunk_count"] == 1
+                and not report["segmentation"]["llm_chunks"]
+                and report["worst_predicted_tokens"] <= (context or 0)
+                and receipt["identity"] == get_sizing_identity(0)):
+            return get_three_pass_preflight_capacity(report, context, 1), identity
     report = build_three_pass_request_preflight(
         text, settings, context, 1, context_windows=context_windows,
         **({"check_source_cuts": True, "interrupted_checkpoint": checkpoint} if job.get("output_path") else {}))
@@ -7632,12 +8003,29 @@ async def generate_script_batch_preflight(request: BatchScriptRequest):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+_batch_destination_lock = threading.Lock()
+
+
 @contextlib.contextmanager
 def ensure_batch_script_output(job, state):
     """Recheck collision policy while holding the library writer's claim."""
     candidate = job["output_path"]
     while True:
-        with file_lock(candidate):
+        # Save As takes the library journal before the output lock. Reserve
+        # this destination first so it cannot wait on us while the replacement
+        # child needs that journal to commit. Recheck the collision as usual.
+        with contextlib.ExitStack() as claim:
+            if job.get("collision_policy") == "replace":
+                # The task admission lock is nonblocking. Serialize entry only,
+                # so sibling workers can still generate different books together.
+                with _batch_destination_lock:
+                    claim.enter_context(ensure_saved_book_destination_available(candidate))
+            # Recover any interrupted saved-book journal before resolving
+            # collisions or starting generation, then release the journal so
+            # sibling workers and library operations stay unblocked.
+            with ensure_saved_book_state(DATA_DIR, Path(candidate).parent):
+                pass
+            claim.enter_context(file_lock(candidate))
             if state.get("cancel"):
                 yield None
                 return
@@ -7759,6 +8147,34 @@ def _run_claimed_batch_script_job(job, state, log_path, total):
         _run_batch_script_from_snapshot(job, state, log_path, env, source, digest, cast, config_digest)
 
 
+def save_batch_bracket_choice(job):
+    """Record a published batch book's admitted bracket choice in its .meta.json (#2987).
+
+    Save As and the running snapshot write the same keys, and loading the book
+    restores them. Replacements publish their own metadata in the child. A default
+    choice on a book without metadata writes nothing. Damaged metadata raises
+    ValueError (or RecursionError when nested too deeply) and is left as found.
+    """
+    path = _saved_book_meta_path(job["safe_stem"])
+    roles = get_bracket_roles(job.get("bracket_roles"))
+    model_system = is_model_system_allowed(job)
+    with file_lock(path):
+        try:
+            meta = json.loads(Path(path).read_bytes())
+        except FileNotFoundError:
+            meta = None
+        if meta is not None and not isinstance(meta, dict):
+            raise ValueError("Saved book metadata is not an object")
+        updated = {key: value for key, value in (meta or {}).items()
+                   if key not in (BRACKET_ROLES_KEY, MODEL_SYSTEM_KEY)}
+        if roles:
+            updated[BRACKET_ROLES_KEY] = roles
+        if model_system:
+            updated[MODEL_SYSTEM_KEY] = True
+        if updated != (meta if meta is not None else {}):
+            atomic_json_write(updated, path, allow_nonatomic_fallback=False)
+
+
 def _run_batch_script_from_snapshot(job, state, log_path, env, source, digest, cast, config_digest):
     from script_selection_binding import require_unchanged_source
     index = job["index"]
@@ -7806,6 +8222,13 @@ def _run_batch_script_from_snapshot(job, state, log_path, env, source, digest, c
     rc, _ = _stream_subprocess_to_logs(
         command, BASE_DIR, state, log_prefix=f"[{index + 1}] ",
         log_file=log_path, env=env)
+    if rc == 0 and not job.get("backup_output"):
+        # A replacement already committed its admitted choice with the script.
+        try:
+            save_batch_bracket_choice(job)
+        except (OSError, ValueError, RecursionError) as error:
+            state["logs"].append(f"[{index + 1}] '{job['safe_stem']}' was saved, but its bracket choice "
+                                 f"was not recorded: {get_path_free_text(error)}")
     if state.get("cancel"):
         state["tasks"][index]["status"] = "cancelled"
     elif rc == 0:
@@ -7983,7 +8406,8 @@ async def get_annotated_script():
     No SPA caller - intentionally kept as a programmatic/curl-accessible
     read endpoint (exercised by test_api.py's test_get_annotated_script).
     """
-    return await asyncio.to_thread(_get_annotated_script_sync)
+    with translate_book_storage_errors():
+        return await asyncio.to_thread(_get_annotated_script_sync)
 
 
 def _get_annotated_script_sync():
@@ -7996,7 +8420,8 @@ def _get_annotated_script_sync():
 
 @router.get("/api/annotated_script/diff")
 async def get_annotated_script_diff():
-    return await asyncio.to_thread(_ensure_annotated_script_diff)
+    with translate_book_storage_errors():
+        return await asyncio.to_thread(_ensure_annotated_script_diff)
 
 
 def _ensure_annotated_script_diff(*, expected_source_sha256=None):
@@ -8236,6 +8661,7 @@ async def get_delivery_review():
     try:
         return await asyncio.to_thread(ensure_delivery_review_response)
     except (OSError, ValueError) as exc:
+        _raise_script_book_fault(exc)
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 

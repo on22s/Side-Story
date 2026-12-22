@@ -10,7 +10,8 @@ import uuid
 from typing import Literal
 from chunk_status_journal import is_active_script_output
 from generation_checkpoint_shards import (GenerationCheckpointShards,
-    load_generation_shard_checkpoint, remove_generation_shard_checkpoint)
+    get_generation_checkpoint_artifacts, load_generation_shard_checkpoint,
+    remove_generation_shard_checkpoint)
 import os
 import sys
 import json
@@ -27,7 +28,8 @@ from llm_provider import (make_llm_client, make_run_client, merge_provider_extra
                           get_completion_sampling_options)
 from llm_provider import classify_llm_error, get_retry_delay, get_run_model_binding, get_run_fingerprint_identity
 from llm_provider import (FailoverClient, RunProfileChanged, RunRequestAdmissionError,
-                          get_reasoning_effort_error, is_failover_eligible)
+                          get_reasoning_effort_error, is_failover_eligible, read_script_refusal,
+                          begin_script_attempt, is_transport_failure, record_script_response)
 from chunk_quality import (validate_chunk_quality, is_trigram_only_near_miss, is_segment_near_miss,
                            get_near_miss_rank, get_chunk_schema_findings)
 from validation_reporting import format_validation_findings, get_log_safe_value, get_text_fingerprint
@@ -181,7 +183,16 @@ def get_returned_values_note(quality):
     return f"; returned=[{', '.join(returned)}]" if returned else ""
 
 
-def get_rejection_evidence_lines(quality):
+SEGMENT_REPLY_LIMIT = 8192
+
+
+def get_chunk_rejection_evidence(quality, piece_start):
+    """Place the gate's piece-relative evidence in the original chunk."""
+    return [{**item, "offset": None if item.get("offset") is None else piece_start + item["offset"]}
+            for item in quality.get("rejection_evidence") or []]
+
+
+def get_rejection_evidence_lines(quality, piece_start=0):
     """Log-only lines naming the rule, row and source span behind each Step 1
     rejection (#2758). Kept out of the retry feedback, like the returned note.
     The task log is posted publicly, so the span and phrase appear as
@@ -203,7 +214,7 @@ def get_rejection_evidence_lines(quality):
             f"entry={show(item.get('entry_number'))} type={show(item.get('entry_type'))} "
             f"offset={show(item.get('offset'))} "
             f"{span(item.get('span'))}{counted(item)}"
-            for item in quality.get("rejection_evidence") or []]
+            for item in get_chunk_rejection_evidence(quality, piece_start)]
 
 
 def build_generation_quality_manifest(status, fingerprint, accepted_chunks,
@@ -267,17 +278,54 @@ def publish_completed_generation(output_path, entries, manifest, input_path, inp
         data_dir = get_runtime_data_dir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     if is_active_script_output(data_dir, output_path):
         from script_selection_binding import publish_active_cli_generation
-        publish_active_cli_generation(
-            data_dir, json.dumps(entries, ensure_ascii=False, indent=2, allow_nan=False).encode(),
-            input_path, input_sha256, expected_token=expected_token,
-            before_replace=lambda: require_unchanged_source(input_path, input_sha256))
-    else:
-        atomic_json_write(entries, output_path, allow_nonatomic_fallback=False)
-    save_generation_quality_manifest(output_path, {
-        **manifest, 'status': 'complete',
-        'completion_artifact': {'version': 1, 'input_sha256': input_sha256,
-                                'output_sha256': get_file_sha256(output_path)},
-    })
+        script_bytes = json.dumps(entries, ensure_ascii=False, indent=2, allow_nan=False).encode('utf-8')
+        completed_manifest = get_completed_quality_manifest(
+            manifest, input_sha256, hashlib.sha256(script_bytes).hexdigest())
+        quality_rel = os.path.basename(get_generation_quality_path(output_path))
+        checkpoint_path = os.path.join(data_dir, os.path.basename(get_generation_checkpoint_path(output_path)))
+        checkpoint_removals = [
+            os.path.basename(path)
+            for path in get_generation_checkpoint_artifacts(checkpoint_path)
+        ]
+        manifest_bytes = json.dumps(
+            completed_manifest, ensure_ascii=False, indent=2, allow_nan=False).encode('utf-8')
+        published = publish_active_cli_generation(
+            data_dir, script_bytes, input_path, input_sha256, expected_token=expected_token,
+            before_replace=lambda: require_unchanged_source(input_path, input_sha256),
+            extra_replacements={quality_rel: manifest_bytes},
+            extra_removals=checkpoint_removals,
+            extra_locks=[checkpoint_path])
+        print_pronunciation_rule_losses(published['pronunciation_rule_losses'])
+        return
+    atomic_json_write(entries, output_path, allow_nonatomic_fallback=False)
+    save_generation_quality_manifest(output_path, get_completed_quality_manifest(
+        manifest, input_sha256, get_file_sha256(output_path)))
+
+
+def print_pronunciation_rule_losses(losses):
+    """Log how many lines lost pronunciation rules on publication, by line UID
+    only (#3327). A loss carries no source text; a UID that is not a plain
+    identifier is counted without being printed."""
+    losses = list(losses or ())
+    if not losses:
+        return
+    uids = [item.get('uid') for item in losses if isinstance(item, dict)]
+    named = [uid for uid in uids if isinstance(uid, str) and re.fullmatch(r'[0-9A-Za-z_-]{1,64}', uid)]
+    unnamed = len(losses) - len(named)
+    line = (f"Pronunciation rules lost on publication: {len(losses)} "
+            f"line{'' if len(losses) == 1 else 's'}")
+    if named:
+        line += f" (line UIDs: {', '.join(named)})"
+    if unnamed:
+        line += f"; {unnamed} could not be identified"
+    print(line + ". The Editor lists them.", flush=True)
+
+
+def get_completed_quality_manifest(manifest, input_sha256, output_sha256):
+    """-> a copy of a verified quality manifest, completed for one published output."""
+    return {**manifest, 'status': 'complete',
+            'completion_artifact': {'version': 1, 'input_sha256': input_sha256,
+                                    'output_sha256': output_sha256}}
 
 
 def passes_final_generation_gate(whole_quality, preflight, unresolved_repairs=None):
@@ -893,7 +941,8 @@ def split_into_chunk_records(text, max_size=3000, *, relocate_source_cuts=False,
                        else risky_cut(left, right.lstrip(), legacy_spelling=legacy_spelling))
                 if (cut and rank_boundary_policy in RANK_NAME_POLICIES
                         and not get_risky_destination_cut(left, right.lstrip(), punctuation=".,;:!?")
-                        and not attested_cut(left, right.lstrip(), evidence=lambda: para[:right_start])):
+                        and not attested_cut(left, right.lstrip(),
+                                             evidence=lambda end=right_start: para[:end])):
                     cut = None
                 if not cut:
                     i += 1
@@ -1149,6 +1198,20 @@ def _rotate_log_if_large(log_path, max_bytes=10 * 1024 * 1024):
             pass  # If rotation fails, just append to existing log
 
 
+# The finish identifiers the OpenAI chat API documents. A provider controls
+# this string, so anything else can carry reply text (#3346).
+DISPLAY_FINISH_REASONS = frozenset({"stop", "length", "tool_calls", "content_filter", "function_call"})
+
+
+def get_display_finish_reason(finish_reason):
+    """The finish reason as the task log may show it: a documented
+    identifier, None, or a fixed placeholder. The checkpoint and the local
+    response log keep the original value."""
+    if finish_reason is None or (isinstance(finish_reason, str) and finish_reason in DISPLAY_FINISH_REASONS):
+        return finish_reason
+    return "unrecognized"
+
+
 def classify_length_finish(content, reasoning_tokens, already_escalated):
     """Decide what a finish_reason=length response means.
 
@@ -1265,6 +1328,9 @@ def create_completion(client, response_format, schema_rejected_by=None,
         try:
             return client.chat.completions.create(response_format=response_format, **kwargs)
         except Exception as error:  # noqa: BLE001 - classified below
+            # A non-SDK client may report a schema rejection without HTTPX hooks.
+            if getattr(error, "status_code", None) is not None:
+                record_script_response(error)
             if get_reasoning_effort_error(error):
                 raise
             if portable_response_format and is_ordered_schema_rejection(error):
@@ -1279,7 +1345,7 @@ def create_completion(client, response_format, schema_rejected_by=None,
                 raise
             if schema_rejected_by is not None:
                 schema_rejected_by.add(endpoint)
-            print(f"  structured output rejected by the server ({error}); "
+            print("  structured output rejected by the server; "
                   "sending free-form JSON for the rest of this run", flush=True)
             break
     return client.chat.completions.create(**kwargs)
@@ -1387,6 +1453,17 @@ def record_attempt_context(observer, attempt, phase, split_part=None):
 NEAR_MISS_RECALL_THRESHOLD = 0.75
 
 
+def _has_extra_text(findings):
+    for finding in findings:
+        if finding.get("code") == "context_bleed":
+            return True
+        if finding.get("code") == "output_source_ratio":
+            value, maximum = finding.get("value"), finding.get("maximum")
+            if isinstance(value, (int, float)) and isinstance(maximum, (int, float)) and value > maximum:
+                return True
+    return False
+
+
 def _is_near_miss_recall(metrics):
     """True if source coverage was close to (but under) chunk_quality.py's
     0.90 pass threshold - distinguishes an almost-complete, imprecise
@@ -1439,9 +1516,12 @@ def _build_retry_feedback_message(quality, for_log=False):
 
     `for_log` renders the same message for the task log, which users post
     (#2744): source text is named by position or fingerprint, never quoted.
-    The retry prompt itself is unchanged.
+    Extra text takes precedence even if the response also dropped a span.
     """
     findings = quality.get("findings", [])
+    if _has_extra_text(findings):
+        return ("Remove any text that is not in the source chunk. "
+                "Convert the entire chunk in order, using only the chunk's own text.")
     truncation_codes = {"low_source_token_recall", "low_ordered_trigram_recall",
                         "output_source_ratio"}
     codes = {finding.get("code") for finding in findings}
@@ -1560,7 +1640,8 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
                          log_name, label, max_retries=2, validate_entries=None,
                          transform_entries=None, attempt_observer=None,
                          retry_decider=None, near_miss_sink=None, codec=None,
-                         _resume_state=None, _schema_rejected_by=None):
+                         _resume_state=None, _schema_rejected_by=None, segment_piece=None,
+                         reasoning_retry_params=None):
     """Call the LLM and parse a JSON array of entries, with retries.
 
     Shared by process_chunk() (script generation) and review_batch() (review):
@@ -1592,6 +1673,7 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
     # Persists across attempts: a reasoning model gets exactly one larger
     # budget before the batch is failed (Rule 10 - one retry policy).
     reasoning_escalated = resume_state.get("reasoning_escalated", False)
+    learned_growth_used = resume_state.get("learned_growth_used", False)
     schema_rejected_by = (_schema_rejected_by if _schema_rejected_by is not None
                           else getattr(params, "schema_rejected_by", set()))
 
@@ -1607,6 +1689,7 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
                 "response_fingerprints": response_fingerprints,
                 "attempted_prompts": tuple(attempted_prompts),
                 "reasoning_escalated": reasoning_escalated,
+                "learned_growth_used": learned_growth_used,
                 "attempt_offset": attempt_offset + request_attempt,
                 "quality_attempt": attempt,
             }
@@ -1615,13 +1698,20 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
             max_retries=max_retries, validate_entries=validate_entries,
             transform_entries=transform_entries, attempt_observer=attempt_observer,
             retry_decider=retry_decider, near_miss_sink=near_miss_sink, codec=codec,
-            _resume_state=state, _schema_rejected_by=schema_rejected_by)
+            _resume_state=state, _schema_rejected_by=schema_rejected_by, segment_piece=segment_piece,
+            reasoning_retry_params=reasoning_retry_params)
 
     def _serving_profile_changed():
         return (run_profile_index is not None
                 and run_profile_index != client.get_active_profile_index())
 
+    # The guard can fire before the next request has an attempt record.
+    last_response = None
+    piece_start = segment_piece[0] if segment_piece else 0
+
     def _stop_identical_retry():
+        if segment_piece and last_response is not None:
+            last_response["stop_reason"] = "deterministic_repeat"
         print(f"  {label}: identical prompt and budget already "
               f"rejected at temperature 0; further retries cannot "
               f"differ", flush=True)
@@ -1681,6 +1771,22 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
     request_attempt = 0
     retry_blocked = False
 
+    def record_rejection(outcome, codes, quality=None):
+        if attempt_record is None:
+            return
+        attempt_record.update(outcome=outcome, failure_codes=codes)
+        if segment_piece:
+            attempt_record.update(rejected_reply=reply[:SEGMENT_REPLY_LIMIT], reply_characters=len(reply))
+            if quality:
+                attempt_record["rejection_evidence"] = get_chunk_rejection_evidence(quality, piece_start)
+
+    def record_acceptance():
+        attempt_record["outcome"] = "accepted"
+        if segment_piece:
+            # Raw-array and regex salvage can recover the same reply.
+            for key in ("rejected_reply", "reply_characters", "stop_reason"):
+                attempt_record.pop(key, None)
+
     def _may_retry():
         """Whether this reply may still spend a retry request.
 
@@ -1709,6 +1815,7 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
         # The budget this attempt was sent with, before any truncation bump.
         attempt_requested_max = requested_max
         attempt_record = None
+        begin_script_attempt()
         provider_response_received = False
         prompt_tokens = completion_tokens = None
         effective_max = None
@@ -1802,7 +1909,8 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
             # .strip() on that raised AttributeError, which the caller booked as
             # a generic api_error - so the one-escalation-then-overflow policy
             # never ran on the exact responses it exists for.
-            text = (choice.message.content or "").strip()
+            reply = choice.message.content or ""
+            text = reply.strip()
             if effective_temperature == 0:
                 # Successful dispatch used the planned profile. A switch
                 # during the call cannot assign this response to the secondary.
@@ -1869,7 +1977,7 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
                 print(f"WARNING: response logging failed for {label}: {response_log_error}. "
                       "Keeping the provider response for validation.", flush=True)
 
-            print(f"  finish_reason={finish_reason}", end="")
+            print(f"  finish_reason={get_display_finish_reason(finish_reason)}", end="")
             if usage:
                 print(f" | tokens: prompt={prompt_tokens if prompt_tokens is not None else '?'} "
                       f"completion={completion_tokens if completion_tokens is not None else '?'}", end="")
@@ -1901,9 +2009,13 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
                 }
                 if response_log_error is not None:
                     attempt_record["response_log_error"] = response_log_error
-                    attempt_record["raw_response"] = text
+                    if not segment_piece:
+                        attempt_record["raw_response"] = text
                 if request_log_error is not None:
                     attempt_record["request_log_error"] = request_log_error
+                if segment_piece:
+                    attempt_record.update(piece_start=piece_start, piece_end=segment_piece[1])
+                    last_response = attempt_record
                 attempt_observer(attempt_record)
 
             if finish_reason == "length":
@@ -1913,19 +2025,25 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
                     print("  Reasoning overflow: the model spent its whole "
                           "budget thinking and returned no content. Failing "
                           "this batch instead of subdividing.")
-                    if attempt_record is not None:
-                        attempt_record["outcome"] = "response_rejected"
-                        attempt_record["failure_codes"] = ["reasoning_overflow"]
+                    record_rejection("response_rejected", ["reasoning_overflow"])
                     return []
                 print(f"  WARNING: Response was truncated (hit effective max_tokens={effective_max}). Consider optimizing LM Studio context.")
                 if attempt < max_retries:
                     next_max = get_next_retry_max_tokens(
                         requested_max, "token_truncated", params.hard_max_tokens)
+                    retry_params = params
+                    if not learned_growth_used and reasoning_tokens and reasoning_retry_params:
+                        learned = reasoning_retry_params(reasoning_tokens)
+                        if learned is not None:
+                            retry_params = ensure_run_request_params(client, learned)
+                            next_max = retry_params.hard_max_tokens
+                            learned_growth_used = True
                     next_effective = get_effective_max_tokens(
-                        next_max, params.context_length, base_messages,
-                        params.hard_max_tokens, scale_to_context=False,
-                        max_input_tokens=params.max_input_tokens)
+                        next_max, retry_params.context_length, base_messages,
+                        retry_params.hard_max_tokens, scale_to_context=False,
+                        max_input_tokens=retry_params.max_input_tokens)
                     if next_effective > effective_max:
+                        params = retry_params
                         print(f"  Token budget: requested={requested_max}, effective={effective_max}, "
                               f"next_requested={next_max}, next_effective={next_effective}")
                         requested_max = next_max
@@ -1944,7 +2062,18 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
                 error_details = {"category": category, "status_code": None, "retryable": False}
             else:
                 error_details = classify_llm_error(e)
-            diagnostic = error_details.get("error", e)
+                refusal = read_script_refusal(e)
+                if refusal == "reasoning_effort":
+                    error_details["permanent"] = True
+                elif refusal and error_details["category"] != "context_budget":
+                    error_details = {"category": refusal, "status_code": error_details["status_code"],
+                                     "retryable": False, "permanent": True,
+                                     "message_key": f"error.llm.{refusal}"}
+            # HTTP exceptions include the provider body. Only classifier-owned
+            # text may reach a checkpoint, the recovery panel or the task log.
+            diagnostic = error_details.get("error", error_details["category"])
+            if error_details["status_code"] is None and getattr(e, "body", None) is None:
+                diagnostic = e
             api_retry_limit = (params.api_retry_limit if params.api_retry_limit is not None
                                else max_retries)
             can_retry = error_details["retryable"] and api_failures < api_retry_limit
@@ -1959,6 +2088,8 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
                 # If it was already observed above, do not record its usage twice.
                 unrecorded_reply = provider_response_received and attempt_record is None
                 attempt_observer({"attempt": attempt_number,
+                                  **({"piece_start": piece_start, "piece_end": segment_piece[1]}
+                                     if segment_piece else {}),
                                   "request_id": request_id,
                                   "elapsed_seconds": round(time.time() - t0, 3),
                                   "finish_reason": None, "requested_max_tokens": requested_max,
@@ -1970,8 +2101,10 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
                                   **({"reasoning_reservation": dict(params.reasoning_reservation)}
                                      if getattr(params, "reasoning_reservation", None) is not None else {}),
                                   "error": f"{type(e).__name__}: {diagnostic}",
-                                  **{key: error_details[key] for key in ("message_key", "message_values")
+                                  **{key: error_details[key] for key in ("message_key", "message_values", "permanent")
                                      if key in error_details},
+                                  **({"transport_failure": True} if is_transport_failure(e)
+                                     and not provider_response_received else {}),
                                   "error_category": error_details["category"],
                                   "http_status": error_details["status_code"],
                                   "retryable": error_details["retryable"],
@@ -1997,7 +2130,7 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
                                   "failure_codes": (["api_error"] if error_details["category"] == "api_error"
                                                     else ["api_error", error_details["category"]])})
             print(f"Error calling LLM API (attempt {attempt_number}) after {time.time() - t0:.1f}s "
-                  f"[{error_details['category']}]: {diagnostic}")
+                  f"[{error_details['category']}]: {type(e).__name__ if segment_piece else diagnostic}")
             if _serving_profile_changed():
                 return _retry_same_request()
             if can_retry:
@@ -2031,9 +2164,7 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
         try:
             json_text = codec.extract(text)
         except AdjacentArrayOverlapError as exc:
-            if attempt_record is not None:
-                attempt_record["outcome"] = "response_rejected"
-                attempt_record["failure_codes"] = ["adjacent_array_overlap"]
+            record_rejection("response_rejected", ["adjacent_array_overlap"])
             retry_feedback = f"adjacent_array_overlap: {exc}"
             print(f"Warning: {label} repeats text across adjacent arrays "
                   f"(attempt {attempt_number}): {len(str(exc).split())} words, "
@@ -2046,9 +2177,7 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
         extraction_unchanged = json_text == text
         raw_fallback_used = False
         if not json_text:
-            if attempt_record is not None:
-                attempt_record["outcome"] = "response_rejected"
-                attempt_record["failure_codes"] = ["missing_json_array"]
+            record_rejection("response_rejected", ["missing_json_array"])
             print(f"Warning: Could not find {codec.name} payload in {label} "
                   f"response (attempt {attempt_number})")
             if attempt < max_retries and (finish_reason != "length" or truncation_retry_available):
@@ -2097,9 +2226,7 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
                 if attempt_record is not None and raw_report is not None:
                     attempt_record["raw_native_report"] = raw_report
                 if transformed.get("unresolved"):
-                    if attempt_record is not None:
-                        attempt_record["outcome"] = "response_rejected"
-                        attempt_record["failure_codes"] = ["unresolved_deterministic_repairs"]
+                    record_rejection("response_rejected", ["unresolved_deterministic_repairs"])
                     retry_feedback = "unresolved_safe_repair"
                     print(f"Warning: {label} has unresolved deterministic repairs "
                           f"(attempt {attempt_number}): {transformed['unresolved']}")
@@ -2126,9 +2253,8 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
                                 or get_near_miss_rank(quality) > get_near_miss_rank(near_miss_sink[0][1])):
                             near_miss_sink[:] = [(entries, quality)]
                     if attempt_record is not None:
-                        attempt_record["outcome"] = "quality_rejected"
-                        attempt_record["failure_codes"] = [
-                            finding.get("code") for finding in quality.get("findings", [])]
+                        record_rejection("quality_rejected", [
+                            finding.get("code") for finding in quality.get("findings", [])], quality)
                         attempt_record["quality_metrics"] = quality.get("metrics", {})
                     retry_feedback = _build_retry_feedback_message(quality)
                     metrics = quality.get("metrics", {})
@@ -2155,11 +2281,13 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
                           f"(attempt {attempt_number}): "
                           f"{_build_retry_feedback_message(quality, for_log=True)}; metrics={metrics}"
                           f"{get_returned_values_note(quality)}")
-                    for line in get_rejection_evidence_lines(quality):
+                    for line in get_rejection_evidence_lines(quality, piece_start):
                         print(line)
                     retry_evidence = max(consecutive_severe, repeat_count)
                     if (retry_decider
                             and retry_decider(quality, retry_evidence) == "split"):
+                        if segment_piece and attempt_record is not None:
+                            attempt_record["stop_reason"] = "adaptive_split"
                         print("  Repeated unproductive response; switching to adaptive split")
                         return []
                     if _may_retry():
@@ -2167,9 +2295,7 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
                         continue
                     return []
             if finish_reason == "length":
-                if attempt_record is not None:
-                    attempt_record["outcome"] = "response_rejected"
-                    attempt_record["failure_codes"] = ["token_truncated"]
+                record_rejection("response_rejected", ["token_truncated"])
                 if _may_retry() and truncation_retry_available:
                     print("Retrying truncated response with a larger token budget...")
                     continue
@@ -2182,13 +2308,11 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
             if attempt_record is not None:
                 if attempt_record.get("failure_codes"):
                     attempt_record["recovery_codes"] = attempt_record.pop("failure_codes")
-                attempt_record["outcome"] = "accepted"
+                record_acceptance()
             return entries
 
         print(f"Warning: Could not parse {label} response as JSON (attempt {attempt_number})")
-        if attempt_record is not None:
-            attempt_record["outcome"] = "response_rejected"
-            attempt_record["failure_codes"] = ["malformed_json"]
+        record_rejection("response_rejected", ["malformed_json"])
         print(f"JSON: {len(json_text)} chars, {get_text_fingerprint(json_text)}")
 
         if _may_retry() and (finish_reason != "length" or truncation_retry_available):
@@ -2209,6 +2333,8 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
                 if attempt_record is not None and raw_report is not None:
                     attempt_record["raw_native_report"] = raw_report
                 if transformed.get("unresolved"):
+                    if segment_piece:
+                        record_rejection("response_rejected", ["unresolved_deterministic_repairs"])
                     print("Regex-salvaged response has unresolved deterministic repairs")
                     return []
                 salvaged_entries = transformed["entries"]
@@ -2219,11 +2345,12 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
                 if not quality["passed"]:
                     if attempt_record is not None and (transformed or {}).get("accepted_metadata"):
                         attempt_record["quality_findings"] = quality.get("findings", [])
-                        attempt_record["failure_codes"] = [finding.get("code") for finding in quality.get("findings", [])]
-                        attempt_record["outcome"] = "quality_rejected"
+                    if segment_piece or (transformed or {}).get("accepted_metadata"):
+                        record_rejection("quality_rejected", [
+                            finding.get("code") for finding in quality.get("findings", [])], quality)
                     codes = ", ".join(finding["code"] for finding in quality["findings"])
                     print(f"Regex-salvaged response failed quality validation: {codes}")
-                    for line in get_rejection_evidence_lines(quality):
+                    for line in get_rejection_evidence_lines(quality, piece_start):
                         print(line)
                     return []
             accepted_metadata = get_transform_metadata(transformed)
@@ -2231,7 +2358,7 @@ def call_llm_for_entries(client, model_name, sys_prompt, user_prompt, params,
                 attempt_record["accepted_entry_transform"] = accepted_metadata
             print(f"Regex-salvaged {len(salvaged_entries)} entries from malformed response")
             if attempt_record is not None:
-                attempt_record["outcome"] = "accepted"
+                record_acceptance()
                 attempt_record["recovery_codes"] = attempt_record.pop(
                     "failure_codes", ["malformed_json"])
             return salvaged_entries
@@ -2396,6 +2523,13 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, params,
                 "unresolved": [], "review": identities["review"]}
 
     local_attempts = []
+    last_findings = []
+
+    def validate_entries(entries):
+        nonlocal last_findings
+        quality = validate_chunk_quality(chunk, entries, literal_source_preserving=params.literal_source_preserving)
+        last_findings = quality.get("findings", [])
+        return quality
 
     def observe(attempt):
         local_attempts.append(attempt)
@@ -2427,7 +2561,7 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, params,
             log_name="llm_responses.log",
             label=f"CHUNK {chunk_num}/{total_chunks} stage2",
             max_retries=retries,
-            validate_entries=lambda entries: validate_chunk_quality(chunk, entries, literal_source_preserving=params.literal_source_preserving),
+            validate_entries=validate_entries,
             transform_entries=prepare_entries,
             attempt_observer=observe,
             codec=codec)
@@ -2440,7 +2574,7 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, params,
             log_name="llm_responses.log",
             label=f"CHUNK {chunk_num}/{total_chunks}",
             max_retries=retries,
-            validate_entries=lambda entries: validate_chunk_quality(chunk, entries, literal_source_preserving=params.literal_source_preserving),
+            validate_entries=validate_entries,
             transform_entries=prepare_entries,
             attempt_observer=observe,
             codec=codec,
@@ -2462,8 +2596,8 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, params,
     # looped instead; and it can never trigger an early split, since
     # retry_decider is only wired up when `retries` is truthy above, and
     # this call always passes max_retries=0.
-    if not entries and local_attempts and _is_near_miss_recall(
-            local_attempts[-1].get("quality_metrics")):
+    if (not entries and local_attempts and not _has_extra_text(last_findings)
+            and _is_near_miss_recall(local_attempts[-1].get("quality_metrics"))):
         print(f"  CHUNK {chunk_num}/{total_chunks} near-miss on final attempt; "
               "granting one bonus retry")
         entries = call(0)

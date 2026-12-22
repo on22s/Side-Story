@@ -12,7 +12,7 @@ import contextlib
 from pathlib import Path
 from book_state_transaction import (ensure_book_state, apply_book_state_locked,
                                     get_book_operation_token, get_book_snapshot,
-                                    get_book_fault_response, BookTransactionError,
+                                    BookTransactionError,
                                     BookJournalMigrationRequired,
                                     BookJournalPublicationUncertain, BookExchangeDiverged)
 from publication_source import (get_publication_source_path, get_publication_source_capture,
@@ -64,7 +64,7 @@ from sound_design_registry import (ACTIVE_CUES, get_saved_sound_design_path,
                                    MAX_REGISTRY_BYTES)
 from project_scope_files import capture_scope_file, MAX_SCOPE_METADATA_BYTES, MAX_SCRIPT_BYTES
 from collection_overview import MAX_OVERVIEW_BOOKS
-from voice_storage import translate_voice_storage_errors
+from voice_storage import raise_book_fault, translate_voice_storage_errors
 from speech_numbers import STATE_KEY as DATE_ORDER_KEY, DATE_ORDER_CHOICES
 from bracket_roles import BRACKET_ROLES_KEY, MODEL_SYSTEM_KEY, get_book_bracket_roles, is_model_system_allowed
 from sound_design_renditions import (ACTIVE_RENDITIONS, get_saved_sound_renditions_path,
@@ -131,13 +131,6 @@ def _validate_sound_destination(root, relative, *, limit):
             'Sound-design destination requires inspection; existing book files were preserved.')) from None
 
 
-def _raise_book_fault(error, fallback):
-    """One path-free mapping for book faults at admission or publication."""
-    fault = get_book_fault_response(error)
-    raise HTTPException(status_code=fault.status_code if fault else 409,
-                        detail=fault.detail if fault else fallback) from error
-
-
 def _raise_publication_book_fault(error):
     """Map a dedicated journal outcome, preserving storage/contention contracts."""
     journal_error = error
@@ -146,22 +139,25 @@ def _raise_publication_book_fault(error):
         journal_error = error.__cause__
     if isinstance(journal_error, (BookTransactionError, BookJournalMigrationRequired,
                                   BookJournalPublicationUncertain, BookExchangeDiverged)):
-        fault = get_book_fault_response(journal_error)
-        raise HTTPException(status_code=fault.status_code, detail=fault.detail) from error
+        raise_book_fault(journal_error)
     raise error
 
 
+CONTENT_REPAIR_LOCK_TIMEOUT = 1.0
+
+
 @contextlib.contextmanager
-def _saved_mutation_admission():
+def _saved_mutation_admission(timeout=0.25):
     """Book locks then the task mutex: never wait on a journal under the GPU lock."""
     with contextlib.ExitStack() as admission:
         try:
             with translate_voice_storage_errors(book=True):
-                admission.enter_context(ensure_book_state(DATA_DIR, timeout=0.25))
-                admission.enter_context(ensure_saved_book_state(DATA_DIR, SCRIPTS_DIR, timeout=0.25))
+                admission.enter_context(ensure_book_state(DATA_DIR, timeout=timeout))
+                admission.enter_context(ensure_saved_book_state(DATA_DIR, SCRIPTS_DIR, timeout=timeout))
                 admission.enter_context(_gpu_lock)
-        except (TimeoutError, OSError, ValueError) as error:
-            _raise_book_fault(error, 'Book is busy; try again.')
+        except (ValueError, OSError, RecursionError) as error:
+            raise_book_fault(error)
+            raise HTTPException(status_code=409, detail='Book is busy; try again.') from error
         yield
 
 
@@ -504,8 +500,8 @@ def _saved_book_strip_front_matter(active_state, script_bytes, source_path):
         # A book saved before the choice was recorded derives it from the
         # script being saved, so re-saving records the preparation it matched.
         try:
-            from script_selection_binding import _validate_saved_book_member
-            _, _, _, member_name = _validate_saved_book_member(
+            from script_selection_binding import validate_saved_book_member
+            _, _, _, member_name = validate_saved_book_member(
                 DATA_DIR, source_path, saved_books_root=SCRIPTS_DIR)
             _, raw_meta = capture_scope_file(
                 SCRIPTS_DIR, f'{Path(member_name).stem}.meta.json',
@@ -818,6 +814,21 @@ def _load_script_sync(request: ScriptLoadRequest):
         # Refuse corrupt active metadata before replacing it, retaining recovery
         # files. Valid old-book metadata may be replaced by the selected snapshot.
         _capture_sound_companions(DATA_DIR, ACTIVE_CUES, ACTIVE_RENDITIONS, state.get('active_book_id'))
+        prior_book_token = None
+        prior_book_label = ''
+        prior_retired_rows = []
+        if prior_state_valid and (os.path.exists(CHUNKS_PATH)
+                                  or os.path.exists(get_chunk_status_journal_path(CHUNKS_PATH))):
+            try:
+                from book_state_transaction import get_book_operation_identity
+                from project import ProjectManager
+                prior_book_token = get_book_operation_token(DATA_DIR, state=state)
+                prior_book_label = get_book_operation_identity(DATA_DIR, state=state)[1] or ''
+                prior_retired_rows = ProjectManager(
+                    DATA_DIR, create_audio_dir=False)._get_saved_chunks_locked()
+            except (OSError, ValueError, RecursionError):
+                prior_book_token = None
+                prior_retired_rows = []
         state.update(active_book_id=book_id, input_file_path=src,
                      book_generation=uuid.uuid4().hex)
         receipts, _ledger_raw = read_publication_receipts(DATA_DIR, include_bytes=True)
@@ -902,9 +913,28 @@ def _load_script_sync(request: ScriptLoadRequest):
             removals.append(VOICE_CONFIG_PATH)
         if len(replacements['state.json']) > 4 * 1024**2:
             _refuse_inspection('Loaded book state exceeds the readable bound; existing files were preserved.')
-        apply_book_state_locked(DATA_DIR, replacements,
-                                [os.path.relpath(path, DATA_DIR) for path in removals],
-                                restore_export_receipts=prior_state_valid and _ledger_raw is not None)
+        staged_retired = None
+        if prior_book_token and prior_retired_rows:
+            try:
+                from audio_take_history import AudioTakeHistory
+                staged_retired = AudioTakeHistory(DATA_DIR).stage_retired_takes(
+                    prior_retired_rows, prior_book_token,
+                    book_label=prior_book_label, reason='book_load')
+            except (OSError, ValueError, RecursionError):
+                _refuse_inspection('Unable to preserve retired takes before loading the saved book; existing files were preserved.')
+        try:
+            apply_book_state_locked(DATA_DIR, replacements,
+                                    [os.path.relpath(path, DATA_DIR) for path in removals],
+                                    restore_export_receipts=prior_state_valid and _ledger_raw is not None)
+        except BaseException:
+            if staged_retired is not None:
+                staged_retired.abort()
+            raise
+        if staged_retired is not None:
+            try:
+                staged_retired.commit()
+            except (OSError, ValueError):
+                logger.warning("Unable to commit staged retired takes after loading script '%s'.", request.name)
         if discard_another_book_proposals:
             _discard_another_book_proposals()
         # Identity seam for the loading tab (DS3074): derive the response
@@ -1205,12 +1235,12 @@ async def apply_content_repair(name: str, request: ContentRepairRequest):
 
 
 def _apply_content_repair_sync(name: str, request: ContentRepairRequest):
-    with _saved_mutation_admission():
+    with _saved_mutation_admission(timeout=CONTENT_REPAIR_LOCK_TIMEOUT):
         _require_saved_book_idle()
         safe_name = _require_saved_book_name(name)
         path = os.path.join(SCRIPTS_DIR, f"{safe_name}.json")
         try:
-            with file_lock(path, timeout=0.25):
+            with file_lock(path, timeout=CONTENT_REPAIR_LOCK_TIMEOUT):
                 if not os.path.exists(path):
                     raise HTTPException(status_code=404, detail=f"Saved script '{name}' not found.")
                 _script_bytes, sha256, entries = get_repair_script_snapshot(path)

@@ -6,6 +6,7 @@ not infer a binding from an existing unbound script.
 """
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -17,6 +18,7 @@ MAX_BINDING_BYTES = 4096
 MAX_SOURCE_BINDING_HOPS = 8
 MAX_SELECTION_STATE_BYTES = 4 * 1024**2
 BINDING_NAME = 'annotated_script.selection_binding.json'
+RULE_LOSSES_NAME = 'annotated_script.pronunciation_losses.json'
 STALE_SOURCE_MESSAGE = 'Selected source changed during generation; preserving prior output'
 SELECTION_STATE_RESTORE_ADVICE = "Restore the active book's 'state.json' from a matching backup"
 
@@ -33,11 +35,13 @@ class PublicationProof(int):
     it never re-reads a mutable output/companion path after publication.
     """
 
-    def __new__(cls, moved, *, output_raw_sha256, output_entries_sha256, companions):
+    def __new__(cls, moved, *, output_raw_sha256, output_entries_sha256, companions,
+                pronunciation_rule_losses=()):
         proof = int.__new__(cls, moved)
         proof.output_raw_sha256 = output_raw_sha256
         proof.output_entries_sha256 = output_entries_sha256
         proof.companions = dict(companions)
+        proof.pronunciation_rule_losses = list(pronunciation_rule_losses)
         return proof
 
 
@@ -262,7 +266,7 @@ class SavedSourceResolutionError(ValueError):
         self.message = message
 
 
-def _validate_saved_book_member(data_dir, candidate_path, *, saved_books_root=None):
+def validate_saved_book_member(data_dir, candidate_path, *, saved_books_root=None):
     """Confine a saved script path to a direct plain child of the book library."""
     from direct_path_admission import is_plain_path
     from routers.scripts_library import _is_saved_book_filename
@@ -384,7 +388,7 @@ def resolve_saved_book_origin(
             _digest(expected_script_sha256)
         except ValueError as error:
             raise SavedSourceResolutionError('damaged_binding', 'Invalid expected script digest.') from error
-    data_root, library, library_rel, current_name = _validate_saved_book_member(
+    data_root, library, library_rel, current_name = validate_saved_book_member(
         data_dir, saved_script_path, saved_books_root=saved_books_root)
     seen = set()
     hops = []
@@ -477,7 +481,7 @@ def resolve_saved_book_origin(
             return {'source_path': resolved_source, 'source_sha256': digest,
                     'source_path_sha256': binding['source_path_sha256'],
                     'hop0_script_sha256': hop0_script_sha256, 'hops': hops}
-        _, _, _, next_name = _validate_saved_book_member(
+        _, _, _, next_name = validate_saved_book_member(
             data_dir, source_path, saved_books_root=library)
         next_path = library / next_name
         if os.path.normcase(str(next_path)) in seen:
@@ -531,6 +535,8 @@ def _read_active_selection_binding(data_dir, saved_script_path, *, required=Fals
     checks the book token and published Editor script the route requires
     before it rebinds.
     """
+    if isinstance(saved_script_path, os.PathLike):
+        saved_script_path = os.fspath(saved_script_path)
     if not isinstance(saved_script_path, str) or not saved_script_path:
         raise SavedSourceResolutionError('damaged_binding', 'Loaded saved script path is invalid.')
     from project_scope_files import capture_scope_file
@@ -555,8 +561,9 @@ def _read_active_selection_binding(data_dir, saved_script_path, *, required=Fals
                  Path(abs_path).as_posix()}
     if not any(_path_digest(spelling) == binding['source_path_sha256']
                for spelling in spellings):
-        raise SavedSourceResolutionError(
-            'damaged_binding', 'Active script binding does not match the loaded saved script.')
+        message = 'Active script binding names a different saved script.'
+        logging.getLogger(__name__).debug(message)
+        raise SavedSourceResolutionError('damaged_binding', message)
     return binding
 
 
@@ -589,7 +596,9 @@ def get_active_reattachment_digest(data_dir, saved_script_path, *, cancel_check=
     The upload route checks these same active-book requirements under its
     publication locks. The returned digest still needs to match the saved
     chain's hop-0 script, as the route requires. Every read is bounded and
-    accepts the caller's cancellation check.
+    accepts the caller's cancellation check. Retained export can still locate
+    the EPUB through a valid saved chain when this check fails. If both checks
+    fail, the saved chain's refusal takes precedence because it prevents lookup.
     """
     from book_state_transaction import get_book_operation_token
 
@@ -987,9 +996,125 @@ def _get_bound_generation_base(data_dir, state, source_path, source_sha256):
         return None
 
 
-def _apply_active_publication_locked(data_dir, replacements, old_script, *, before_replace=None):
+def _has_readable_active_script(data_dir):
+    from project_scope_files import MAX_SCRIPT_BYTES, capture_scope_file
+
+    try:
+        _, raw = capture_scope_file(
+            data_dir, 'annotated_script.json', limit=MAX_SCRIPT_BYTES, include_bytes=True)
+        _validated_script_entries(raw)
+        return True
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
+def get_publication_rule_report(data_dir, token):
+    """Return warnings and a dismissal revision for a readable report under the book lock."""
+    from project_scope_files import capture_scope_file, MAX_SCRIPT_BYTES
+
+    report_revision = None
+    try:
+        proof, raw = capture_scope_file(data_dir, RULE_LOSSES_NAME, include_bytes=True)
+        if raw is None:
+            return [], None
+        report_revision = proof['sha256']
+        report = json.loads(raw, object_pairs_hook=_unique_pairs)
+        if not isinstance(report, dict) or set(report) != {'book_token', 'script_sha256', 'pronunciation_rule_losses'}:
+            raise ValueError('Invalid publication warning report')
+        if _digest(report['book_token']) != token:
+            return [], None
+        expected_script = _digest(report['script_sha256'])
+        try:
+            script, _ = capture_scope_file(data_dir, 'annotated_script.json', limit=MAX_SCRIPT_BYTES)
+        except (OSError, ValueError, RecursionError):
+            report_revision = None
+            raise
+        if not script['exists'] or script['sha256'] != expected_script:
+            return [], None
+        losses = report['pronunciation_rule_losses']
+        if isinstance(losses, list) and all(
+                item == {'reason': 'unavailable'} or (
+                    isinstance(item, dict) and set(item) == {'line', 'uid', 'reason'}
+                    and type(item['line']) is int and item['line'] > 0
+                    and isinstance(item['uid'], str) and item['uid']
+                    and item['reason'] in ('no_unique_match', 'verification_failed', 'no_prior_binding'))
+                for item in losses):
+            return losses, report_revision
+    except (OSError, ValueError, RecursionError):
+        pass
+    logging.getLogger(__name__).warning('Cannot verify saved publication pronunciation warnings.')
+    if report_revision is not None and not _has_readable_active_script(data_dir):
+        report_revision = None
+    return [{'reason': 'unavailable'}], report_revision
+
+
+def _get_unbound_rule_losses(manager):
+    """A reset cannot transfer rules, even when the new text matches."""
+    try:
+        rows = manager._get_saved_chunk_rows_locked()
+    except (OSError, ValueError, RecursionError):
+        # Unbound generation can replace a damaged snapshot. Never claim it had no rules.
+        logging.getLogger(__name__).warning('Cannot verify pronunciation rules before resetting saved lines.')
+        return [{'reason': 'unavailable'}]
+    losses = []
+    for i, row in enumerate(rows):
+        if not row.get('pronunciation_rules'):
+            continue
+        uid = row.get('uid')
+        if isinstance(uid, str) and uid:
+            losses.append({'line': i + 1, 'uid': uid, 'reason': 'no_prior_binding'})
+        else:
+            losses.append({'reason': 'unavailable'})
+    return losses
+
+
+def carry_publication_rule_report_locked(data_dir, new_script_bytes, *, token=None, new_losses=()):
+    """Carry a verified pronunciation-loss report to new script bytes (Rule 15).
+
+    Must be called under the active book lock before ``annotated_script.json``
+    is replaced. Returns ``(replacements_update, removals_update)``.
+    """
+    from book_state_transaction import get_book_operation_token
+
+    if token is None:
+        token = get_book_operation_token(data_dir)
+    previous, _ = get_publication_rule_report(data_dir, token)
+    combined = list(previous) + list(new_losses)
+    if combined:
+        by_uid = {item.get('uid'): item for item in combined}
+        report = {'book_token': token,
+                  'script_sha256': hashlib.sha256(new_script_bytes).hexdigest(),
+                  'pronunciation_rule_losses': list(by_uid.values())}
+        return {RULE_LOSSES_NAME: json.dumps(report, ensure_ascii=False).encode()}, []
+    if os.path.lexists(Path(data_dir) / RULE_LOSSES_NAME):
+        return {}, [RULE_LOSSES_NAME]
+    return {}, []
+
+
+def _get_retired_publication_rows(rows, planned):
+    """Return done rows whose selected takes are not kept by the publication plan."""
+    if not rows:
+        return []
+    if planned is None:
+        return [row for row in rows if isinstance(row, dict) and row.get('status') == 'done' and row.get('audio_path')]
+    kept = {
+        (row.get('uid'), row.get('audio_path'))
+        for row in planned
+        if isinstance(row, dict) and row.get('status') == 'done' and row.get('audio_path')
+    }
+    return [
+        row for row in rows
+        if isinstance(row, dict) and row.get('status') == 'done' and row.get('audio_path')
+        and (row.get('uid'), row.get('audio_path')) not in kept
+    ]
+
+
+def _apply_active_publication_locked(data_dir, replacements, old_script, *,
+                                     before_replace=None, extra_removals=None):
     """Publish a script and its planned snapshot in one recoverable book transaction."""
-    from book_state_transaction import apply_book_state_locked, get_book_operation_token
+    from audio_take_history import AudioTakeHistory
+    from book_state_transaction import (apply_book_state_locked, get_book_operation_identity,
+                                        get_book_operation_token)
     from chunk_status_journal import get_chunk_status_journal_path
 
     chunks = Path(data_dir) / 'chunks.json'
@@ -998,33 +1123,92 @@ def _apply_active_publication_locked(data_dir, replacements, old_script, *, befo
         if os.path.lexists(old) and (old.is_symlink() or not old.is_file()):
             raise ValueError('Existing chunk artifact requires inspection')
     removals = [chunks.name, journal.name]
-    if old_script is not None and (chunks.exists() or journal.exists()):
+    token = get_book_operation_token(data_dir)
+    try:
+        book_label = get_book_operation_identity(data_dir)[1] or ''
+    except (OSError, ValueError):
+        book_label = ''
+    losses = []
+    retired_rows = []
+    if chunks.exists() or journal.exists():
         from project import ProjectManager
-        from publication_chunks import get_publication_chunks
+        from publication_chunks import get_publication_plan
         manager = ProjectManager(str(data_dir), create_audio_dir=False)
-        rows = manager._get_saved_chunks_locked()
-        voices = replacements.get('voice_config.json')
-        planned = get_publication_chunks(
-            manager, rows, _validated_script_entries(old_script),
-            _validated_script_entries(replacements['annotated_script.json']),
-            get_book_operation_token(data_dir), json.loads(voices) if voices is not None else None)
-        if planned is not None:
-            replacements = {**replacements, chunks.name: json.dumps(
-                planned, ensure_ascii=False, indent=2, allow_nan=False).encode()}
-            removals = [journal.name]
-    apply_book_state_locked(data_dir, replacements, removals, before_replace=before_replace)
+        if old_script is None:
+            losses = _get_unbound_rule_losses(manager)
+            try:
+                prior_rows = manager._get_saved_chunks_locked()
+            except (OSError, ValueError, RecursionError):
+                prior_rows = []
+            retired_rows = _get_retired_publication_rows(prior_rows, None)
+        else:
+            rows = manager._get_saved_chunks_locked()
+            voices = replacements.get('voice_config.json')
+            planned, losses = get_publication_plan(
+                manager, rows, _validated_script_entries(old_script),
+                _validated_script_entries(replacements['annotated_script.json']),
+                token, json.loads(voices) if voices is not None else None)
+            retired_rows = _get_retired_publication_rows(rows, planned)
+            if planned is not None:
+                replacements = {**replacements, chunks.name: json.dumps(
+                    planned, ensure_ascii=False, indent=2, allow_nan=False).encode()}
+                removals = [journal.name]
+    # The transaction has not replaced the script yet. Carry any verified
+    # warnings onto the new script bytes inside the same transaction.
+    report_replacements, report_removals = carry_publication_rule_report_locked(
+        data_dir, replacements['annotated_script.json'], token=token, new_losses=losses)
+    if report_replacements:
+        replacements = {**replacements, **report_replacements}
+    removals.extend(report_removals)
+    if extra_removals:
+        for name in extra_removals:
+            if name not in replacements and name not in removals:
+                removals.append(name)
+    staged_retired = None
+    if retired_rows:
+        staged_retired = AudioTakeHistory(data_dir).stage_retired_takes(
+            retired_rows, token, book_label=book_label, reason='script_publication')
+    try:
+        apply_book_state_locked(data_dir, replacements, removals, before_replace=before_replace)
+    except BaseException:
+        if staged_retired is not None:
+            staged_retired.abort()
+        raise
+    if staged_retired is not None:
+        try:
+            staged_retired.commit()
+        except (OSError, ValueError):
+            logging.getLogger(__name__).warning('Unable to commit staged retired takes after script publication.')
+    return {'pronunciation_rule_losses': losses}
 
 
 def publish_active_cli_generation(data_dir, script_bytes, source_path, source_sha256, *,
-                                  expected_token, before_replace):
+                                  expected_token, before_replace,
+                                  extra_replacements=None, extra_removals=None,
+                                  extra_locks=None):
     """Direct CLI output can replace the active script without an app-owned run."""
+    import contextlib
     from book_state_transaction import get_book_operation_token, reuse_book_state
     from utils import file_lock
 
     root = Path(data_dir)
-    with (reuse_book_state(data_dir), file_lock(str(root / 'state.json')),
-          file_lock(str(root / 'annotated_script.json')), file_lock(str(root / 'chunks.json')),
-          file_lock(str(root / BINDING_NAME)), file_lock(str(root / 'voice_config.json'))):
+    base_locks = [
+        str(root / 'state.json'),
+        str(root / 'annotated_script.json'),
+        str(root / 'chunks.json'),
+        str(root / BINDING_NAME),
+        str(root / 'voice_config.json'),
+    ]
+    seen_locks = {os.path.abspath(path) for path in base_locks}
+    extra_lock_paths = []
+    for candidate in list(extra_locks or ()) + [str(root / name) for name in (extra_replacements or {})]:
+        resolved = os.path.abspath(candidate)
+        if resolved not in seen_locks:
+            seen_locks.add(resolved)
+            extra_lock_paths.append(candidate)
+    with (reuse_book_state(data_dir), contextlib.ExitStack() as locks):
+        for path in base_locks + extra_lock_paths:
+            locks.enter_context(file_lock(path))
         state = _read_selection_state(data_dir, required=False)
         if get_book_operation_token(data_dir, state=state) != expected_token:
             raise ValueError('Book selection changed during script generation')
@@ -1033,7 +1217,14 @@ def publish_active_cli_generation(data_dir, script_bytes, source_path, source_sh
         if old_script is not None:
             replacements[BINDING_NAME] = _binding_for_controlled_edit_locked(
                 data_dir, old_script, script_bytes)
-        _apply_active_publication_locked(data_dir, replacements, old_script, before_replace=before_replace)
+        if extra_replacements:
+            for name, payload in extra_replacements.items():
+                if name in replacements:
+                    raise ValueError(f'Active CLI publication cannot overwrite {name}')
+                replacements[name] = payload
+        return _apply_active_publication_locked(
+            data_dir, replacements, old_script,
+            before_replace=before_replace, extra_removals=extra_removals)
 
 
 def publish_controlled_script_edit(data_dir, old_script, new_script, *,
@@ -1092,12 +1283,12 @@ def publish_controlled_script_edit(data_dir, old_script, new_script, *,
                                                          remap_voice_config, expected_voice_sha256)
             if moved:
                 replacements[voice.name] = voice_committed
-        _apply_active_publication_locked(data_dir, replacements, old_script if binding else None)
+        result = _apply_active_publication_locked(data_dir, replacements, old_script if binding else None)
         companions = {'aliases': _committed_identity(alias_capture or registry, alias_committed),
                       'voice': _committed_identity(voice if capture_voice else None, voice_committed)}
         raw_sha, entries_sha = _output_proof_values(new_script)
         return PublicationProof(moved, output_raw_sha256=raw_sha,
-                                output_entries_sha256=entries_sha, companions=companions)
+                                output_entries_sha256=entries_sha, companions=companions, **result)
 
 
 def updated_saved_binding(raw, old_script, new_script):
@@ -1229,6 +1420,15 @@ def check_script_selection_binding(raw, book_token, source_sha256, current_scrip
     return {'edited_after_publication': edited}
 
 
+def get_completed_three_pass_manifest(manifest, run_id, script_bytes):
+    """-> a copy of a publishing three-pass manifest, completed for `script_bytes`.
+
+    App publication and active CLI publication both build it here (Rule 15)."""
+    return {**manifest, 'status': 'complete',
+            'completion': {**manifest['completion'], 'status': 'complete'},
+            'publication': {'run_id': run_id, 'script_sha256': hashlib.sha256(script_bytes).hexdigest()}}
+
+
 def publish_generated_script(data_dir, expected_token, expected_source_path,
                              expected_source_sha256, script_bytes, *, expected_run_id,
                              complete_manifest=False, before_replace=None):
@@ -1324,12 +1524,7 @@ def publish_generated_script(data_dir, expected_token, expected_source_path,
                 raise ValueError('Generation completion evidence is invalid; edits were preserved') from error
             if blocker:
                 raise ValueError(f'Generation completion evidence is invalid: {blocker}; edits were preserved')
-            manifest['status'] = 'complete'
-            manifest['completion']['status'] = 'complete'
-            manifest['publication'] = {
-                'run_id': expected_run_id,
-                'script_sha256': hashlib.sha256(script_bytes).hexdigest(),
-            }
             replacements[manifest_path.name] = json.dumps(
-                manifest, ensure_ascii=False, indent=2, allow_nan=False).encode()
-        _apply_active_publication_locked(data_dir, replacements, old_script, before_replace=before_replace)
+                get_completed_three_pass_manifest(manifest, expected_run_id, script_bytes),
+                ensure_ascii=False, indent=2, allow_nan=False).encode()
+        return _apply_active_publication_locked(data_dir, replacements, old_script, before_replace=before_replace)

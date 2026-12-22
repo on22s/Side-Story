@@ -10,7 +10,7 @@ from contextlib import nullcontext
 from typing import Any, Optional
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel, Field, StrictBool, StrictInt, ValidationError
 from starlette.requests import ClientDisconnect
@@ -19,7 +19,8 @@ from config_settings import (AppConfig, GenerationConfig, LLMConfig, PromptConfi
                              TTSConfig, backup_damaged_app_config, load_app_config,
                              load_app_config_result)
 from export_limits import MAX_PAUSE_MS
-from external_tts_client import ExternalTTSClient, get_external_tts_urls, get_external_tts_settings
+from external_tts_client import (ExternalTTSClient, get_clone_delivery_state, get_external_tts_urls,
+                                 get_external_tts_settings)
 from external_tts_capabilities import make_unknown_capability_report, UNAVAILABLE_ERROR
 
 from default_prompts import load_default_prompts, load_instruct_prompts, load_segment_prompts
@@ -28,7 +29,7 @@ from llm_provider import (get_effective_authorization, is_api_key_reference,
 from device_utils import get_available_gpu_device, normalize_device
 from review_prompts import load_review_prompts
 from diagnostics import redact_text
-from review_startup import record_failure
+from review_startup import get_path_free_text, record_failure, redact_known_tokens
 from persona_prompts import load_persona_prompts
 from lmstudio_settings import (get_lmstudio_status, apply_lmstudio_settings, is_remote_llm,
                                get_failover_llm_config,
@@ -36,10 +37,12 @@ from lmstudio_settings import (get_lmstudio_status, apply_lmstudio_settings, is_
                                get_active_llm_config, get_current_status,
                                get_saved_llm_profile, is_active_llm_remote,
                                get_document_with_retained_cache, is_billed_http_profile,
-                               get_hydrated_profile_source, BENCHMARK_CACHE_KEYS)
+                               get_hydrated_profile_source, BENCHMARK_CACHE_KEYS,
+                               get_settings_failure_category)
 
 
 from core import (
+    AppError,
     get_task_lifecycle,
     API_LOG_DIR,
     CONFIG_PATH,
@@ -50,6 +53,7 @@ from core import (
     RUN_HISTORY_DIR,
     STATIC_DIR,
     _compute_eta,
+    _init_task_log,
     _load_llm_config,
     _validate_local_llm_base_url,
     pause_resume_supported,
@@ -120,7 +124,7 @@ def get_tts_diagnostics():
             collection[name] = 'unavailable'
             logger.warning('Support report collector %s unavailable (%s)', name,
                            'missing_dependency' if isinstance(error, ImportError) else 'collection_failed')
-    return get_tts_diagnostics_bundle(**values, collection=collection)
+    return get_tts_diagnostics_bundle(**values, collection=collection, data_dir=DATA_DIR)
 
 
 class ExternalCapabilitiesRequest(BaseModel):
@@ -176,6 +180,20 @@ def get_tts_external_capabilities(request: ExternalCapabilitiesRequest):
     if current_settings != settings or current_urls != urls:
         raise HTTPException(status_code=409, detail="Saved TTS settings changed during the check. Run the check again.")
     return {"server_index": request.server_index, "settings": settings, "capabilities": report}
+
+
+@router.get("/api/tts/external-clone-delivery")
+def get_tts_external_clone_delivery():
+    """The editor's clone delivery state for the saved server pool. It reads the
+    record that every live schema check writes (the Setup check and each clone
+    request), so the box matches what clone requests send. No network call."""
+    try:
+        settings, urls = get_external_capability_settings()
+    except (ValueError, TypeError):
+        return {"mode": "unchecked"}
+    if settings["mode"] != "external":
+        return {"mode": "local"}
+    return {"mode": get_clone_delivery_state(urls)}
 
 
 def _builtin_prompt_presets() -> list[dict]:
@@ -499,7 +517,7 @@ def _restore_redacted_secrets(config: AppConfig, existing: dict) -> AppConfig:
 
 
 @router.get("/api/runs")
-async def get_run_history(limit: int = 100):
+async def get_run_history(limit: int = Query(default=100, ge=1)):
     return {"runs": await asyncio.to_thread(list_runs, RUN_HISTORY_DIR, limit=limit)}
 
 
@@ -756,17 +774,51 @@ async def lmstudio_status():
     return status
 
 
-def _log_llm_failure(kind: str, error=None, *, operation=None, resource=None) -> str:
+_OPTIMIZE_STDERR_MAX_CHARS = 4096
+
+
+def _log_llm_failure(kind: str, error=None, *, operation=None, resource=None, exit_code=None, category=None) -> str:
     """Return the legacy log path, retaining only bounded content-free evidence."""
     if kind not in ('test', 'optimize'):
         raise ValueError('Invalid LLM diagnostic kind')
     path = os.path.join(API_LOG_DIR, f"llm_{kind}-latest.log")
+    options = {}
+    if type(exit_code) is int:
+        options['exit_code'] = exit_code
+    if isinstance(category, str):
+        options['category'] = category
     if not record_failure('llm_test_failed' if kind == 'test' else 'llm_optimize_failed',
                           error if isinstance(error, BaseException) else None,
-                          task='llm', resource=resource, operation=operation, mirror_path=path):
+                          task='llm', resource=resource, operation=operation, mirror_path=path, **options):
         record_failure('llm_log_write_failed', task='llm', resource=path, rate_limit_seconds=60)
         return ""
     return path
+
+
+def _write_optimize_task_log(category: str, message: str, *, ssh_alias: str = "") -> str:
+    """Write a bounded, redacted optimize failure excerpt to the local task log."""
+    raw = str(message or "").strip()
+    excerpt = redact_text(get_path_free_text(raw[:_OPTIMIZE_STDERR_MAX_CHARS])) if raw else ""
+    if ssh_alias:
+        excerpt = redact_known_tokens(excerpt, (ssh_alias,))
+    lines = [f"# lmstudio_optimize failure ({category})"]
+    if excerpt:
+        lines.append(excerpt)
+    return _init_task_log("lmstudio_optimize", extra_header="\n".join(lines) + "\n")
+
+
+def _get_reload_failure(message):
+    """Extract a safe category and optional exit code from a reload failure."""
+    category = get_settings_failure_category(message)
+    exit_code = None
+    for prefix in ("ssh_exit_", "lms_load_exit_"):
+        if category.startswith(prefix):
+            try:
+                exit_code = int(category[len(prefix):])
+            except ValueError:
+                exit_code = None
+            break
+    return category, exit_code
 
 
 _BROWSER_FAILURE_STAGES = frozenset(('save_flush_timer', 'save_pagehide'))
@@ -838,7 +890,16 @@ async def lmstudio_optimize(req: LMStudioOptimizeRequest):
         if not is_remote_llm(full_cfg.get("llm_mode", "local"), cfg.get("base_url", "")):
             ok, msg = apply_lmstudio_settings(model_name, ideal=req.enable)
             if not ok:
-                raise HTTPException(status_code=502, detail=msg)
+                category, exit_code = _get_reload_failure(msg)
+                _log_llm_failure("optimize", operation='reload', resource='local',
+                                 exit_code=exit_code, category=category)
+                _write_optimize_task_log(category, msg)
+                raise AppError(
+                    502,
+                    f"Could not apply local LM Studio settings ({category}). See the lmstudio_optimize log.",
+                    key="error.llm.local_optimize_failed",
+                    values={"category": category},
+                )
             return _get_reload_response(msg)
 
         # Remote: needs the SSH host alias (e.g. "tnr-0" from `tnr connect`).
@@ -849,8 +910,14 @@ async def lmstudio_optimize(req: LMStudioOptimizeRequest):
                 "the Setup tab's Remote LLM settings (run `tnr connect <id>` once first)."))
         ok, msg = apply_remote_lmstudio_settings(ssh_alias, model_name, req.enable, ownership["management_port"])
         if not ok:
-            log_path = _log_llm_failure("optimize", operation='reload', resource=ssh_alias)
-            raise HTTPException(status_code=502, detail=f"{msg}" + (f" (log: {log_path})" if log_path else ""))
+            category, exit_code = _get_reload_failure(msg)
+            _log_llm_failure("optimize", operation='reload', resource=ssh_alias,
+                             exit_code=exit_code, category=category)
+            _write_optimize_task_log(category, msg, ssh_alias=ssh_alias)
+            raise HTTPException(
+                status_code=502,
+                detail=f"Could not apply remote LM Studio settings ({category}). See the lmstudio_optimize log.",
+            )
         return _get_reload_response(msg)
 
     try:

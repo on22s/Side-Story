@@ -4,6 +4,7 @@ import asyncio
 import errno
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import lru_cache
 import threading
 import hashlib
 import io
@@ -96,6 +97,26 @@ BOOK_JOURNAL_UNCERTAIN_DETAIL = (
 BOOK_EXCHANGE_DIVERGED_DETAIL = (
     'The book journal names changed during an exchange; inspect it with the book recovery tool before retrying.')
 BOOK_STORAGE_FAILURE_DETAIL = 'Book storage could not be accessed; check the server log and retry.'
+BOOK_DISK_FULL_KEY = 'error.voice.disk_full'
+BOOK_DISK_FULL_DETAIL = 'The disk is full. Free up space and try again.'
+_WINERROR_DISK_FULL = 112
+
+
+def _is_disk_full_error(error):
+    """True when error or its exception chain is an OS disk-full failure."""
+    seen = set()
+    current = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, OSError) and (
+                current.errno == errno.ENOSPC
+                or getattr(current, 'winerror', None) == _WINERROR_DISK_FULL):
+            return True
+        next_error = current.__cause__
+        if next_error is None and not current.__suppress_context__:
+            next_error = current.__context__
+        current = next_error
+    return False
 
 
 @dataclass(frozen=True)
@@ -126,6 +147,8 @@ def get_book_fault_response(error):
         return BookFaultResponse(409, BOOK_JOURNAL_UNCERTAIN_DETAIL)
     if isinstance(error, BookExchangeDiverged):
         return BookFaultResponse(409, BOOK_EXCHANGE_DIVERGED_DETAIL)
+    if isinstance(error, OSError) and _is_disk_full_error(error):
+        return BookFaultResponse(507, BOOK_DISK_FULL_DETAIL, BOOK_DISK_FULL_KEY)
     if isinstance(error, (OSError, RecursionError)):
         return BookFaultResponse(409, BOOK_STORAGE_FAILURE_DETAIL)
     return None
@@ -1082,9 +1105,21 @@ def _bounded_book_digest(path, budget):
     return hashlib.sha256(json.dumps(rows, ensure_ascii=True).encode('utf-8')).hexdigest()
 
 
+def _get_book_path_info(path, *, follow_symlinks=False):
+    """The stat of a path, or None if nothing is there. A path that cannot be read raises.
+
+    exists() and is_symlink() answer False for such a path from Python 3.14 on (#3804).
+    """
+    try:
+        return path.stat() if follow_symlinks else path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
 @_refuse_book_io('Book artifact could not be read during stream staging')
 def _validate_stream_target(row, target, old_version, budget):
-    if target.is_symlink() or target.exists() != row['existed']:
+    info = _get_book_path_info(target)
+    if (info is not None) != row['existed'] or (info is not None and stat.S_ISLNK(info.st_mode)):
         raise ValueError('Book artifact changed during stream staging')
     if row['existed']:
         if (_book_target_version(target) != old_version
@@ -1347,7 +1382,10 @@ def _get_path(root, relative):
     if not isinstance(relative, str) or not relative or Path(relative).is_absolute():
         raise ValueError('Invalid book artifact path')
     path = root / relative
-    if '..' in Path(relative).parts or path.is_symlink() or not path.resolve().is_relative_to(root.resolve()) or path == root:
+    if '..' in Path(relative).parts:
+        raise ValueError('Unsafe book artifact path')
+    info = _get_book_path_info(path)
+    if (info is not None and stat.S_ISLNK(info.st_mode)) or not path.resolve().is_relative_to(root.resolve()) or path == root:
         raise ValueError('Unsafe book artifact path')
     return path
 
@@ -5305,27 +5343,43 @@ def _is_retained_evidence_name(name):
     return name.casefold().startswith((QUARANTINE_PREFIX, MIGRATION_PREFIX))
 
 
+def get_book_journal_diagnostic(root):
+    """-> (status, error) for root's pending journal without attempting recovery.
+
+    status is 'absent' | 'valid' | 'legacy' | 'invalid'. When status is 'invalid',
+    error holds the read-only validation exception so callers can log the real
+    reason instead of discarding it."""
+    root = Path(root)
+    journal = root / JOURNAL
+    try:
+        if not _has_book_transaction(root):
+            return 'absent', None
+        if not _is_book_workspace_present(journal):
+            _get_completed_dispatch_proof(root)
+            return 'valid', None
+        data, _version = _read_book_journal(journal)
+        _validate_recovery_journal_shape(Path(root), journal, data)
+    except BookJournalMigrationRequired as error:
+        return 'legacy', error
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        return 'invalid', error
+    return 'valid', None
+
+
 def get_book_journal_status(root):
     """-> 'absent' | 'valid' | 'legacy' | 'invalid' for root's pending journal.
 
     Recovery's own shape check decides (#1660): 'legacy' is a well-formed v1
     journal, which only migrate-legacy may act on; 'invalid' is one that
     finish, quarantine and migrate-legacy would all refuse."""
-    root = Path(root)
-    journal = root / JOURNAL
-    try:
-        if not _has_book_transaction(root):
-            return 'absent'
-        if not _is_book_workspace_present(journal):
-            _get_completed_dispatch_proof(root)
-            return 'valid'
-        data, _version = _read_book_journal(journal)
-        _validate_recovery_journal_shape(Path(root), journal, data)
-    except BookJournalMigrationRequired:
-        return 'legacy'
-    except (OSError, ValueError, TypeError, KeyError):
-        return 'invalid'
-    return 'valid'
+    return get_book_journal_diagnostic(root)[0]
+
+
+def raise_if_book_journal_invalid(root):
+    """Raise BookTransactionError carrying the read-only validation cause."""
+    status, error = get_book_journal_diagnostic(root)
+    if status == 'invalid':
+        raise BookTransactionError(str(error) or BookTransactionError.DETAIL) from error
 
 
 def get_admitted_book_root(data_dir):
@@ -6379,14 +6433,14 @@ def get_book_snapshot(data_dir, allow_missing_script=False, include_voices=True,
     # never an unhandled RecursionError 500: convert only this
     # data-read parse boundary to ValueError.
     try:
-        state = json.loads(state_path.read_bytes()) if state_path.exists() else {}
+        state = json.loads(state_path.read_bytes()) if _get_book_path_info(state_path, follow_symlinks=True) else {}
     except RecursionError as error:
         raise ValueError("Book state JSON is too deeply nested") from error
     script_path = root / "annotated_script.json"
-    script_bytes = script_path.read_bytes() if (include_script and (script_path.exists() or not allow_missing_script)) else None
+    script_bytes = script_path.read_bytes() if (include_script and (not allow_missing_script or _get_book_path_info(script_path, follow_symlinks=True))) else None
     voice_path = root / "voice_config.json"
     try:
-        voices = json.loads(voice_path.read_bytes()) if include_voices and voice_path.exists() else {}
+        voices = json.loads(voice_path.read_bytes()) if include_voices and _get_book_path_info(voice_path, follow_symlinks=True) else {}
     except RecursionError as error:
         raise ValueError("Voice configuration JSON is too deeply nested") from error
     if not isinstance(state, dict) or not isinstance(voices, dict):
@@ -6432,6 +6486,44 @@ def _selection_source_digest(path, data_dir):
         return _source_digest(path)
 
 
+@lru_cache(maxsize=128)
+def _warn_missing_saved_binding(path_digest, script_digest):
+    """Warn once per recent saved copy. Never cache the admission decision."""
+    logger.warning('Saved book origin not used (missing_binding); starting a new book')
+
+
+def _is_saved_book_deleted(saved_path):
+    """Only a complete deletion in a still-present library explains a missing script."""
+    from routers.scripts_library import _get_saved_book_companions
+
+    library_dir = os.path.dirname(saved_path)
+    try:
+        st_before = os.lstat(library_dir)
+        if not stat.S_ISDIR(st_before.st_mode):
+            return False
+        entry_names = os.listdir(library_dir)
+        companions = _get_saved_book_companions(saved_path)
+        shard_prefixes = tuple(os.path.basename(path) + '.parts-' for path in companions)
+        for name in entry_names:
+            for prefix in shard_prefixes:
+                if name.startswith(prefix) and re.fullmatch(r'[0-9a-f]{32}', name[len(prefix):]):
+                    return False
+        for path in (saved_path, *companions):
+            try:
+                os.lstat(path)
+            except FileNotFoundError:
+                continue
+            return False  # Even a dangling link is evidence of a partial deletion.
+        st_after = os.lstat(library_dir)
+        if (not stat.S_ISDIR(st_after.st_mode)
+                or st_after.st_dev != st_before.st_dev
+                or st_after.st_ino != st_before.st_ino):
+            return False
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def _saved_book_origin_digest_locked(data_dir, saved_books_root, previous_path,
                                      previous_digest, new_digest):
     """Verified origin digest of the saved book the active script was loaded from.
@@ -6454,19 +6546,22 @@ def _saved_book_origin_digest_locked(data_dir, saved_books_root, previous_path,
     as ``changed_source``.
 
     Callers hold the book/state/chunks locks; the resolver takes none. Every
-    refusal falls back to the normal new-book path and is logged with its code.
+    refusal falls back to the normal new-book path. Repeated missing-binding
+    warnings are suppressed for the same saved copy.
     """
     if (not isinstance(saved_books_root, str) or not saved_books_root
             or not isinstance(previous_path, str) or not previous_path):
         return None
     from script_selection_binding import (SavedSourceResolutionError,
-                                          _validate_saved_book_member,
+                                          validate_saved_book_member,
                                           resolve_saved_book_reattachment)
     try:
-        _validate_saved_book_member(data_dir, previous_path,
-                                    saved_books_root=saved_books_root)
+        validate_saved_book_member(data_dir, previous_path,
+                                   saved_books_root=saved_books_root)
     except SavedSourceResolutionError:
-        previous_is_saved_book = False
+        # An alias can fail admission even when the selection names a saved
+        # script. Ordinary uploads select extracted prose, never script JSON.
+        previous_is_saved_book = Path(previous_path).suffix.lower() == '.json'
     else:
         previous_is_saved_book = True
     try:
@@ -6477,15 +6572,22 @@ def _saved_book_origin_digest_locked(data_dir, saved_books_root, previous_path,
             data_dir, previous_path, saved_books_root=saved_books_root,
             expected_script_sha256=previous_digest)
     except SavedSourceResolutionError as error:
-        # An ordinary upload source is not a saved book, so its outside_library
-        # refusal is expected. Every other refusal means a saved binding could
-        # not be trusted, which is security-relevant and belongs at WARNING.
+        if error.code == 'missing_binding':
+            _warn_missing_saved_binding(hashlib.sha256(os.fsencode(previous_path)).digest(),
+                                        previous_digest)
+            return None
+        # A missing script can also mean a partial deletion or a lost parent.
+        # Only the complete removal of the loaded copy is routine (#3290).
         expected_upload = error.code == 'outside_library' and not previous_is_saved_book
-        level = logging.INFO if expected_upload else logging.WARNING
+        deleted_book = error.code == 'missing_source' and _is_saved_book_deleted(previous_path)
+        level = logging.INFO if expected_upload or deleted_book else logging.WARNING
         logger.log(level, 'Saved book origin not used (%s); starting a new book',
                    error.code)
         return None
     if origin['source_sha256'] != new_digest:
+        if origin['source_path'] is None:
+            # Only a path hash remains. The lost file could be a parent script.
+            logger.info('Saved book origin not used (missing_source); incoming bytes differ')
         return None
     return origin['source_sha256']
 
@@ -6572,7 +6674,7 @@ def _backfill_legacy_snapshot_uids(snapshot_bytes):
 
 
 def _plan_selection_chunk_snapshot_locked(data_dir, previous_identity, same_bytes,
-                                          *, verified=False):
+                                          *, verified=False, retired_rows_out=None):
     """Reconcile the chunk journal with the generation a selection publishes.
 
     Caller holds the book state lock, the state file lock and the chunks file
@@ -6625,6 +6727,15 @@ def _plan_selection_chunk_snapshot_locked(data_dir, previous_identity, same_byte
         return replacements, removals
     # Deliberate retirement: keep whatever raw files are available together,
     # using one suffix so a recovery reader can replay the retained pair.
+    if retired_rows_out is not None:
+        retired_candidates = rows
+        if retired_candidates is None and snapshot_bytes is not None:
+            try:
+                retired_candidates = _backfill_legacy_snapshot_uids(snapshot_bytes)
+            except (ValueError, OSError, RecursionError):
+                retired_candidates = None
+        if retired_candidates:
+            retired_rows_out.extend(retired_candidates)
     suffix = (".torn-" if torn else ".stale-") + uuid.uuid4().hex
     replacements, removals = {}, []
     if snapshot_bytes is not None:
@@ -6689,6 +6800,10 @@ def apply_book_input_selection(data_dir, input_path, book_id, *, timeout=10, bef
             previous_identity = {"active_book_id": previous_book_id,
                                  "book_generation": state.get("book_generation")}
             previous_token = get_book_operation_token(data_dir, state=state)
+            try:
+                previous_book_label = get_book_operation_identity(data_dir, state=state)[1] or ""
+            except (OSError, ValueError):
+                previous_book_label = ""
             new_digest = None
             try:
                 new_digest = _selection_source_digest(input_path, data_dir)
@@ -6763,30 +6878,49 @@ def apply_book_input_selection(data_dir, input_path, book_id, *, timeout=10, bef
             if len(state_bytes) > MAX_SELECTION_STATE_BYTES:
                 raise ValueError("Selected book state is too large to read back; "
                                  "existing book files were preserved")
-            def publish(chunk_replacements, chunk_removals):
+            def publish(chunk_replacements, chunk_removals, retired_rows=None):
                 replacements = dict(chunk_replacements)
                 if rebound_binding is not None:
                     replacements[BINDING_NAME] = rebound_binding
                 if receipt_bytes is not None:
                     replacements[PUBLICATIONS_FILE] = receipt_bytes
                 removals = ([] if keep_companions else list(companions)) + list(chunk_removals)
-                if before_publication is not None:
-                    before_publication()
-                if replacements or removals:
-                    apply_book_state_locked(data_dir,
-                        {'state.json': state_bytes, **replacements}, removals)
-                else:
-                    save_adapter_publication_bytes(str(state_path), state_bytes)
+                staged_retired = None
+                if not same_bytes and retired_rows:
+                    from audio_take_history import AudioTakeHistory
+                    staged_retired = AudioTakeHistory(data_dir).stage_retired_takes(
+                        retired_rows, previous_token,
+                        book_label=previous_book_label, reason='source_change')
+                try:
+                    if before_publication is not None:
+                        before_publication()
+                    if replacements or removals:
+                        apply_book_state_locked(data_dir,
+                            {'state.json': state_bytes, **replacements}, removals)
+                    else:
+                        save_adapter_publication_bytes(str(state_path), state_bytes)
+                except BaseException:
+                    if staged_retired is not None:
+                        staged_retired.abort()
+                    raise
+                if staged_retired is not None:
+                    try:
+                        staged_retired.commit()
+                    except (OSError, ValueError):
+                        logging.getLogger(__name__).warning(
+                            'Unable to commit staged retired takes after book input selection.')
                 return get_book_operation_token(data_dir)
             if journal_exists or snapshot_exists:
                 # A standalone snapshot belongs to the source being replaced
                 # too: reconcile it here rather than leave old progress bound
                 # to the new generation.
                 with file_lock(chunks_path):
+                    retired_rows = []
                     chunk_replacements, chunk_removals = _plan_selection_chunk_snapshot_locked(
                         data_dir, previous_identity, same_bytes,
-                        verified=rebound_binding is not None)
-                    return publish(chunk_replacements, chunk_removals)
+                        verified=rebound_binding is not None,
+                        retired_rows_out=retired_rows if not same_bytes else None)
+                    return publish(chunk_replacements, chunk_removals, retired_rows=retired_rows)
             return publish({}, [])
 
 
