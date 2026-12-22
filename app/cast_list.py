@@ -18,14 +18,19 @@ if __name__ == '__main__':
     install_path_free_excepthook()
 
 import argparse
+import functools
 import hashlib
 import json
 import os
 import re
 import sys
 import time
+import unicodedata
 
-from speaker_identity import get_normalized_speaker_label
+from speaker_identity import (get_normalized_speaker_label,
+                              get_speaker_identity_key,
+                              is_group_mention,
+                              remove_silent_word_characters)
 from utils import atomic_json_write, file_lock
 
 PROMPT = ("Below is a complete novel. List every character who SPEAKS a quoted line at least "
@@ -35,24 +40,820 @@ PROMPT = ("Below is a complete novel. List every character who SPEAKS a quoted l
           "for the same person. Answer with only JSON: "
           '[{"name": "...", "aliases": ["...", ...]}, ...], UPPERCASE.\n\n')
 MAX_ATTEMPTS = 3
+MAX_LOGGED_REPLY_CHARS = 4096
 MAX_SOURCE_CHARS = 1_200_000    # about 300k tokens
 CAST_LISTS_DIRNAME = "cast_lists"
+_FROM_MAPPING_KEY = "_from_mapping"
+_ATTESTATION_TOKEN_RE = re.compile(r"[^\W_]+")
+_ATTESTATION_TOKEN_CACHE = {}
+_WORD_AFTER_LOWERCASE_RE = re.compile(r"(?<=[^\W\d_A-Z])\s+([^\W\d_]+)")
+_PROMOTION_REFUSED_EXTRA_PRONOUN_KEYS = frozenset({
+    # English reflexives/possessives not in pass_quality's pronoun sets.
+    "myself", "ourselves", "yourself", "yourselves", "hers", "its", "itself", "themselves",
+    "mine", "yours", "ours", "theirs",
+    # Archaic English.
+    "thou", "thee", "thy", "thine", "thyself", "ye",
+    # Japanese.
+    "私", "僕", "俺", "わたし", "わたくし", "ぼく", "おれ", "あたし", "自分", "あなた", "君",
+    "彼", "彼女", "彼ら", "あいつ",
+    # Chinese (Simplified and Traditional).
+    "我", "我们", "你", "你们", "他", "她", "它", "他们", "她们", "它们", "咱", "咱们", "您",
+    "我們", "你們", "他們", "她們", "它們", "咱們",
+    # German (1st/2nd/3rd person; formal Sie).
+    "ich", "mich", "mir", "wir", "uns", "du", "dich", "dir", "ihr", "euch", "sie", "er", "es",
+    # French (1st/2nd/3rd person).
+    "je", "moi", "nous", "tu", "toi", "vous", "il", "elle", "ils", "elles", "lui", "eux", "on",
+    # Spanish (1st/2nd/3rd person; tú folds to tu, él folds to el).
+    "yo", "nosotros", "nosotras", "ti", "vos", "vosotros", "vosotras", "usted", "ustedes",
+    "el", "ella", "ellos", "ellas",
+})
+_MAPPING_UNATTESTED_KEYS_REASON = (
+    "ambiguous cast wrapper: a name-to-aliases mapping whose keys are not all names in the text"
+)
+_MAPPING_TOO_MANY_ALIASES_REASON = (
+    "ambiguous cast wrapper: a name-to-aliases mapping with two or more distinct aliases for one character"
+)
+_MAPPING_MIXED_REPLY_REASON = (
+    "ambiguous cast wrapper: mixed mapping and list entries"
+)
+_GROUP_TOO_MANY_ALIASES_REASON = (
+    "group or plural label has two or more distinct aliases; list each person separately"
+)
+_AMBIGUOUS_ROW_OWNER_REASON = (
+    "row names an alias disputed in this window; clarify which character owns its aliases"
+)
+_GROUP_MERGE_DROPPED_REASON = "group label cannot merge multiple people"
+_SEPARATE_SPEAKER_REASON = "narration, UNKNOWN and groups stay separate speakers"
+_DESCRIPTION_JOIN_REASON = "only a description joins the two names"
+_SHARED_DESCRIPTION_REASON = "the two names share this description"
+_GROUP_OR_PLURAL_HEAD_WORDS = frozenset({
+    "family", "families", "couple", "couples", "pair", "pairs", "duo", "trio", "quartet", "quintet",
+    "people", "folk", "folks", "men", "women", "gentlemen", "ladies", "children", "kids",
+    "boys", "girls", "parents", "siblings", "brothers", "sisters", "sons", "daughters",
+    "cousins", "relatives", "friends", "neighbors", "neighbours", "strangers", "visitors",
+    "guests", "servants", "maids", "workers", "soldiers", "guards", "officers", "sailors",
+    "students", "pupils", "villagers", "citizens", "others", "elders", "members",
+    "passengers", "prisoners", "witnesses", "speakers", "onlookers", "bystanders",
+    "triplets", "quadruplets", "team", "crew", "gang", "band", "party", "committee",
+    "council", "court", "jury", "audience", "mob", "staff", "class", "clan", "tribe",
+    "household", "troop", "troops", "squad", "company", "assembly", "congregation",
+    "clergy", "police", "priests", "bandits",
+})
+_GROUP_PLURAL_DETERMINERS = frozenset({
+    "all", "both", "some", "several", "many", "few", "these", "those",
+})
+_GROUP_LEADING_DETERMINERS_WITH_COUNT = frozenset({
+    "a", "my", "your", "his", "her", "its", "our", "their",
+})
+_GROUP_HYPHENS = "-\u2010\u2011\u2212"
+_GROUP_DIGIT_SEPARATOR_RE = re.compile(r"[,\u00a0\u202f\u2009\u066c\uff0c]")
+_GROUPED_DIGITS = rf"\d{{1,3}}(?:{_GROUP_DIGIT_SEPARATOR_RE.pattern}\d{{3}})+"
+_GROUP_WORD_PART = rf"(?:{_GROUPED_DIGITS}[^\W_]*|[^\W_]+)"
+_GROUP_WORD_TOKEN_RE = re.compile(rf"{_GROUP_WORD_PART}(?:-{_GROUP_WORD_PART})*")
+_GROUP_DIGIT_COUNT_RE = re.compile(rf"{_GROUPED_DIGITS}|\d+")
+_GROUP_CARDINAL_UNITS = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4,
+    "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+    "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+    "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
+}
+_GROUP_CARDINAL_TENS = {
+    "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+    "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+}
+_GROUP_CARDINAL_SCALES = {
+    "dozen": 12, "hundred": 100, "thousand": 1000, "million": 1_000_000,
+    "billion": 10**9, "trillion": 10**12, "quadrillion": 10**15, "quintillion": 10**18,
+    "sextillion": 10**21, "septillion": 10**24, "octillion": 10**27,
+    "nonillion": 10**30, "decillion": 10**33,
+}
+_GROUP_UNIT_ORDINALS = frozenset({
+    "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
+})
+_GROUP_TENS_OR_TEENS_ORDINALS = frozenset({
+    "tenth", "eleventh", "twelfth", "thirteenth", "fourteenth", "fifteenth",
+    "sixteenth", "seventeenth", "eighteenth", "nineteenth",
+    "twentieth", "thirtieth", "fortieth", "fiftieth", "sixtieth",
+    "seventieth", "eightieth", "ninetieth",
+})
+_GROUP_SCALE_ORDINALS = frozenset(f"{scale}th" for scale in _GROUP_CARDINAL_SCALES)
+_GROUP_AGE_APPROXIMATORS = frozenset({"something", "odd", "plus", "ish"})
+_GROUP_COUNT_LABEL_PREFIXES = frozenset({"number", "unit"})
+_GROUP_PREPOSITIONS = frozenset({
+    "of", "in", "with", "from", "on", "at", "by", "for", "to", "without",
+    "into", "onto", "upon", "over", "under", "near", "behind", "beside",
+    "about", "around", "between", "through",
+})
+_GROUP_EXCLUDED_PERSONAL_TITLES = frozenset({
+    "mr", "mrs", "miss", "ms", "dr", "sir", "lady", "lord", "captain", "major",
+    "colonel", "general", "professor", "father", "mother", "uncle", "aunt",
+})
+_GROUP_POSSESSIVE_RE = re.compile(r"(?:'S|\u2019S|S'|S\u2019)\s+")
+_GROUP_PAREN_TAG_RE = re.compile(
+    r"\(\s*(?:DUAL|CHORUS|UNISON|TOGETHER|VOICES|BOTH|EVERYONE)\s*\)"
+)
+_GROUP_CROSS_POSSESSIVE_AND_RE = re.compile(r"\b\w+\s+AND\b")
+_GROUP_SINGULAR_MEN_WORDS = frozenset({
+    "specimen", "abdomen", "regimen", "stamen", "acumen", "bitumen",
+    "cyclamen", "dolmen", "foramen", "albumen", "brahmen", "carmen",
+})
+_GROUP_SINGULAR_S_ENDINGS = ("ss", "us", "is", "os", "as")
+_GROUP_SINGULAR_S_WORDS = frozenset({"corps", "series", "species", "news", "lens"})
+_GROUP_SINGULAR_S_NAMES = frozenset({
+    "charles", "james", "agnes", "giles", "miles", "jules", "frances",
+    "moses", "jacques", "georges", "hans", "lars", "niels", "jens", "anders",
+})
 
 
-def parse_cast_list(content):
-    """The JSON list from a reply, with or without a code fence; raises if there is none."""
-    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", (content or "").strip())
-    data = json.loads(text)
+def _is_utf8_encodable(text):
+    """True when ``text`` contains no lone UTF-16 surrogates and can be saved as UTF-8 (#3351)."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _split_cardinal_token(word):
+    """Return cardinal atoms for one hyphen-normalized token, or None if not a pure cardinal."""
+    atoms = []
+    for part in word.split("-"):
+        if _GROUP_DIGIT_COUNT_RE.fullmatch(part):
+            atoms.append(int(_GROUP_DIGIT_SEPARATOR_RE.sub("", part)))
+        elif (part in _GROUP_CARDINAL_UNITS
+              or part in _GROUP_CARDINAL_TENS
+              or part in _GROUP_CARDINAL_SCALES):
+            atoms.append(part)
+        else:
+            return None
+    return tuple(atoms)
+
+
+def _eval_cardinal_atoms(atoms):
+    """Evaluate a cardinal atom sequence to a non-negative integer, or None when invalid."""
+    total = 0
+    current = 0
+    has_current = False
+    after_scale = False
+    for atom in atoms:
+        if isinstance(atom, int):
+            if has_current:
+                return None
+            current = atom
+            has_current = True
+            after_scale = False
+        elif atom in _GROUP_CARDINAL_TENS:
+            if has_current and current % 100 != 0:
+                return None
+            current += _GROUP_CARDINAL_TENS[atom]
+            has_current = True
+            after_scale = False
+        elif atom in _GROUP_CARDINAL_UNITS:
+            value = _GROUP_CARDINAL_UNITS[atom]
+            if has_current and not (
+                (current % 100 == 0 and value > 0)
+                or (current % 100 >= 20 and current % 10 == 0 and 1 <= value <= 9)
+            ):
+                return None
+            current += value
+            has_current = True
+            after_scale = False
+        else:
+            scale = _GROUP_CARDINAL_SCALES[atom]
+            multiplier = current if has_current else 1
+            if scale in (12, 100):
+                if has_current and (current >= 100 or after_scale):
+                    return None
+                current = multiplier * scale
+                has_current = True
+            else:
+                total += multiplier * scale
+                current = 0
+                has_current = False
+            after_scale = True
+    return total + current
+
+
+def _consume_cardinal_span(tokens, start):
+    """Consume the longest valid cardinal span at ``start``; return ``(value, end)`` or ``(None, start)``."""
+    first = _split_cardinal_token(tokens[start])
+    if first is None:
+        return None, start
+    best_val = _eval_cardinal_atoms(first)
+    if best_val is None:
+        return None, start
+    atoms = list(first)
+    end = start + 1
+    while end < len(tokens):
+        nxt = _split_cardinal_token(tokens[end])
+        if nxt is None:
+            break
+        candidate = atoms + list(nxt)
+        val = _eval_cardinal_atoms(candidate)
+        if val is None:
+            break
+        atoms = candidate
+        best_val = val
+        end += 1
+    return best_val, end
+
+
+def _iter_unprefixed_cardinal_spans(tokens):
+    """Yield ``(start, end, value)`` for maximal cardinal spans not preceded by ``number``/``unit``."""
+    i = 0
+    while i < len(tokens):
+        value, end = _consume_cardinal_span(tokens, i)
+        if value is not None:
+            if not (i and tokens[i - 1] in _GROUP_COUNT_LABEL_PREFIXES):
+                yield i, end, value
+            i = end
+        else:
+            i += 1
+
+
+def _has_plural_modifier(modifiers):
+    """Return ``(has_plural, starts_with_plural)`` for hyphen-normalized modifier tokens."""
+    has_plural = False
+    starts_with_plural = False
+    for start, _, value in _iter_unprefixed_cardinal_spans(modifiers):
+        if value >= 2:
+            has_plural = True
+            if start == 0:
+                starts_with_plural = True
+    for i, word in enumerate(modifiers):
+        if word in _GROUP_PLURAL_DETERMINERS:
+            has_plural = True
+            if i == 0:
+                starts_with_plural = True
+    return has_plural, starts_with_plural
+
+
+def _normalize_group_dashes(text, *, separate_names=False):
+    """Normalize spelling hyphens to ``-``; map other Unicode dashes to space when separating."""
+    separator = " " if separate_names else "-"
+    return "".join("-" if char in _GROUP_HYPHENS else separator if unicodedata.category(char) == "Pd" else char
+                   for char in text)
+
+
+def _is_hyphenated_compound_ordinal(value, part):
+    """True when ``part`` completes a valid hyphenated English ordinal after ``value``."""
+    if part in _GROUP_SCALE_ORDINALS:
+        return True
+    if part in _GROUP_UNIT_ORDINALS:
+        return value >= 20 and value % 10 == 0
+    if part in _GROUP_TENS_OR_TEENS_ORDINALS:
+        return value % 100 == 0
+    return False
+
+
+def _is_hyphenated_compound_age(rest):
+    """True when ``rest`` finishes a singular compound age ending in ``old``."""
+    if len(rest) < 2 or rest[-1] != "old":
+        return False
+    prefix = rest[:-2]
+    if not prefix:
+        return (_consume_cardinal_span(rest, 0)[0] is None
+                and rest[0] not in _GROUP_PLURAL_DETERMINERS)
+    return (prefix == ["or", "so"]
+            or (len(prefix) == 1 and prefix[0] in _GROUP_AGE_APPROXIMATORS))
+
+
+def _iter_group_tokens(text):
+    """Separate leading counts from words, keeping true hyphenated adjectives and ordinals intact."""
+    for word in _GROUP_WORD_TOKEN_RE.findall(_normalize_group_dashes(text.lower(), separate_names=True)):
+        parts = word.split("-")
+        while len(parts) > 1:
+            if parts[0] in _GROUP_PLURAL_DETERMINERS:
+                if parts[0] == "many" and len(parts) == 2 and parts[1].endswith("ed"):
+                    break
+                yield parts[0]
+                parts = parts[1:]
+                continue
+            value, count_end = _consume_cardinal_span(parts, 0)
+            if value is None or count_end == len(parts):
+                break
+            rest = parts[count_end:]
+            # Keep singular modifiers intact: TWO-FACED, TWENTY-FIRST(-RANKED), and (THIRTY-SOMETHING-)YEAR-OLD.
+            if ((len(rest) == 1 and (rest[0].endswith("ed")
+                                     or _is_hyphenated_compound_ordinal(value, rest[0])))
+                    or (len(rest) == 2 and _is_hyphenated_compound_ordinal(value, rest[0])
+                        and rest[1].endswith("ed"))
+                    or _is_hyphenated_compound_age(rest)):
+                break
+            yield "-".join(parts[:count_end])
+            parts = rest
+        yield "-".join(parts)
+
+
+def _is_cast_group_or_plural_label(name):
+    """True when ``name`` denotes a group or plural collection of speakers (#3481)."""
+    from speaker_identity import is_group_speaker_label
+    cleaned = remove_silent_word_characters((name or "").strip().upper())
+    if not cleaned:
+        return False
+    if "/" in cleaned or "&" in cleaned or "+" in cleaned or _GROUP_PAREN_TAG_RE.search(cleaned):
+        return True
+    matches = list(_ATTESTATION_TOKEN_RE.finditer(cleaned))
+    if not matches:
+        return False
+    tokens = [match.group(0).lower() for match in matches]
+    prep_index = next((i for i, tok in enumerate(tokens) if tok in _GROUP_PREPOSITIONS), len(tokens))
+    head_text = cleaned[:matches[prep_index].start()] if prep_index < len(tokens) else cleaned
+    possessives = list(_GROUP_POSSESSIVE_RE.finditer(head_text))
+    if possessives:
+        if _GROUP_CROSS_POSSESSIVE_AND_RE.search(
+                head_text[possessives[0].end():possessives[-1].start()]):
+            return True
+        head_text = head_text[possessives[-1].end():]
+    if is_group_speaker_label(head_text):
+        return True
+    phrase = [tok.lower() for tok in _ATTESTATION_TOKEN_RE.findall(head_text)]
+    if not phrase:
+        return False
+    if any(tok in _GROUP_EXCLUDED_PERSONAL_TITLES for tok in phrase[:-1]):
+        return False
+    last_word = next(word for word in reversed(head_text.split()) if _ATTESTATION_TOKEN_RE.search(word))
+    head_tokens = list(_iter_group_tokens(head_text))
+    modifiers = head_tokens[:-1]
+    has_plural_determiner, starts_with_plural_count = _has_plural_modifier(modifiers)
+    head = phrase[-1]
+    if head in _GROUP_EXCLUDED_PERSONAL_TITLES and not has_plural_determiner:
+        return False
+    if prep_index < len(tokens) and tokens[prep_index] == "of":
+        if (head in (_GROUP_PLURAL_DETERMINERS | {"most"})
+                or any(end == len(head_tokens) and value >= 2
+                       for _, end, value in _iter_unprefixed_cardinal_spans(head_tokens))):
+            return True
+    if head in _GROUP_OR_PLURAL_HEAD_WORDS:
+        return True
+    # Preserve name boundaries (AIDE—WES) separately from the normalized
+    # count tokens. An explicit count can qualify a compound like TWO EX–MRS.
+    last_word = _normalize_group_dashes(last_word, separate_names=not has_plural_determiner)
+    if not has_plural_determiner:
+        last_word = last_word.rsplit(" ", 1)[-1].rstrip("-")
+    if not (possessives or phrase[0] in ("the", "other", "most")
+            or starts_with_plural_count
+            or (has_plural_determiner and (
+                "-" in last_word
+                or phrase[0] in _GROUP_LEADING_DETERMINERS_WITH_COUNT))):
+        return False
+    if len(head) >= 6 and head.endswith("men") and head not in _GROUP_SINGULAR_MEN_WORDS:
+        return True
+    head_len = len(last_word) if "-" in last_word and len(head) >= 2 else len(head)
+    return (head_len >= 4 and head.endswith("s")
+            and head not in _GROUP_SINGULAR_S_WORDS
+            and head not in _GROUP_SINGULAR_S_NAMES
+            and not head.endswith(_GROUP_SINGULAR_S_ENDINGS))
+
+
+def _print_safe(text, *, flush=False):
+    """Print ``text`` to stdout without raising UnicodeEncodeError on restricted encodings (#3350)."""
+    try:
+        print(text, flush=flush)
+    except UnicodeEncodeError:
+        encoding = sys.stdout.encoding or "ascii"
+        print(text.encode(encoding, errors="backslashreplace").decode(encoding), flush=flush)
+
+
+@functools.lru_cache(maxsize=1)
+def _get_promotion_refused_pronoun_keys():
+    """Return identity keys of pronouns that refused-row promotion must never promote (Rule 15)."""
+    from pass_quality import (_CONTINUATION_TAG_PRONOUNS,
+                              _POSSESSIVE_PRONOUNS, _TAG_OBJECT_PRONOUNS)
+    return frozenset(
+        _CONTINUATION_TAG_PRONOUNS
+        | _TAG_OBJECT_PRONOUNS
+        | _POSSESSIVE_PRONOUNS
+        | _PROMOTION_REFUSED_EXTRA_PRONOUN_KEYS
+    )
+
+
+def _get_cast_object(pairs):
+    """Keep the original JSON field precedence for an already recognized row."""
+    original = dict(pairs)
+    if "name" in original:
+        return original
+    row = {}
+    for key, value in pairs:
+        key = key.lower()
+        if key not in ("name", "aliases"):
+            continue
+        if key == "aliases" and value is None:
+            value = []
+        if key in row and row[key] != value:
+            raise ValueError("conflicting cast field")
+        row[key] = value
+    return row
+
+
+def _reject_nonstandard_constant(token):
+    raise json.JSONDecodeError("Not a JSON constant", token, 0)
+
+
+def _get_cast_label(item):
+    # A bracketed role or quoted nickname can start like JSON. Only reject
+    # a complete encoded array or scalar here. Object strings go through the
+    # object decoder even when malformed.
+    try:
+        json.loads(item, parse_constant=_reject_nonstandard_constant)
+    except json.JSONDecodeError:
+        return {"name": item}
+    raise ValueError("encoded cast entry is not an object")
+
+
+def _parse_cast_value(data, *, mark_mapping_rows=False):
+    """Validate and normalize one decoded JSON value into cast rows."""
+    if isinstance(data, tuple):
+        has_name_key = any(key.lower() == "name" for key, _ in data)
+        if has_name_key:
+            # Bare cast object: {"name": ..., "aliases": ...}. Refuse if another
+            # key carries a list or nested object (e.g. {"NAME": "A", "roles": [...]}).
+            if any(key.lower() not in ("name", "aliases") and isinstance(value, (list, tuple))
+                   for key, value in data):
+                raise ValueError("ambiguous cast wrapper")
+            data = [data]
+        else:
+            lists = [(key, value) for key, value in data if isinstance(value, list)]
+            if (len(lists) == 1
+                    and not any(key.lower() in ("name", "aliases") or isinstance(value, tuple)
+                                for key, value in data)
+                    and sum(key.lower() == lists[0][0].lower() for key, _ in data) == 1):
+                data = lists[0][1]
+            elif (len(data) >= 2
+                  and len({key.lower() for key, _ in data}) == len(data)
+                  and all(key.lower() not in ("name", "aliases")
+                          and get_normalized_speaker_label(key)
+                          and isinstance(value, list)
+                          and all(isinstance(alias, str) for alias in value)
+                          for key, value in data)):
+                data = [{"name": key, "aliases": value, _FROM_MAPPING_KEY: True} for key, value in data]
+            else:
+                raise ValueError("ambiguous cast wrapper")
+    if isinstance(data, list) and data and all(isinstance(item, str) for item in data):
+        if any(item.lstrip().startswith("{") for item in data):
+            data = [json.loads(item, object_pairs_hook=tuple) for item in data]
+        else:
+            data = [_get_cast_label(item) for item in data]
+    elif (isinstance(data, list) and data and isinstance(data[0], str)
+          and any(isinstance(item, list) for item in data)
+          and all(isinstance(item, (str, list)) for item in data)):
+        # Flat alternating list: ["NAME", ["ALIAS"], ...].
+        rows = []
+        expect_aliases_ok = False
+        for item in data:
+            if isinstance(item, str):
+                if item.lstrip().startswith("{"):
+                    raise ValueError("reply is not a list of {name, aliases}")
+                row = _get_cast_label(item)
+                row["aliases"] = []
+                rows.append(row)
+                expect_aliases_ok = True
+            else:
+                if not expect_aliases_ok or not all(isinstance(a, str) for a in item):
+                    raise ValueError("reply is not a list of {name, aliases}")
+                rows[-1]["aliases"] = item
+                expect_aliases_ok = False
+        data = rows
+    if isinstance(data, list) and all(isinstance(item, tuple) for item in data):
+        data = [_get_cast_object(item) for item in data]
     if not isinstance(data, list) or not all(
             isinstance(x, dict) and isinstance(x.get("name"), str)
+            and _is_utf8_encodable(x["name"])
             and get_normalized_speaker_label(x["name"])
-            and isinstance(x.get("aliases", []), list)
-            and all(isinstance(a, str) for a in x.get("aliases", [])) for x in data):
+            and (x.get("aliases") is None or (
+                isinstance(x["aliases"], list)
+                and all(isinstance(a, str) and _is_utf8_encodable(a) for a in x["aliases"])))
+            for x in data):
         raise ValueError("reply is not a list of {name, aliases}")
     return [{"name": str(x["name"]).strip().upper(),
              "aliases": [str(a).strip().upper() for a in x.get("aliases") or []
-                         if get_normalized_speaker_label(a)]}
+                         if get_normalized_speaker_label(a)],
+             **({_FROM_MAPPING_KEY: True} if mark_mapping_rows and x.get(_FROM_MAPPING_KEY) else {})}
             for x in data]
+
+
+def parse_cast_list(content, *, _mark_mapping_rows=False):
+    """The JSON list from a reply, with or without a code fence; raises if there is none."""
+    raw = (content or "").strip()
+    fence_match = re.match(r"^```(?:json)?\s*", raw)
+    fenced = fence_match is not None
+    text = raw[fence_match.end():] if fenced else raw
+    # Preserve object pairs until we know which objects are cast rows.
+    # This also keeps two lists under the same wrapper key ambiguous.
+    decoder = json.JSONDecoder(object_pairs_hook=tuple)
+    rows = []
+    pos = 0
+    while True:
+        value, pos = decoder.raw_decode(text, pos)
+        rows.extend(_parse_cast_value(value, mark_mapping_rows=_mark_mapping_rows))
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        if fenced and text.startswith("```", pos):
+            pos += 3
+            fenced = False
+            while pos < len(text) and text[pos].isspace():
+                pos += 1
+        if pos >= len(text):
+            break
+        if text[pos] in "{[":
+            continue
+        if text[pos] in ',}]"' or text.startswith("```", pos):
+            raise json.JSONDecodeError("Extra data", text, pos)
+        break
+    return rows
+
+
+def _is_private_dropped_alias_reason(reason):
+    return (reason.startswith("not attested")
+            or reason.startswith("canonical name not attested")
+            or reason == "its character's name is not attested")
+
+
+def _get_attestation_tokens(source_text):
+    """Return (cleaned_text, [(key, start, end)], {key: [indices]}) for whole-word lookup."""
+    hit = _ATTESTATION_TOKEN_CACHE.pop(id(source_text), None)
+    if hit is not None and hit[0] is source_text:
+        _ATTESTATION_TOKEN_CACHE[id(source_text)] = hit
+        return hit[1], hit[2], hit[3]
+    cleaned_text = remove_silent_word_characters(source_text)
+    tokens = []
+    index = {}
+    for match in _ATTESTATION_TOKEN_RE.finditer(cleaned_text):
+        key = get_speaker_identity_key(match.group())
+        if key:
+            index.setdefault(key, []).append(len(tokens))
+            tokens.append((key, match.start(), match.end()))
+    while len(_ATTESTATION_TOKEN_CACHE) > 1:    # An incremental build needs the window and the whole book.
+        _ATTESTATION_TOKEN_CACHE.pop(next(iter(_ATTESTATION_TOKEN_CACHE)))
+    _ATTESTATION_TOKEN_CACHE[id(source_text)] = (source_text, cleaned_text, tokens, index)
+    return cleaned_text, tokens, index
+
+
+def _iter_label_occurrences(label_keys, tokens, index):
+    width = len(label_keys)
+    for pos in index.get(label_keys[0], ()):
+        if pos + width <= len(tokens) and all(tokens[pos + offset][0] == label_keys[offset]
+                                              for offset in range(width)):
+            yield tokens[pos][1], tokens[pos + width - 1][2]
+
+
+def _is_single_word_attested_by_mid_sentence_capital(text, spans):
+    """Open-question default: refuse single words that appear only in lowercase.
+
+    A single-word label attests outside Pass 2 only when at least one occurrence
+    starts with a capital directly after a letter, digit, comma or semicolon.
+    Line breaks (``\\n``) do not count as mid-sentence whitespace (only spaces,
+    tabs and ``\\r`` are stripped before checking the preceding character), so
+    capitals at the start of wrapped or verse lines are refused.
+    """
+    for start, _ in spans:
+        if not text[start:start + 1].isupper():
+            continue
+        prefix = text[max(0, start - 120):start].rstrip(" \t\r")
+        if prefix and (prefix[-1].isalnum() or prefix[-1] in ",;"):
+            return True
+    return False
+
+
+def get_cast_label_attestation(label, source_text):
+    """True when ``label`` is attested in ``source_text`` for the cast list (#3446)."""
+    from pass_quality import (NAME_ATTESTATION_UNATTESTED, _has_cased_letter,
+                              get_name_attestation_verdict)
+    cleaned_label = remove_silent_word_characters(unicodedata.normalize("NFC", (label or "").strip()))
+    if not cleaned_label or not source_text:
+        return False
+    cleaned_text, tokens, index = _get_attestation_tokens(source_text)
+    if not cleaned_text:
+        return False
+    if get_name_attestation_verdict(cleaned_label.upper(), cleaned_text, 1) != NAME_ATTESTATION_UNATTESTED:
+        return True
+    if not _has_cased_letter(cleaned_label):
+        return False
+    label_keys = [key for key in (get_speaker_identity_key(tok)
+                                  for tok in _ATTESTATION_TOKEN_RE.findall(cleaned_label)) if key]
+    if not label_keys:
+        return False
+    spans = list(_iter_label_occurrences(label_keys, tokens, index))
+    if not spans:
+        return False
+    if len(label_keys) >= 2:
+        return True
+    surfaces = {cleaned_text[start:end] for start, end in spans}
+    if any(get_name_attestation_verdict(surface.upper(), cleaned_text, 1) != NAME_ATTESTATION_UNATTESTED
+           for surface in surfaces):
+        return True
+    return _is_single_word_attested_by_mid_sentence_capital(cleaned_text, spans)
+
+
+def _resolve_person_combined_aliases(parsed_rows, prior_persons=None, *, contested=frozenset()):
+    """Order-independently group reply aliases by canonical person key (#3526, #3481).
+
+    Returns ``{canonical_key: (component_names, combined_alias_keys)}`` where
+    ``component_names`` is the frozenset of prior canonical and reply row names
+    resolved to ``canonical_key``, and ``combined_alias_keys`` unions reply
+    aliases with prior aliases and excludes ``canonical_key`` itself. Contested
+    or cyclic reply-only claims never redirect a key away from itself, so key
+    order cannot drop distinct aliases. Group checks omit lost prior aliases
+    from both the count and the spellings that can identify a group.
+    """
+    prior_map = prior_persons or {}
+    reply_alias_claimants = {}
+    for _, name_key, alias_keys in parsed_rows:
+        owner = prior_map[name_key][0] if name_key in prior_map else name_key
+        for alias_key in alias_keys:
+            reply_alias_claimants.setdefault(alias_key, set()).add(owner)
+
+    def resolve_canonical(key):
+        if key in prior_map:
+            return prior_map[key][0]
+        cur = key
+        seen = {cur}
+        while cur not in prior_map:
+            parents = reply_alias_claimants.get(cur, set()) - {cur}
+            if len(parents) != 1:
+                return cur
+            nxt = next(iter(parents))
+            if nxt in seen:
+                return key
+            seen.add(nxt)
+            cur = nxt
+        return prior_map[cur][0]
+
+    person_new_aliases = {}
+    person_labels = {}
+    for name, name_key, alias_keys in parsed_rows:
+        canonical_key = resolve_canonical(name_key)
+        labels = person_labels.setdefault(canonical_key, set())
+        labels.add(name)
+        if canonical_key in prior_map:
+            prior_labels = prior_map[canonical_key][2]
+            if isinstance(prior_labels, str):
+                labels.add(prior_labels)
+            else:
+                labels.update(label for label in prior_labels
+                              if not contested or get_speaker_identity_key(label) not in contested)
+        if alias_keys:
+            person_new_aliases.setdefault(canonical_key, set()).update(alias_keys)
+
+    combined_by_person = {}
+    for canonical_key, new_aliases in person_new_aliases.items():
+        prior_alias_keys = prior_map[canonical_key][1] if canonical_key in prior_map else frozenset()
+        combined = (new_aliases | prior_alias_keys) - {canonical_key} - contested
+        combined_by_person[canonical_key] = (frozenset(person_labels[canonical_key]), combined)
+    return combined_by_person
+
+
+def _get_mapping_rows_refusal_reason(rows, source_text, prior_set, prior_persons=None):
+    """Return a refusal reason when mapping-form rows are unattested or merge two aliases."""
+    parsed_rows = []
+    for row in rows:
+        name = row["name"]
+        name_key = get_speaker_identity_key(name)
+        if not ((name_key and name_key in prior_set) or get_cast_label_attestation(name, source_text)):
+            return _MAPPING_UNATTESTED_KEYS_REASON
+        alias_keys = {
+            alias_key for alias in row.get("aliases") or ()
+            for alias_key in (get_speaker_identity_key(alias),)
+            if alias_key and alias_key != name_key
+        }
+        parsed_rows.append((name, name_key, alias_keys))
+    for _, combined in _resolve_person_combined_aliases(parsed_rows, prior_persons).values():
+        if len(combined) >= 2:
+            return _MAPPING_TOO_MANY_ALIASES_REASON
+    return None
+
+
+def _is_build_alias_allowed(alias, name):
+    """is_cast_alias_allowed for a cast that is still being built. A label that mentions a group merges with nobody
+    here, even if it names one person: counting or disputing it can make a reply fail (#3576)."""
+    from three_pass_generate import is_cast_alias_allowed
+    return is_cast_alias_allowed(alias, name) and not is_group_mention(alias) and not is_group_mention(name)
+
+
+def _get_alias_claimants(prior_owners, owner_aliases, contested=(), *, allowed_only=False):
+    """Count claims by resolved person, optionally filtering forbidden alias pairs."""
+    claimants = {key: {owner} for key, owner in prior_owners.items()}
+    for owner, owner_key, aliases, *raw_owners in owner_aliases:
+        raw_owner = next(iter(raw_owners), owner)
+        for raw_alias in aliases:
+            alias = remove_silent_word_characters(raw_alias.strip().upper())
+            key = get_speaker_identity_key(alias)
+            if not key or key == owner_key or key in contested:
+                continue
+            if allowed_only and not (
+                    _is_build_alias_allowed(alias, owner)
+                    and _is_build_alias_allowed(alias, raw_owner)):
+                continue
+            claimants.setdefault(key, set()).add(owner)
+    return claimants
+
+
+def _get_effective_alias_claims(prior_owners, owner_aliases, contested=(), *, allowed_only=False):
+    """Compute newly contested and effective contested keys shared by merge and admission."""
+    contested_in = frozenset(contested)
+    claimants = _get_alias_claimants(
+        prior_owners, owner_aliases, contested_in, allowed_only=allowed_only)
+    newly_contested = frozenset(key for key, owners in claimants.items() if len(owners) > 1)
+    return newly_contested, contested_in | newly_contested
+
+
+def _is_cast_group_alias(alias):
+    """Only an admissible spelling can supply group evidence for an alias key."""
+    from three_pass_generate import is_cast_alias_allowed
+    return is_cast_alias_allowed(alias, "CHARACTER") and _is_cast_group_or_plural_label(alias)
+
+
+def _get_group_rows_refusal_reason(rows, source_text, prior_set, prior_persons=None, *, contested=()):
+    """Return a refusal reason when an attested group/plural row merges two or more aliases (#3481)."""
+    return _preview_cast_window(rows, source_text, prior_set, prior_persons, contested)[3]
+
+
+def _preview_cast_window(rows, source_text, prior_set, prior_persons, contested, *, retry_disputes=()):
+    attested, _, _ = get_cast_attested_in_source(
+        rows, source_text, prior_keys=prior_set, contested=contested)
+    previous = []
+    for key, (owner, _, labels) in (prior_persons or {}).items():
+        if key != owner:
+            continue
+        spellings = [labels] if isinstance(labels, str) else labels
+        name = next(label for label in spellings if get_speaker_identity_key(label) == owner)
+        previous.append({"name": name, "aliases": [label for label in spellings if label != name]})
+    return _resolve_cast_window(previous, attested, contested, retry_disputes=retry_disputes)
+
+
+def get_cast_attested_in_source(cast, source_text, *, prior_keys=(), contested=()):
+    """Filter cast rows to names and aliases attested in ``source_text`` (#3446).
+
+    Labels whose folded identity key is already in ``prior_keys`` (established
+    in an earlier incremental window) are kept without re-requiring their
+    occurrence in the current window. Unattested names are refused and
+    recorded; a row may promote an alias as its new name (with no aliases) only
+    when exactly one distinct alias key is attested, is not a pronoun or
+    protected/group label, and no other identity, earlier window or contest claims
+    that alias. Group-label filtering delegates to
+    ``_is_build_alias_allowed``, so a plural noun without a group word
+    (for example ``THE GUARDS``) may still be promoted
+    when it is the sole uncontested attested alias.
+    """
+    prior_set = set(prior_keys)
+    contested_set = set(contested)
+    normalized_rows = []
+    claims = {}
+    refused_good = {}
+    for item in cast:
+        name = remove_silent_word_characters(item["name"].strip().upper())
+        name_key = get_speaker_identity_key(name)
+        name_ok = bool(name_key) and (name_key in prior_set or get_cast_label_attestation(name, source_text))
+        # Duplicate refused spellings share one claim. An attested row reserves
+        # its aliases even if a refused spelling folds to the same owner key.
+        claimant = (name_key or name, name_ok)
+        if name_key:
+            claims.setdefault(name_key, set()).add(claimant)
+        aliases = []
+        for raw_alias in item["aliases"]:
+            alias = remove_silent_word_characters(raw_alias.strip().upper())
+            alias_key = get_speaker_identity_key(alias)
+            if not alias_key:
+                continue
+            # The row name may resolve to another person's prior alias at merge time.
+            if alias_key == name_key and not (
+                    alias_key in prior_set and alias != name
+                    and _is_cast_group_alias(alias)):
+                continue
+            aliases.append((alias, alias_key))
+            claims.setdefault(alias_key, set()).add(claimant)
+            if (not name_ok and _is_build_alias_allowed(alias, "CHARACTER")
+                    and (alias_key in prior_set or get_cast_label_attestation(alias, source_text))):
+                refused_good.setdefault(claimant, {}).setdefault(alias_key, alias)
+        normalized_rows.append((item, name, claimant, aliases))
+    kept_cast, dropped_aliases, refused_names = [], [], []
+    promoted_claimants = set()
+    for item, name, claimant, aliases in normalized_rows:
+        _, name_ok = claimant
+        if not name_ok:
+            refused_names.append((name, "not attested in source text"))
+            good = refused_good.get(claimant, {})
+            if len(good) == 1:
+                promoted_key, promoted_alias = next(iter(good.items()))
+                if (promoted_key not in prior_set
+                        and promoted_key not in contested_set
+                        and promoted_key not in _get_promotion_refused_pronoun_keys()
+                        and claims.get(promoted_key) == {claimant}):
+                    if claimant not in promoted_claimants:
+                        promoted_claimants.add(claimant)
+                        kept_cast.append({**item, "name": promoted_alias, "aliases": []})
+                    continue
+            for alias, _ in aliases:
+                dropped_aliases.append((alias, name, "its character's name is not attested"))
+            continue
+        kept_aliases = []
+        for alias, alias_key in aliases:
+            if alias_key in prior_set or get_cast_label_attestation(alias, source_text):
+                kept_aliases.append(alias)
+            else:
+                dropped_aliases.append((alias, name, "not attested in source text"))
+        kept_cast.append({**item, "name": name, "aliases": kept_aliases})
+    return kept_cast, dropped_aliases, refused_names
 
 
 def get_cast_without_refused_aliases(cast):
@@ -64,79 +865,434 @@ def get_cast_without_refused_aliases(cast):
     list. An alias only ever merges two speakers, so removing one cannot
     attribute a line wrongly; it is dropped and reported, never guessed at.
     Dropped: a protected alias, an alias that is another character's name, and
-    an alias two characters both claim. Everything else (names, entry shape) is
-    still checked by save_cast_list. ``dropped`` is [(alias, name, reason)].
+    an alias two characters both claim. Accent-only canonical variants
+    (JOSE/JOSÉ) unify into one person unless their last names differ (#3446).
+    Everything else (names, entry shape) is still checked by save_cast_list.
+    ``dropped`` is [(alias, name, reason)].
     """
     from three_pass_generate import is_cast_alias_allowed
-    names = {item["name"] for item in cast}
+    deduped = []
+    by_key = {}
+    for item in cast:
+        name = remove_silent_word_characters(item["name"].strip().upper())
+        key = get_speaker_identity_key(name)
+        if key in by_key:
+            target = by_key[key]
+            for alias in item["aliases"]:
+                if alias not in target["aliases"]:
+                    target["aliases"].append(alias)
+        else:
+            row = {**item, "name": name, "aliases": list(item["aliases"])}
+            by_key[key] = row
+            deduped.append(row)
+    name_keys = {get_speaker_identity_key(item["name"]): item["name"] for item in deduped}
     owners = {}
-    for item in cast:
-        for alias in set(item["aliases"]) - {item["name"]}:
-            owners.setdefault(alias, set()).add(item["name"])
-    kept_cast, dropped = [], []
-    for item in cast:
-        kept = []
+    for item in deduped:
+        item_key = get_speaker_identity_key(item["name"])
         for alias in item["aliases"]:
-            if alias == item["name"] or alias in kept:
+            alias_key = get_speaker_identity_key(alias)
+            if alias_key and alias_key != item_key:
+                owners.setdefault(alias_key, set()).add(item["name"])
+    kept_cast, dropped = [], []
+    for item in deduped:
+        item_key = get_speaker_identity_key(item["name"])
+        kept, kept_keys = [], set()
+        for alias in item["aliases"]:
+            alias_key = get_speaker_identity_key(alias)
+            if not alias_key or alias_key == item_key or alias_key in kept_keys:
                 continue
             if not is_cast_alias_allowed(alias, item["name"]):
-                reason = "narration, UNKNOWN and groups stay separate speakers"
-            elif alias in names:
+                reason = _SEPARATE_SPEAKER_REASON
+            elif alias_key in name_keys and name_keys[alias_key] != item["name"]:
                 reason = "it is another character's name"
-            elif len(owners[alias]) > 1:
+            elif len(owners.get(alias_key, ())) > 1:
                 reason = "more than one character claims it"
             else:
                 kept.append(alias)
+                kept_keys.add(alias_key)
                 continue
             dropped.append((alias, item["name"], reason))
         kept_cast.append({**item, "aliases": kept})
     return kept_cast, dropped
 
 
-def request_cast_list(client, model, text, max_tokens, max_attempts=MAX_ATTEMPTS, *, prompt=None, require_stop=False, limits=None):
-    """(cast, response, attempts) from one call, retried when the reply ran to the token cap.
+def _get_words(label):
+    return [get_speaker_identity_key(word) for word in _ATTESTATION_TOKEN_RE.findall(label)]
+
+
+def _is_part_of(label, other):
+    """True if ``other`` has every word of ``label``, or has ``label`` itself in a script without capitals."""
+    from pass_quality import _has_cased_letter
+    if not _has_cased_letter(label):
+        return get_speaker_identity_key(label) in get_speaker_identity_key(other)
+    return set(_get_words(label)) <= set(_get_words(other))
+
+
+def _is_form_of(label, other):
+    """True if one label is part of the other: KARL and KARL KELLER."""
+    return _is_part_of(label, other) or _is_part_of(other, label)
+
+
+def _can_be_one_name(label, other):
+    """True if one label is part of the other, or both end in the same word: ANNA, ANNA KELLER and FRAU KELLER."""
+    return _is_form_of(label, other) or _get_words(label)[-1:] == _get_words(other)[-1:]
+
+
+@functools.lru_cache(maxsize=2)
+def _is_noun_capital_book(text):
+    """True if the book writes every noun with a capital, as German does. A capital inside a label then proves nothing.
+
+    Of the different words that follow a lowercase word, German books start 23% or more with a capital. English, French,
+    Italian, Portuguese, Russian and Spanish books stay below 17%. A text with few words shows no clear difference.
+    """
+    words = set(_WORD_AFTER_LOWERCASE_RE.findall(text))
+    return len(words) >= 300 and sum(word[0].isupper() for word in words) > 0.2 * len(words)
+
+
+@functools.lru_cache(maxsize=8192)
+def _get_label_style(label, text):
+    """How the book writes a label: "name" like Anna, "words" like a man in the yard, or None if that is not clear."""
+    from pass_quality import (NAME_ATTESTATION_ATTESTED, NAME_ATTESTATION_UNVERIFIABLE, _has_cased_letter,
+                              _is_single_letter_uncased_name, get_name_attestation_verdict)
+    if get_speaker_identity_key(label) in _get_promotion_refused_pronoun_keys() or _is_single_letter_uncased_name(label):
+        return None
+    if not _has_cased_letter(label):    # Without capitals only the count helps. A name comes back, a description seldom.
+        return {NAME_ATTESTATION_ATTESTED: "name", NAME_ATTESTATION_UNVERIFIABLE: "words"}.get(
+            get_name_attestation_verdict(label, text, 1))
+    text, tokens, index = _get_attestation_tokens(text)
+    keys = [key for key in map(get_speaker_identity_key, _ATTESTATION_TOKEN_RE.findall(label)) if key]
+    spans = list(_iter_label_occurrences(keys, tokens, index)) if keys else []
+    if not spans:
+        return None
+    small = [(start, end) for start, end in spans if text[start].islower()]
+    capitals = sum(_is_single_word_attested_by_mid_sentence_capital(text, [span]) for span in spans)
+    if capitals > 2 * len(small):
+        return "name"
+    if not small:       # "A man in the yard", always at the start of a sentence, has no other capital.
+        inner = any(text[start + 1:end] != text[start + 1:end].lower() for start, end in spans)
+        return "name" if inner or len(keys) < 2 else "words"
+    if _is_noun_capital_book(text):     # Baron von Aarfeld: right after another capital word, it is part of a name.
+        words = [(text[max(0, start - 40):start].split() or [""])[-1] for start, _ in small]
+        plain = sum(not (word.isalpha() and word[0].isupper()) for word in words)
+    else:
+        plain = sum(text[start:end] == text[start:end].lower() for start, end in small)
+    return "words" if len(keys) > 1 and 2 * plain > len(small) + capitals else None
+
+
+def get_cast_without_chance_joins(cast, dropped, replies, text):
+    """(cast, dropped) after two names that only a description joined get a row each (#3720).
+
+    The build adds a reply row to whoever owns its label. That is right for ANNA [ANNCHEN] and ANNA [FRAU KELLER]. But
+    A MAN IN THE YARD can be Tom in one row and Harry in the next. So two names stay in one cast row only if reply rows
+    connect them through names. A name connects its rows unless two characters claim it as an alias. A description that
+    two people claim gets its own row. If the book doesn't show that a label is a description, the cast row stays.
+    """
+    labels, rows_with, claimants = {}, {}, {}
+    for row in (row for reply in replies for row in reply):
+        keyed = {get_speaker_identity_key(label): label for label in (row["name"], *row["aliases"])}
+        for key, label in keyed.items():
+            labels[key] = label
+            rows_with.setdefault(key, set()).add(frozenset(keyed))
+            claimants.setdefault(key, set()).add(next(iter(keyed)))
+
+    def is_description(key):
+        return _get_label_style(labels[key], text) == "words"
+
+    def is_link(key, names):
+        """True if two reply rows with this label are about one person."""
+        if key not in labels or key not in claimants[key] and sum(not is_description(owner) for owner in claimants[key]) > 1:
+            return False
+        return not is_description(key) or any(_can_be_one_name(name, labels[key]) for name in names)
+
+    def get_person(key, names):
+        """The labels that reply rows connect with ``key``."""
+        person, todo = {key}, [key]
+        while todo:
+            key = todo.pop()
+            if is_link(key, names):
+                new = frozenset().union(*rows_with[key]) - person
+                person |= new
+                todo.extend(new)
+        return person
+
+    def get_people(own):
+        """The people that the labels of one cast row name, as sets of labels."""
+        styles = {key: _get_label_style(label, text) for key, label in own.items()}
+        names = [label for key, label in own.items() if styles[key] == "name"]
+        people = []
+        for key in own:
+            if styles[key] != "name" or any(key in person for person in people) or not is_link(key, names):
+                continue
+            person = get_person(key, names)
+            for other in list(people):
+                if any(_can_be_one_name(own[a], own[b]) for a in own.keys() & person - other
+                       for b in own.keys() & other - person if "words" not in (styles[a], styles[b])):
+                    people.remove(other)
+                    person |= other
+            people.append(person)
+        return people
+
+    result, dropped = [], list(dropped)
+    for row in cast:
+        own = {get_speaker_identity_key(label): label for label in (row["name"], *row["aliases"])}
+        first = next(iter(own))
+        is_one_reply_row = any(own.keys() <= keys for keys in rows_with.get(first, ()))
+        people = [] if is_one_reply_row else get_people(own)    # One reply row is one person. Don't search the book.
+        if len(people) < 2:
+            result.append(row)
+            continue
+        homes = {key: [number for number, person in enumerate(people) if key in person] for key in own}
+        kept, moved = {**row, "aliases": []}, {}
+        for key, label in list(own.items())[1:]:
+            if not homes[key] or homes[key] == homes[first] and len(homes[key]) == 1:
+                kept["aliases"].append(label)
+                continue
+            is_shared = len(homes[key]) > 1
+            home = key if is_shared else homes[key][0]
+            if home in moved:
+                moved[home]["aliases"].append(label)
+            else:
+                moved[home] = {"name": label, "aliases": []}
+            dropped.append((label, row["name"],
+                            _SHARED_DESCRIPTION_REASON if is_shared else _DESCRIPTION_JOIN_REASON))
+        result += [kept, *moved.values()]
+    return result, dropped
+
+
+def get_cast_with_held_aliases(cast, dropped, replies=()):
+    """(cast, dropped) after the finished cast takes back the aliases that only a group mention kept out (#3576).
+
+    The build treats A MAN IN THE CROWD as a group, because one more alias or claim can make a reply fail. Nothing can
+    fail here, so the alias joins its character. If the two have a row each, the row named by a group mention moves into
+    the other one. The build gives such a row no aliases, so every character and alias in ``cast`` stays.
+    Any doubt keeps the two apart: another character claims one of them, one reply lists both as characters, either row
+    has a group or plural label, both rows have ordinary names, or no reply row names an ordinary name of each side:
+    two scenes can call two people A MAN IN THE CROWD. ``replies`` has the rows of each reply.
+    """
+    from three_pass_generate import is_cast_alias_allowed
+
+    def is_closed(label):
+        return _is_cast_group_or_plural_label(label) or not is_cast_alias_allowed(label, "CHARACTER")
+
+    def is_ordinary_row(key):
+        return key in rows and not is_group_mention(rows[key][0])
+
+    def get_claimants(label_key):
+        return {owner_of.get(name_key, name_key) for name_key in claims.get(label_key, ())}
+
+    def get_ordinary_keys(labels):
+        return {get_speaker_identity_key(label) for label in labels if not is_group_mention(label)}
+
+    def is_joined(alias, name):
+        keys = {get_speaker_identity_key(alias), get_speaker_identity_key(name)}
+        return not joined.isdisjoint(keys) and len({owner_of.get(key) for key in keys}) == 1
+
+    # A row is the list of its labels, with the name first.
+    rows = {get_speaker_identity_key(row["name"]): [row["name"], *row["aliases"]] for row in cast}
+    owner_of = {get_speaker_identity_key(label): key for key, labels in rows.items() for label in labels}
+    closed = {key for key, labels in rows.items() if any(map(is_closed, labels))}
+    claims = {get_speaker_identity_key(alias): {key} for key, (_, *aliases) in rows.items() for alias in aliases}
+    for alias, name, reason in dropped:
+        if not _is_private_dropped_alias_reason(reason):
+            claims.setdefault(get_speaker_identity_key(alias), set()).add(get_speaker_identity_key(name))
+    listed = [{get_speaker_identity_key(row["name"]) for row in reply} for reply in replies]
+    named_together = [get_ordinary_keys([row["name"], *row["aliases"]]) for reply in replies for row in reply]
+    joined = set()
+    for alias, name, reason in dropped:
+        if reason != _SEPARATE_SPEAKER_REASON or is_closed(alias):
+            continue
+        key, stays = get_speaker_identity_key(alias), owner_of[get_speaker_identity_key(name)]
+        moves, is_disputed = owner_of.get(key, key), get_claimants(key) != {stays}
+        if is_ordinary_row(moves):
+            stays, moves = moves, stays
+        pair = {stays, moves}
+        if (is_disputed or len(pair) == 1 or closed & pair or get_claimants(moves) - pair or is_ordinary_row(moves)
+                or any(pair <= {owner_of.get(label, label) for label in names} for names in listed)):
+            continue
+        labels = rows.get(moves, [alias])
+        ours, theirs = get_ordinary_keys(rows[stays]), get_ordinary_keys(labels)
+        if ours and theirs and not any(ours & names and theirs & names for names in named_together):
+            continue
+        rows.pop(moves, None)
+        rows[stays] += labels
+        joined.update(map(get_speaker_identity_key, labels))
+        owner_of.update((get_speaker_identity_key(label), stays) for label in labels)
+    return ([{"name": name, "aliases": aliases} for name, *aliases in rows.values()],
+            [(alias, name, reason) for alias, name, reason in dropped if not is_joined(alias, name)])
+
+
+def log_malformed_cast_reply(content, window_label, attempt, max_attempts, reason):
+    """Keep model text in the private response log only, never the task log."""
+    from generate_script import _rotate_log_if_large, get_response_log_path
+    try:
+        # Keep one escaped line per entry, including unsupported JSON content parts.
+        excerpt = (json.dumps(content[:MAX_LOGGED_REPLY_CHARS]) if isinstance(content, str)
+                   else json.dumps(content)[:MAX_LOGGED_REPLY_CHARS])
+        path = get_response_log_path("llm_responses.log")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with file_lock(path):
+            if not os.environ.get("ALEXANDRIA_RUN_ID"):
+                _rotate_log_if_large(path)
+            with open(path, "a", encoding="utf-8") as stream:
+                stream.write(f"\nCAST | {window_label} | attempt {attempt}/{max_attempts} | {reason} | {excerpt}\n")
+    except (OSError, ValueError, TypeError, RecursionError) as exc:
+        print(f"WARNING: cast response logging failed ({type(exc).__name__})", file=sys.stderr)
+
+
+class _CastReplyRefused(ValueError):
+    """Malformed content exhausted retries, distinct from a request or admission error."""
+
+    def __init__(self, window_label, reason, attempts):
+        super().__init__(f"{window_label}: {reason} on attempt {attempts}/{attempts}")
+        self.reason = reason
+
+
+class _CastReplyInterrupted(ValueError):
+    """The provider returned a non-stop completion that cannot be retried."""
+
+
+class _CastReplyMissing(RuntimeError):
+    """The provider returned no choices or no message."""
+
+
+def _get_provider_errors():
+    import httpx2
+    import openai
+    return (openai.APIError, httpx2.HTTPError, ConnectionError, TimeoutError)
+
+
+def request_cast_list(client, model, text, max_tokens, max_attempts=MAX_ATTEMPTS, **kwargs):
+    """Return the parsed cast, provider response and attempt count."""
+    return _request_cast_window(client, model, text, max_tokens, max_attempts, **kwargs)[:3]
+
+
+def _request_cast_window(client, model, text, max_tokens, max_attempts=MAX_ATTEMPTS, *, prompt=None,
+                         require_stop=False, limits=None, window=1, windows=1, on_discard=lambda reason: None,
+                         prior_keys=(), prior_persons=None, contested=()):
+    """Return cast, response, attempts and disputed keys from earlier replies to this prompt.
 
     A reply that stops at max_tokens is a runaway (Anne of Green Gables, 2026-09-29: 40 names
     cycled 6.5 times until the cap cut a string in half; the same call at temperature 0 later
     answered with 70 characters in 2,295 tokens), so raising the cap does not help and the
-    reply is never parsed or repaired. One policy on every attempt: length -> discard and ask
-    again; any other finish reason is parsed and a bad parse raises at once. Raises after
-    max_attempts truncated replies, saying so. Experimental require_stop additionally
-    refuses unknown or interrupted completion reasons even when the JSON parses.
+    reply is never parsed or repaired. Truncation and parse failures both discard
+    the reply and repeat the same request within one attempt limit. Experimental
+    require_stop refuses interrupted completions before parsing.
     Optional limits admit the complete prompt before the first attempt; a declared
     input/context violation or reduced output allowance raises ValueError before sending.
     With no declared limits, admission leaves the original request unchanged.
     """
     from llm_request_budget import get_budgeted_request
-    request = get_budgeted_request({"max_tokens": max_tokens, "messages": [
-        {"role": "user", "content": PROMPT + text if prompt is None else prompt}]}, limits or {})
+    base_prompt = PROMPT + text if prompt is None else prompt
+    base_request = get_budgeted_request({"max_tokens": max_tokens, "messages": [
+        {"role": "user", "content": base_prompt}]}, limits or {})
     # Never trim source/roster or silently reduce the requested reply allowance.
-    if request["max_tokens"] != max_tokens:
-        raise ValueError("Full cast prompt plus requested output exceeds the profile budget; "
-                         "reduce source characters/output tokens or use a larger context")
+    if base_request["max_tokens"] != max_tokens:
+        from lmstudio_settings import TokenBudgetError
+        raise TokenBudgetError("Full cast prompt plus requested output exceeds the profile budget; "
+                               "reduce source characters/output tokens or use a larger context")
+    from review_startup import record_failure
+    window_label = f"Cast window {window}/{windows}"
+    if max_attempts < 1:
+        raise ValueError("A cast request needs at least one attempt")
+    prior_set = set(prior_keys)
+    retry_detail = None
+    retry_disputes = frozenset()
     for attempt in range(1, max_attempts + 1):
-        r = client.chat.completions.create(model=model, temperature=0, **request)
-        choices = getattr(r, "choices", None) or []
-        finish_reason = choices[0].finish_reason if choices else None
+        attempt_request = base_request
+        if retry_detail is not None:
+            retry_prompt = (
+                base_prompt
+                + f"\n\nYour previous reply could not be parsed ({retry_detail}). "
+                + 'Answer with only valid JSON: [{"name": "...", "aliases": ["..."]}], UPPERCASE.')
+            try:
+                candidate = get_budgeted_request(
+                    {"max_tokens": max_tokens, "messages": [{"role": "user", "content": retry_prompt}]},
+                    limits or {})
+                if candidate["max_tokens"] == max_tokens:
+                    attempt_request = candidate
+            except ValueError:
+                attempt_request = base_request
+        r = client.chat.completions.create(model=model, temperature=0, **attempt_request)
+        choices = getattr(r, "choices", None)
+        # A provider can send "choices": [null], a number or an object; read the
+        # first choice only from a nonempty list so every malformed shape reaches
+        # the no-message refusal below instead of an AttributeError, TypeError
+        # or KeyError.
+        first = choices[0] if isinstance(choices, (list, tuple)) and choices else None
+        finish_reason = getattr(first, "finish_reason", None)
         if finish_reason == "length":
             # Check the token cap first: a truncated reply is retried even when
             # it carries no message, so a provider that drops the message on a
             # length stop keeps the documented discard-and-ask-again policy.
+            reason = "length"
+            retry_detail = None
+            on_discard(finish_reason)
+            if attempt == max_attempts:
+                cutoff = getattr(getattr(first, "message", None), "content", None)
+                if cutoff is not None:
+                    log_malformed_cast_reply(cutoff, window_label, attempt, max_attempts, reason)
             print(f"attempt {attempt}/{max_attempts}: reply hit max_tokens={max_tokens}; discarded",
                   file=sys.stderr)
             continue
-        message = getattr(choices[0], "message", None) if choices else None
+        message = getattr(first, "message", None)
         if message is None:
             # A provider can answer with no choices at all, or with a choice
             # holding no message; indexing or reading .content would crash with
             # an unhandled IndexError/AttributeError instead of the refuse-and-
             # keep-the-previous-cast path both callers already implement (#2276).
-            raise RuntimeError("cast list call returned no choices or no message")
+            raise _CastReplyMissing("cast list call returned no choices or no message")
         if require_stop and finish_reason != "stop":
-            raise ValueError(f"Cast window did not complete (finish_reason={finish_reason!r})")
-        return parse_cast_list(message.content), r, attempt
-    raise RuntimeError(f"cast list truncated at max_tokens={max_tokens} on all {max_attempts} "
-                       "attempts (finish_reason=length); not parsing a cut-off reply")
+            log_malformed_cast_reply(finish_reason, window_label, attempt, max_attempts, "unexpected finish reason")
+            raise _CastReplyInterrupted(f"{window_label} did not complete")
+        content = getattr(message, "content", None)
+        if content is None:
+            reason = "missing content"
+            retry_detail = reason
+        elif not isinstance(content, str):
+            kind = {list: "list", dict: "object", bool: "boolean", int: "number", float: "number"}
+            reason = f"invalid {kind.get(type(content), 'nontext')} content"
+            retry_detail = reason
+        elif not content:
+            reason = "empty content"
+            retry_detail = reason
+        else:
+            try:
+                parsed = parse_cast_list(content, _mark_mapping_rows=True)
+                mapping_rows = [row for row in parsed if row.get(_FROM_MAPPING_KEY)]
+                if mapping_rows:
+                    if len(mapping_rows) != len(parsed):
+                        raise ValueError(_MAPPING_MIXED_REPLY_REASON)
+                    refusal_reason = _get_mapping_rows_refusal_reason(
+                        mapping_rows, text, prior_set, prior_persons)
+                    if refusal_reason is not None:
+                        raise ValueError(refusal_reason)
+                else:
+                    _, _, _, refusal_reason, disputed = _preview_cast_window(
+                        parsed, text, prior_set, prior_persons, contested, retry_disputes=retry_disputes)
+                    if refusal_reason is not None:
+                        retry_disputes |= disputed
+                        raise ValueError(refusal_reason)
+                for row in parsed:
+                    row.pop(_FROM_MAPPING_KEY, None)
+                return parsed, r, attempt, retry_disputes
+            except (ValueError, RecursionError) as exc:
+                if isinstance(exc, json.JSONDecodeError):
+                    reason = "invalid JSON"
+                    retry_detail = f"invalid JSON: {exc.msg} (line {exc.lineno}, column {exc.colno})"
+                elif isinstance(exc, RecursionError):
+                    reason = "invalid JSON"
+                    retry_detail = "invalid JSON: nesting too deep"
+                else:
+                    reason = "invalid cast entries"
+                    retry_detail = f"invalid cast entries: {exc}"
+        on_discard(finish_reason)
+        log_malformed_cast_reply(content, window_label, attempt, max_attempts, reason)
+    record_failure("cast_reply_failed", task="cast_list", category=reason.lower().replace(" ", "_"),
+                   run={"window": window, "windows": windows, "attempts": max_attempts})
+    if reason == "length":
+        raise RuntimeError(f"{window_label}: cast list truncated at max_tokens={max_tokens} on the final "
+                           f"attempt of {max_attempts} (finish_reason=length); not parsing a cut-off reply")
+    raise _CastReplyRefused(window_label, reason, max_attempts)
 
 
 INCREMENTAL_PROMPT = (
@@ -165,22 +1321,55 @@ def get_cast_prompt_settings(config):
             "incremental_prompt": preset.incremental_prompt}
 
 
+def _iter_split_oversized_range(text, start, end, limit):
+    """Split a single paragraph longer than ``limit`` into contiguous bounded spans."""
+    pos = start
+    while end - pos > limit:
+        effective = (limit - 1 if limit > 1 and pos + limit < end
+                     and text[pos + limit - 1] == "\r" and text[pos + limit] == "\n"
+                     else limit)
+        chunk = text[pos:pos + effective]
+        cut = None
+        # 1. Prefer the last line break without splitting CRLF.
+        nl_matches = list(re.finditer(r"(?:\r\n|\r(?!\n)|[\n\u2028\u2029])", chunk))
+        if nl_matches and nl_matches[-1].end() > 0:
+            cut = pos + nl_matches[-1].end()
+        # 2. Prefer the last sentence boundary followed by whitespace.
+        if cut is None:
+            sent_matches = list(re.finditer(r"""[.!?]["'\u201d\u2019)\]]*\s+""", chunk))
+            if sent_matches:
+                cut = pos + sent_matches[-1].end()
+        # 3. Prefer the last whitespace run.
+        if cut is None:
+            ws_matches = list(re.finditer(r"\s+", chunk))
+            if ws_matches and ws_matches[-1].end() > 0:
+                cut = pos + ws_matches[-1].end()
+        # 4. Hard cut at effective limit when no break exists.
+        if cut is None or cut <= pos:
+            cut = pos + effective
+        yield pos, cut
+        pos = cut
+    if pos < end:
+        yield pos, end
+
+
 def iter_source_window_ranges(text, source_chars):
-    """Pack whole paragraphs, including separators, into source offset pairs."""
+    """Pack whole paragraphs, including separators, into source offset pairs.
+
+    A single paragraph longer than ``source_chars`` is split into bounded
+    chunks rather than refusing the book (#3420).
+    """
     if type(source_chars) is not int or source_chars <= 0:
         raise ValueError("Source characters must be a positive integer")
     from source_normalization import iter_source_paragraph_ranges
     start = end = 0
     for _, boundary in iter_source_paragraph_ranges(text):
         if boundary - end > source_chars:
-            remedy = "Increase Cast source characters per request"
-            if text[end:boundary].strip():
-                remedy += (" or, for paragraph-per-line text, add blank-line paragraph "
-                           "breaks to the source (changes source identity)")
-            raise ValueError(
-                f"Paragraph at source {end}:{boundary} has {boundary - end} characters "
-                f"including its separator, exceeding the {source_chars}-character cast window. "
-                f"{remedy}; paragraphs are never split.")
+            if end > start:
+                yield start, end
+            yield from _iter_split_oversized_range(text, end, boundary, source_chars)
+            start = end = boundary
+            continue
         if boundary - start > source_chars:
             yield start, end
             start = end
@@ -200,44 +1389,266 @@ def build_incremental_prompt(text, cast, *, instruction=INCREMENTAL_PROMPT):
             + json.dumps(cast, ensure_ascii=False) + "\n\nSOURCE WINDOW:\n" + text)
 
 
-def merge_cast_window(previous, contribution):
-    """Union exact established identities; contradictory ownership fails closed."""
-    from three_pass_generate import get_cast_from_data, is_cast_alias_allowed
-    prior = get_cast_from_data(previous) if previous else {"alias_to_name": {}}
+def merge_cast_window(previous, contribution, contested=frozenset(), *, retry_disputes=()):
+    """Union established identities; drop conflicting aliases and carry contested keys (#3420)."""
+    from three_pass_generate import get_cast_from_data
+    if previous:
+        get_cast_from_data(previous)
+    merged, dropped, conflicts, _, _ = _resolve_cast_window(
+        previous, contribution, contested, retry_disputes=retry_disputes)
+    if merged:
+        get_cast_from_data(merged)  # Safety invariant: all owners checked together.
+    return merged, dropped, conflicts
+
+
+def _resolve_prior_alias_disputes(prior_canonical_by_key, prior_owner_by_key, normalized_rows,
+                                  has_non_self_alias, contested_in, retry_disputes, *,
+                                  allowed_only):
+    """Resolve row owners to a fixed point as prior aliases separate or become contested."""
+    row_keys = {key for _, key, _ in normalized_rows}
+    # An unclaimed row stands alone when the reply names both people or
+    # clarifies a prior attempt's dispute. A repeated claim still needs resolution.
+    separable = {
+        key for key, owner in prior_owner_by_key.items()
+        if key in row_keys and (key in retry_disputes or get_speaker_identity_key(owner) in row_keys)
+    }
+    separated = set()
+    active_alias_owner = dict(prior_owner_by_key)
+    disputed_prior_keys = set()
+    while True:
+        canonical_by_key = dict(prior_canonical_by_key)
+        resolved_rows = []
+        for label, label_key, aliases in normalized_rows:
+            if label_key in canonical_by_key:
+                name = canonical_by_key[label_key]
+            elif label_key in active_alias_owner:
+                name = active_alias_owner[label_key]
+            elif label_key in disputed_prior_keys and label_key not in has_non_self_alias:
+                continue
+            else:
+                name = label
+                canonical_by_key[label_key] = name
+            resolved_rows.append((name, label, label_key, aliases))
+        claimed = _get_alias_claimants(
+            {},
+            ((name, label_key, aliases, raw_label)
+             for name, raw_label, label_key, aliases in resolved_rows),
+            allowed_only=allowed_only,
+        )
+        newly_separated = (active_alias_owner.keys() & separable) - claimed.keys()
+        if newly_separated:
+            for alias_key in newly_separated:
+                active_alias_owner.pop(alias_key)
+            separated |= newly_separated
+            continue
+        contested_claims, _ = _get_effective_alias_claims(
+            prior_owner_by_key,
+            ((name, get_speaker_identity_key(name), aliases, raw_label)
+             for name, raw_label, _, aliases in resolved_rows),
+            contested_in,
+            allowed_only=allowed_only,
+        )
+        newly_lost = active_alias_owner.keys() & contested_claims
+        if not newly_lost:
+            break
+        for alias_key in newly_lost:
+            active_alias_owner.pop(alias_key)
+        disputed_prior_keys |= newly_lost
+    return canonical_by_key, resolved_rows, contested_claims, frozenset(disputed_prior_keys), separated
+
+
+def _resolve_cast_window(previous, contribution, contested, *, retry_disputes=()):
+    """Reserve canonical names before alias claims and preview the exact merge for admission."""
+    from three_pass_generate import is_cast_alias_allowed
+    contested_in = frozenset(contested)
+    newly_contested = set()
     merged = [{"name": row["name"], "aliases": list(row["aliases"])} for row in previous]
     by_name = {row["name"]: row for row in merged}
-    dropped = []
-    seen = set()
+    prior_canonical_by_key = {get_speaker_identity_key(row["name"]): row["name"] for row in merged}
+    prior_owner_by_key = {}
+    for row in merged:
+        for alias in row["aliases"]:
+            alias_key = get_speaker_identity_key(alias)
+            if alias_key:
+                prior_owner_by_key[alias_key] = row["name"]
+    normalized_rows = []
+    has_non_self_alias = set()
     for row in contribution:
-        label = row["name"]
-        if label in seen:
-            raise ValueError(f"duplicate canonical cast name in window: {label}")
-        seen.add(label)
-        name = prior["alias_to_name"].get(label, label)
+        label = remove_silent_word_characters(row["name"].strip().upper())
+        label_key = get_speaker_identity_key(label)
+        if not label_key:
+            continue
+        aliases = row["aliases"]
+        if any(
+            alias_key and alias_key != label_key
+            for raw_alias in aliases
+            for alias_key in (get_speaker_identity_key(
+                remove_silent_word_characters(raw_alias.strip().upper())),)
+        ):
+            has_non_self_alias.add(label_key)
+        normalized_rows.append((label, label_key, aliases))
+    canonical_by_key, resolved_rows, contested_claims, disputed_prior_keys, separated = (
+        _resolve_prior_alias_disputes(
+            prior_canonical_by_key, prior_owner_by_key, normalized_rows,
+            has_non_self_alias, contested_in, retry_disputes, allowed_only=False,
+        )
+    )
+    for name, _, _, _ in resolved_rows:
         if name not in by_name:
             by_name[name] = {"name": name, "aliases": []}
             merged.append(by_name[name])
-        for alias in row["aliases"]:
-            if alias == name or alias in by_name[name]["aliases"]:
+    dropped = []
+    dropped_contested = set()
+    for alias_key, prior_owner in prior_owner_by_key.items():
+        if alias_key in contested_claims or alias_key in separated:
+            newly_contested.add(alias_key)
+            remaining = []
+            for existing_alias in by_name[prior_owner]["aliases"]:
+                if get_speaker_identity_key(existing_alias) == alias_key:
+                    dropped.append((existing_alias, prior_owner, "more than one character claims it"))
+                    dropped_contested.add((alias_key, prior_owner))
+                else:
+                    remaining.append(existing_alias)
+            by_name[prior_owner]["aliases"] = remaining
+    group_names = set()
+    accepted_by_name = {}
+    existing_keys_by_name = {}
+    ambiguous_owner = False
+    for name, raw_label, label_key, aliases in resolved_rows:
+        if label_key in disputed_prior_keys:
+            ambiguous_owner = True
+        if (_is_cast_group_or_plural_label(name)
+                or _is_cast_group_or_plural_label(raw_label)
+                or any(_is_cast_group_or_plural_label(a) for a in by_name[name]["aliases"])):
+            group_names.add(name)
+        name_key = get_speaker_identity_key(name)
+        existing_alias_keys = existing_keys_by_name.setdefault(
+            name, {get_speaker_identity_key(a) for a in by_name[name]["aliases"]})
+        accepted_for_name = accepted_by_name.setdefault(name, [])
+        for raw_alias in aliases:
+            alias = remove_silent_word_characters(raw_alias.strip().upper())
+            alias_key = get_speaker_identity_key(alias)
+            if not alias_key or alias_key == name_key:
                 continue
-            if not is_cast_alias_allowed(alias, name):
-                dropped.append((alias, name, "narration, UNKNOWN and groups stay separate speakers"))
+            if alias_key in existing_alias_keys:
+                if _is_cast_group_alias(alias):
+                    group_names.add(name)
                 continue
-            by_name[name]["aliases"].append(alias)
-    if merged:
-        get_cast_from_data(merged)  # All owners checked together, including earlier aliases.
-    return merged, dropped
+            if alias_key in contested_in:
+                dropped.append((alias, name, "contested in an earlier window"))
+                continue
+            if not is_cast_alias_allowed(alias, "CHARACTER"):
+                dropped.append((alias, name, _SEPARATE_SPEAKER_REASON))
+                continue
+            if (alias_key in canonical_by_key
+                    and canonical_by_key[alias_key] != name
+                    and alias_key not in disputed_prior_keys):
+                dropped.append((alias, name, "it is another character's name"))
+                continue
+            if not _is_build_alias_allowed(alias, "CHARACTER"):
+                dropped.append((alias, name, _SEPARATE_SPEAKER_REASON))     # get_cast_with_held_aliases may add it.
+                continue
+            if alias_key in contested_claims:
+                newly_contested.add(alias_key)
+                if (alias_key, name) not in dropped_contested:
+                    dropped.append((alias, name, "more than one character claims it"))
+                    dropped_contested.add((alias_key, name))
+                continue
+            if _is_cast_group_or_plural_label(alias):
+                group_names.add(name)
+            accepted_for_name.append(alias)
+            existing_alias_keys.add(alias_key)
+    group_refused = False
+    for name, aliases in accepted_by_name.items():
+        # Protected groups (e.g. THE TWINS) still require a retry for two
+        # people, even though the speaker guard also blocks each single merge.
+        too_many = name in group_names and len(existing_keys_by_name[name]) >= 2
+        if aliases and too_many:
+            group_refused = True
+        for alias in aliases:
+            if not _is_build_alias_allowed(alias, name):
+                dropped.append((alias, name, _SEPARATE_SPEAKER_REASON))
+            elif too_many:
+                dropped.append((alias, name, _GROUP_MERGE_DROPPED_REASON))
+            else:
+                by_name[name]["aliases"].append(alias)
+    refusal_reason = (
+        _GROUP_TOO_MANY_ALIASES_REASON if group_refused
+        else _AMBIGUOUS_ROW_OWNER_REASON if ambiguous_owner
+        else None
+    )
+    _, _, _, retry_disputed_keys, _ = _resolve_prior_alias_disputes(
+        prior_canonical_by_key, prior_owner_by_key, normalized_rows,
+        has_non_self_alias, contested_in, retry_disputes, allowed_only=True,
+    )
+    return merged, dropped, contested_in | newly_contested, refusal_reason, retry_disputed_keys
+
+
+def _finalize_whole_book_cast(cast, text):
+    """Apply attestation before ownership resolution for whole-book parity with admission."""
+    from three_pass_generate import is_cast_alias_allowed
+    attested, unattested_aliases, refused_names = get_cast_attested_in_source(cast, text)
+    final_cast, ownership_dropped, _ = merge_cast_window([], attested)
+    attested_keys = {
+        get_speaker_identity_key(label)
+        for row in attested
+        for label in (row["name"], *row["aliases"])
+    }
+    unattested_owners = {}
+    for alias, owner, reason in unattested_aliases:
+        if reason != "not attested in source text" or not is_cast_alias_allowed(alias, owner):
+            continue
+        alias_key = get_speaker_identity_key(alias)
+        if alias_key not in attested_keys:
+            unattested_owners.setdefault(alias_key, set()).add(get_speaker_identity_key(owner))
+    dropped = []
+    private_unattested = []
+    for alias, owner, reason in unattested_aliases:
+        if reason == "not attested in source text":
+            if not is_cast_alias_allowed(alias, owner):
+                dropped.append((alias, owner, _SEPARATE_SPEAKER_REASON))
+                continue
+            if len(unattested_owners.get(get_speaker_identity_key(alias), ())) > 1:
+                dropped.append((alias, owner, "more than one character claims it"))
+                continue
+        dropped.append((alias, owner, reason))
+        private_unattested.append((alias, owner, reason))
+    dropped.extend(ownership_dropped)
+    final_cast, dropped = get_cast_with_held_aliases(final_cast, dropped, [cast])
+    final_cast, dropped = get_cast_without_chance_joins(final_cast, dropped, [cast], text)
+    return final_cast, dropped, private_unattested, refused_names
+
+
+def _get_terminal_failure(exc, discarded):
+    """Return a path-free reason, request count and observed final finish reason."""
+    from lmstudio_settings import TokenBudgetError
+    if len(discarded) == MAX_ATTEMPTS:
+        # Only a length stop exhausts retries without a content refusal.
+        return "length", len(discarded), "length"
+    attempts = len(discarded) + 1
+    if isinstance(exc, _get_provider_errors()):
+        from llm_provider import classify_llm_error
+        return classify_llm_error(exc)["category"], attempts, None
+    if isinstance(exc, _CastReplyInterrupted):
+        return "incomplete reply", attempts, None
+    if isinstance(exc, _CastReplyMissing):
+        return "no choices or message", attempts, None
+    if isinstance(exc, TokenBudgetError):
+        return "prompt exceeds budget", 0, None
+    return "request failed", attempts, None
 
 
 def request_incremental_cast(client, model, text, source_chars, max_tokens, *, limits=None,
-                             report=lambda message: None, instruction=INCREMENTAL_PROMPT):
+                             report=lambda message: None, instruction=INCREMENTAL_PROMPT,
+                             refused_names_out=None, contested_out=None):
     from llm_request_budget import (get_prompt_token_estimate, get_suspect_prompt_tokens,
                                     get_suspect_prompt_tokens_message, get_usage_count)
     from cast_list_settings import get_cast_list_settings
     get_cast_list_settings({}, incremental=True, source_chars=source_chars, max_tokens=max_tokens)
-    cast, windows, dropped = [], [], []
-    # Plan all ranges before sending: a late oversized paragraph must not spend
-    # requests on a prefix. Store offsets, not a second copy of the whole book.
+    cast, windows, dropped, replies, evidence = [], [], [], [], []
+    contested = frozenset()
+    contested_labels = {}
+    # Plan all ranges before sending. Store offsets, not a second copy of the whole book.
     source_windows = list(iter_source_window_ranges(text, source_chars))
     count = len(source_windows)
     for start, end in source_windows:
@@ -251,31 +1662,119 @@ def request_incremental_cast(client, model, text, source_chars, max_tokens, *, l
                             "request_sha256": None, "finish_reason": None,
                             "usage": {"prompt_tokens": 0, "completion_tokens": 0}})
             continue
-        prompt = build_incremental_prompt(part, cast, instruction=instruction)
+        # If the prompt shows a wrong join, the model can repeat it. A later reply must not become proof of it.
+        roster, _ = get_cast_without_chance_joins(cast, [], evidence, text)
+        prompt = build_incremental_prompt(part, roster, instruction=instruction)
         messages = [{"role": "user", "content": prompt}]
         report(f"Cast window {len(windows) + 1}/{count}: source {start}:{end}; "
-               f"{len(cast)} established people; ~{get_prompt_token_estimate(messages)} input tokens, "
+               f"{len(roster)} established people; ~{get_prompt_token_estimate(messages)} input tokens, "
                f"{max_tokens} output tokens requested")
-        contribution, response, attempts = request_cast_list(
-            client, model, part, max_tokens, prompt=prompt, require_stop=True, limits=limits)
-        cast, refused = merge_cast_window(cast, contribution)
+        discarded = []
+        index = len(windows) + 1
+        prior_keys = {get_speaker_identity_key(row["name"]) for row in cast} | {
+            get_speaker_identity_key(alias) for row in cast for alias in row["aliases"]}
+        prior_persons = {}
+        for row in cast:
+            row_key = get_speaker_identity_key(row["name"])
+            if row_key:
+                alias_keys = frozenset(
+                    alias_key for alias in row["aliases"]
+                    for alias_key in (get_speaker_identity_key(alias),)
+                    if alias_key and alias_key != row_key
+                )
+                prior_labels = frozenset((row["name"], *row["aliases"]))
+                person = (row_key, alias_keys, prior_labels)
+                prior_persons[row_key] = person
+                for alias_key in alias_keys:
+                    prior_persons[alias_key] = person
+        try:
+            contribution, response, attempts, retry_disputes = _request_cast_window(
+                client, model, part, max_tokens, prompt=prompt, require_stop=True, limits=limits,
+                window=index, windows=count, on_discard=discarded.append, prior_keys=prior_keys,
+                prior_persons=prior_persons, contested=contested)
+        except (ValueError, RuntimeError, *_get_provider_errors()) as exc:
+            # Only a prior content refusal makes a terminal failure reportable.
+            # Return through the same locked, source-checked partial write.
+            terminal = not isinstance(exc, _CastReplyRefused)
+            if terminal:
+                if not any(w["status"] == "refused" for w in windows):
+                    raise
+                reason, attempts, finish_reason = _get_terminal_failure(exc, discarded)
+            else:
+                reason, attempts, finish_reason = exc.reason, len(discarded), discarded[-1]
+                report(f"WARNING: {exc}. Skipping this window. The cast is partial.")
+            windows.append({"start": start, "end": end, "status": "refused", "window": index,
+                            "reason": reason, "attempts": attempts,
+                            "discarded_finish_reasons": discarded,
+                            "source_sha256": hashlib.sha256(part.encode()).hexdigest(),
+                            "request_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+                            "finish_reason": finish_reason,
+                            "usage": {"prompt_tokens": None, "completion_tokens": None}})
+            if terminal:
+                break
+            continue
+        replies.append(contribution)
+        # The prompt asks for the roster's name of a person it already has. So such a row is about that person (#3720).
+        # A roster name such as A MAN IN THE CROWD shows no aliases, because the build holds them back until the end.
+        shown = {get_speaker_identity_key(row["name"]): [
+            *row["aliases"], *(alias for alias, name, reason in dropped if name == row["name"] and is_group_mention(name)
+                               and reason == _SEPARATE_SPEAKER_REASON)] for row in roster}
+        evidence.append([{**row, "aliases": [*row["aliases"], *shown.get(get_speaker_identity_key(row["name"]), ())]}
+                         for row in contribution])
+        # The cast still has the wrong join. So a row that only the roster has adds to the cast row that has its label.
+        # Otherwise the merge takes the row for a dispute, and the person loses aliases. The last step separates them.
+        owners = {get_speaker_identity_key(alias): row["name"] for row in cast for alias in row["aliases"]}
+        contribution = [{**row, "name": owners[key], "aliases": [row["name"], *row["aliases"]]}
+                        if (key := get_speaker_identity_key(row["name"])) in shown and key in owners else row
+                        for row in contribution]
+        contribution, unattested_aliases, unattested_names = get_cast_attested_in_source(
+            contribution, part, prior_keys=prior_keys, contested=contested)
+        for bad_alias, bad_owner, bad_reason in unattested_aliases:
+            if _is_private_dropped_alias_reason(bad_reason):
+                log_malformed_cast_reply(
+                    f"{bad_alias} ({bad_owner}): {bad_reason}", f"Cast window {index}/{count}",
+                    attempts, MAX_ATTEMPTS, "unattested cast alias")
+        dropped.extend(unattested_aliases)
+        for bad_name, bad_reason in unattested_names:
+            log_malformed_cast_reply(
+                f"{bad_name}: {bad_reason}", f"Cast window {index}/{count}",
+                attempts, MAX_ATTEMPTS, "unattested cast name")
+        if unattested_names:
+            report(f"Cast window {index}/{count}: refused {len(unattested_names)} unattested cast name(s).")
+        if refused_names_out is not None:
+            refused_names_out.extend(unattested_names)
+        try:
+            cast, refused, next_contested = merge_cast_window(
+                cast, contribution, contested, retry_disputes=retry_disputes)
+        except ValueError as exc:
+            label = f"Cast window {len(windows) + 1}/{count}"
+            log_malformed_cast_reply(str(exc), label, attempts, MAX_ATTEMPTS, "cast admission refused")
+            raise ValueError(f"{label} has invalid names or aliases") from None
+        for bad_alias, _, bad_reason in refused:
+            if bad_reason == "more than one character claims it":
+                contested_labels.setdefault(get_speaker_identity_key(bad_alias), bad_alias)
+        contested = next_contested
         dropped.extend(refused)
-        for alias, name, reason in refused:
-            report(f"Dropped alias {alias} from {name}: {reason}.")
         usage = getattr(response, "usage", None)
         suspect = get_suspect_prompt_tokens(messages, usage)
         if suspect:
             report(get_suspect_prompt_tokens_message(suspect))
         windows.append({"start": start, "end": end, "status": "completed", "attempts": attempts,
-                        "discarded_finish_reasons": ["length"] * (attempts - 1),
+                        "discarded_finish_reasons": discarded,
                         "source_sha256": hashlib.sha256(part.encode()).hexdigest(),
                         "request_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
                         "finish_reason": response.choices[0].finish_reason,
                         "usage": {"prompt_tokens": get_usage_count(usage, "prompt_tokens"),
                                   "completion_tokens": get_usage_count(usage, "completion_tokens")},
+                        **({"refused_names": [{"name": n, "reason": r} for n, r in unattested_names]}
+                           if unattested_names else {}),
                         **({"prompt_tokens_suspect": True,
                             "prompt_tokens_estimate": suspect["prompt_tokens_estimate"]}
                            if suspect else {})})
+    if contested_out is not None:
+        contested_out.update(contested_labels)
+    cast, dropped = get_cast_with_held_aliases(cast, dropped, replies)
+    cast, dropped = get_cast_without_chance_joins(cast, dropped, evidence, text)
     return cast, windows, dropped
 
 
@@ -296,6 +1795,10 @@ def get_cast_list_path_for_digest(source_sha256, data_dir):
     return os.path.join(data_dir, CAST_LISTS_DIRNAME, f"{source_sha256}.json")
 
 
+class _CastAdmissionError(ValueError):
+    """Keep validation detail for the editor, separate from source and write errors."""
+
+
 def save_cast_list(path, cast, provenance=None, *, lock=True, source_guard=None):
     """Validate and write atomically, then return any identity collisions.
 
@@ -305,7 +1808,10 @@ def save_cast_list(path, cast, provenance=None, *, lock=True, source_guard=None)
     lock=False.
     """
     from three_pass_generate import get_cast_from_data
-    collisions = get_cast_from_data(cast)["identity_collisions"]
+    try:
+        collisions = get_cast_from_data(cast)["identity_collisions"]
+    except ValueError as exc:
+        raise _CastAdmissionError(str(exc)) from exc
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     if not lock:
         if source_guard:
@@ -329,7 +1835,7 @@ def main(argv=None):
                         help="Experimental sequential discovery; saved setting is off by default")
     parser.add_argument("--source-chars", type=int, default=None,
                         help="Maximum source characters per paragraph-aligned window, including separators; "
-                             "increase or supply blank-line breaks if a paragraph cannot fit. "
+                             "paragraphs longer than this limit are split into bounded chunks. "
                              "Excludes roster/instructions")
     parser.add_argument("--source-name", help="Original upload basename for discovery provenance")
     parser.add_argument("--source-sha256", help="Refuse if the selected source identity changed")
@@ -340,7 +1846,8 @@ def main(argv=None):
 
     from config_settings import load_app_config
     from core import llm_timeout_seconds
-    from llm_provider import make_run_client
+    import httpx2
+    from llm_provider import MissingAPIKeyError, classify_llm_error, make_run_client
     from lmstudio_settings import get_active_llm_config
     from three_pass_generate import get_prepared_source
     from utils import get_app_config_path, get_runtime_data_dir
@@ -351,10 +1858,10 @@ def main(argv=None):
         source_sha256 = _source_digest(args.source)
         if args.source_sha256 and source_sha256 != args.source_sha256:
             raise ValueError("Selected source changed before cast discovery")
-        text, _ = get_prepared_source(args.source, args.strip_front_matter, report=print,
+        text, _ = get_prepared_source(args.source, args.strip_front_matter, report=_print_safe,
                                       expected_source_sha256=source_sha256)
     except ValueError as exc:
-        print(f"Error: {exc}")
+        _print_safe(f"Error: {exc}")
         return 1
     app_dir = os.path.dirname(os.path.abspath(__file__))
     root = os.path.dirname(app_dir)
@@ -373,7 +1880,7 @@ def main(argv=None):
         settings = get_cast_list_settings(config, incremental=args.incremental,
                                           source_chars=args.source_chars, max_tokens=args.max_tokens)
     except ValueError as exc:
-        print(f"Error: {exc}")
+        _print_safe(f"Error: {exc}")
         return 1
     if not settings["incremental"] and len(text) > MAX_SOURCE_CHARS:
         print(f"Error: the book is {len(text):,} characters, over the {MAX_SOURCE_CHARS:,} "
@@ -382,34 +1889,61 @@ def main(argv=None):
         return 1
     print(f"Building a cast list from {len(text):,} characters"
           + (" (manual mode: paste the request into your model)" if manual else ""), flush=True)
-    client = make_run_client(config, llm, llm_timeout_seconds())
-    started = time.time()
-    windows, dropped = [], []
+    windows, dropped, refused_names = [], [], []
+    contested_aliases = {}
     response = None
     attempts = 0
     whole_book_prompt = None
     try:
         from llm_request_budget import (get_request_limits, get_suspect_prompt_tokens,
                                         get_suspect_prompt_tokens_message, get_usage_count)
+        try:
+            client = make_run_client(config, llm, llm_timeout_seconds())
+        except MissingAPIKeyError:
+            print("Error: This endpoint needs an API key. Add a key to the LLM profile and try again.")
+            return 1
+        except (ValueError, httpx2.InvalidURL):
+            print("Error: Could not set up the cast provider. Check the base URL and LLM profile settings.")
+            return 1
+        started = time.time()
         limits = get_request_limits(llm)
         if settings["incremental"]:
             cast, windows, dropped = request_incremental_cast(
                 client, llm.get("model_name"), text, settings["source_chars"], settings["max_tokens"],
-                limits=limits, report=lambda message: print(message, flush=True),
-                instruction=prompt_settings["incremental_prompt"])
+                limits=limits, report=lambda message: _print_safe(message, flush=True),
+                instruction=prompt_settings["incremental_prompt"],
+                refused_names_out=refused_names, contested_out=contested_aliases)
         else:
             whole_book_prompt = prompt_settings["whole_book_prompt"] + text
             cast, response, attempts = request_cast_list(
                 client, llm.get("model_name"), text, settings["max_tokens"],
                 prompt=whole_book_prompt, limits=limits)
+            cast, whole_dropped, private_unattested, refused_names = _finalize_whole_book_cast(cast, text)
+            for bad_name, bad_reason in refused_names:
+                log_malformed_cast_reply(
+                    f"{bad_name}: {bad_reason}", "Cast window 1/1",
+                    attempts, MAX_ATTEMPTS, "unattested cast name")
+            for bad_alias, bad_owner, bad_reason in private_unattested:
+                log_malformed_cast_reply(
+                    f"{bad_alias} ({bad_owner}): {bad_reason}", "Cast window 1/1",
+                    attempts, MAX_ATTEMPTS, "unattested cast alias")
+            dropped.extend(whole_dropped)
     except KeyboardInterrupt:
         print("Cast build cancelled. Previous complete cast preserved.")
         return 1
+    except _get_provider_errors() as exc:
+        failure = classify_llm_error(exc)
+        status = failure["status_code"]
+        detail = failure.get("error", failure["category"])
+        if type(status) is int:
+            detail += f", HTTP {status}"
+        _print_safe(f"Error: cast provider request failed ({detail}). Previous complete cast preserved.")
+        return 1
     except RuntimeError as exc:
-        print(f"Error: {exc}")
+        _print_safe(f"Error: {exc}")
         return 1
     except ValueError as exc:
-        print(f"Error: cast build refused: {exc}. Nothing was saved.")
+        _print_safe(f"Error: cast build refused: {exc}. Nothing was saved.")
         return 1
     usage = getattr(response, "usage", None)
     suspect = None
@@ -420,9 +1954,10 @@ def main(argv=None):
             print(get_suspect_prompt_tokens_message(suspect), flush=True)
     usage_totals = {}
     for field in ("prompt_tokens", "completion_tokens"):
-        values = [window["usage"][field] for window in windows]
+        values = [window["usage"][field] for window in windows if window["status"] != "refused"]
         usage_totals[field] = (sum(values) if values and all(
             type(value) is int and value >= 0 for value in values) else None)
+    refused = [w for w in windows if w["status"] == "refused"]
     provenance = {
         "written": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "model": llm.get("model_name"), "transport": llm.get("transport", "http"),
@@ -433,7 +1968,8 @@ def main(argv=None):
         **settings,
         "source_sha256": source_sha256,
         "prepared_source_chars": len(text),
-        **({"windows": windows, "complete": True, "window_boundary_policy": "paragraph-v1",
+        **({"windows": windows, "complete": not refused,
+            "window_boundary_policy": "paragraph-v1",
             "empty_window_policy": "skip-whitespace-v1"}
            if settings["incremental"] else {}),
         "source": os.path.basename(args.source_name or args.source),
@@ -449,13 +1985,18 @@ def main(argv=None):
                    "prompt_tokens_estimate": suspect["prompt_tokens_estimate"]}
                   if suspect else {})}),
         "elapsed_s": round(time.time() - started, 1)}
-    cast, legacy_dropped = get_cast_without_refused_aliases(cast)
-    dropped.extend(legacy_dropped)
-    for alias, name, reason in legacy_dropped:
-        print(f"Dropped alias {alias} from {name}: {reason}.")
+    if settings["incremental"]:
+        cast, legacy_dropped = get_cast_without_refused_aliases(cast)
+        dropped.extend(legacy_dropped)
     if dropped:
         provenance["dropped_aliases"] = [
             {"alias": alias, "name": name, "reason": reason} for alias, name, reason in dropped]
+    if refused_names:
+        provenance["refused_names"] = [
+            {"name": name, "reason": reason} for name, reason in refused_names]
+    if contested_aliases:
+        provenance["contested_aliases"] = [
+            {"key": key, "label": label} for key, label in sorted(contested_aliases.items())]
     def require_current_source():
         current, _ = get_prepared_source(args.source, args.strip_front_matter,
                                          expected_source_sha256=source_sha256)
@@ -463,9 +2004,27 @@ def main(argv=None):
             raise ValueError("Prepared source changed; previous complete cast preserved")
 
     try:
+        if refused:
+            # The report must fail load_cast even if supplied directly via --cast-file.
+            partial = args.out + ".partial.json"
+            os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
+            with file_lock(args.out):
+                require_current_source()
+                atomic_json_write({"accepted_rows": cast, "provenance": provenance}, partial,
+                                  allow_nonatomic_fallback=False)
+            failures = ", ".join(f"{w['window']} ({w['reason']})" for w in refused)
+            _print_safe(f"Partial cast saved to {os.path.basename(partial)}. Refused windows: {failures}.")
+            return 1
         save_cast_list(args.out, cast, provenance, source_guard=require_current_source)
+    except _CastAdmissionError as exc:
+        if not cast:
+            print("Error: cast publication refused: the cast is empty.")
+        else:
+            log_malformed_cast_reply(str(exc), "Cast window 1/1", attempts, MAX_ATTEMPTS, "cast admission refused")
+            print("Error: cast publication refused: invalid names or aliases.")
+        return 1
     except ValueError as exc:
-        print(f"Error: cast publication refused: {exc}")
+        _print_safe(f"Error: cast publication refused: {exc}")
         return 1
     except TimeoutError:
         print("Error: the cast list is busy. Retry after other cast-list operations finish.")
@@ -474,7 +2033,19 @@ def main(argv=None):
         print(f"Error: could not save the cast list ({type(exc).__name__}). "
               "Check the output location and retry.")
         return 1
-    print(f"Cast list: {len(cast)} characters -> {os.path.basename(args.out)}")
+    # A later window or the final validation can still refuse these labels.
+    if refused_names:
+        print(f"Refused {len(refused_names)} unattested cast name(s).")
+    refused_name_set = {name for name, _ in refused_names}
+    private_dropped = [row for row in dropped
+                       if _is_private_dropped_alias_reason(row[2]) or row[1] in refused_name_set]
+    if private_dropped:
+        print(f"Dropped {len(private_dropped)} unattested cast alias(es).")
+    for alias, name, reason in dropped:
+        if not _is_private_dropped_alias_reason(reason) and name not in refused_name_set:
+            verb = "Moved" if reason in (_DESCRIPTION_JOIN_REASON, _SHARED_DESCRIPTION_REASON) else "Dropped alias"
+            _print_safe(f"{verb} {alias} from {name}: {reason}.")
+    _print_safe(f"Cast list: {len(cast)} characters -> {os.path.basename(args.out)}")
     return 0
 
 

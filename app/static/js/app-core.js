@@ -38,7 +38,7 @@
             // collector still clears both keys.
             if (!(typeof alias === 'string' && alias.trim())) { return ''; }
             if (alias === voice.name) {
-                return `<option value="${escapeHtml(alias)}" selected>${escapeHtml(alias)} (invalid self-alias)</option>`;
+                return `<option value="${escapeHtml(alias)}" selected>${escapeHtml(t('voice.card.alias-invalid-self', '{name} (invalid self-alias)', {name: alias}))}</option>`;
             }
             return `<option value="${escapeHtml(alias)}" selected>${escapeHtml(alias)}</option>`;
         }
@@ -62,9 +62,13 @@
                 const option = document.createElement('option');
                 option.value = value; option.textContent = label; fragment.appendChild(option);
             };
-            if (kind === 'alias') { append('', '-- None --'); }
-            if (kind === 'speaker' && !current) { append('', '-- No speaker selected --'); }
-            if (current && !names.includes(current)) { append(current, current === self ? `${current} (invalid self-alias)` : `${current} (custom)`); }
+            if (kind === 'alias') { append('', t('voice.card.alias-none', '-- None --')); }
+            if (kind === 'speaker' && !current) { append('', t('core.editor.no-speaker-selected', '-- No speaker selected --')); }
+            if (current && !names.includes(current)) {
+                append(current, current === self
+                    ? t('voice.card.alias-invalid-self', '{name} (invalid self-alias)', {name: current})
+                    : t('core.editor.speaker-custom', '{name} (custom)', {name: current}));
+            }
             for (const name of names) { append(name, name); }
             select.replaceChildren(fragment);
             select.value = current;
@@ -1140,6 +1144,8 @@
             { key: 'cyberpunk',   icon: 'fa-bolt' },
             { key: 'bread',       icon: 'fa-bread-slice' },
             { key: 'leek',        icon: 'fa-leaf' },
+            { key: 'pc98',        icon: 'fa-floppy-disk' },
+            { key: 'pc98-dark',   icon: 'fa-terminal' },
         ];
 
         // One resolution policy for the initial theme: an explicit stored choice
@@ -1191,6 +1197,8 @@
             if (key === 'cyberpunk') { return t('shell.theme.cyberpunk', 'Cyberpunk'); }
             if (key === 'bread') { return t('shell.theme.bread', 'Bread'); }
             if (key === 'leek') { return t('shell.theme.leek', 'Leek'); }
+            if (key === 'pc98') { return t('shell.theme.pc98', 'PC-98 Light'); }
+            if (key === 'pc98-dark') { return t('shell.theme.pc98-dark', 'PC-98 Dark'); }
             return t('shell.theme.light', 'Light');
         }
 
@@ -1486,8 +1494,8 @@
             return {
                 reset: !samePrefix, changed, startIndex, runId,
                 logs: changed ? logs.slice() : previousLogs,
-                text: !changed ? '' : !samePrefix ? logs.join('\n')
-                    : (previousLogs.length ? '\n' : '') + logs.slice(startIndex).join('\n'),
+                text: !changed ? '' : !samePrefix ? logs.map(formatTaskLogLine).join('\n')
+                    : (previousLogs.length ? '\n' : '') + logs.slice(startIndex).map(formatTaskLogLine).join('\n'),
             };
         }
 
@@ -1513,6 +1521,85 @@
                 element.scrollTop = followTail ? element.scrollHeight : scrollPosition;
                 return update;
             };
+        }
+
+        const SCRIPT_LLM_ERROR_MESSAGES = Object.freeze({
+            'error.llm.auth': 'The provider rejected the credentials. Check the API key and permissions.',
+            'error.llm.not_found': 'The provider could not find the requested model or resource.',
+            'error.llm.unsupported_parameter': 'The provider does not support a request parameter.',
+            'error.llm.effort_unsupported': 'The server rejected the reasoning effort. Choose Server default in Setup or check the supported levels.',
+            'error.llm.thinking_disabled': 'The server has thinking disabled (enable_thinking=false). Choose Server default in Setup or enable thinking on the server.',
+        });
+        const SCRIPT_LLM_EFFORT_LEVELS_KEY = 'error.llm.effort_levels';
+        const SCRIPT_LLM_EFFORT_LEVELS_ENGLISH = 'The server rejected the reasoning effort. The server supports: {levels}.';
+        const SCRIPT_EFFORT_LEVELS = Object.freeze(['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+
+        function getSafeEffortLevelsValue(values) {
+            if (!values || typeof values !== 'object' || typeof values.levels !== 'string') {
+                return null;
+            }
+            const levels = values.levels.split(',').map(part => part.trim());
+            if (levels.length > SCRIPT_EFFORT_LEVELS.length
+                || levels.some(level => !SCRIPT_EFFORT_LEVELS.includes(level))) {
+                return null;
+            }
+            return {levels: levels.join(', ')};
+        }
+
+        function formatScriptLlmError(key, values = null) {
+            if (typeof key !== 'string') {
+                return null;
+            }
+            const translate = typeof translateUiMessage === 'function'
+                ? translateUiMessage
+                : (typeof t === 'function' ? t : null);
+            if (key === SCRIPT_LLM_EFFORT_LEVELS_KEY) {
+                const safeValues = getSafeEffortLevelsValue(values);
+                if (!safeValues) {
+                    return null;
+                }
+                const renderedEnglish = SCRIPT_LLM_EFFORT_LEVELS_ENGLISH.replace('{levels}', safeValues.levels);
+                if (typeof formatServerValues === 'function') {
+                    // formatServerValues expects an already-rendered English fallback
+                    // because English has no runtime catalog entry.
+                    return formatServerValues(key, renderedEnglish, safeValues);
+                }
+                if (translate) {
+                    return translate(key, SCRIPT_LLM_EFFORT_LEVELS_ENGLISH, safeValues);
+                }
+                return renderedEnglish;
+            }
+            if (!Object.hasOwn(SCRIPT_LLM_ERROR_MESSAGES, key)) {
+                return null;
+            }
+            const english = SCRIPT_LLM_ERROR_MESSAGES[key];
+            if (typeof formatServerValues === 'function') {
+                return formatServerValues(key, english, {});
+            }
+            if (translate) {
+                return translate(key, english);
+            }
+            return english;
+        }
+
+        const SCRIPT_LLM_ERROR_LINE_RE = /^\s*(?:\[\d+\]\s+)?(?:Error:|\[ERROR\]|[A-Za-z_]\w*Error:|pass \d+ \([^)\r\n]+\) failed on chunk \d+\/\d+:|\(error\.llm\.[a-z_]+\)\s*$)/;
+
+        function formatTaskLogLine(line) {
+            if (typeof line !== 'string' || !line.includes('(error.llm.')
+                || !SCRIPT_LLM_ERROR_LINE_RE.test(line)) {
+                return line;
+            }
+            return line.replace(/\(error\.llm\.[a-z_]+\)/g, match => {
+                const key = match.slice(1, -1);
+                // The worker log omits the server's supported level list, so reuse
+                // the translated no-placeholder effort refusal instead of a raw key.
+                if (key === SCRIPT_LLM_EFFORT_LEVELS_KEY) {
+                    const fallback = formatScriptLlmError('error.llm.effort_unsupported');
+                    return fallback ? `(${fallback})` : match;
+                }
+                const message = formatScriptLlmError(key);
+                return message ? `(${message})` : match;
+            });
         }
 
         // --- Setup Tab ---
@@ -2072,6 +2159,9 @@
             if (status) { status.textContent = t('setup.config.saving-status', 'Saving configuration…'); }
             try {
                 await API.post('/api/config', payload);
+                if (payload && payload.tts && typeof payload.tts.mode === 'string') {
+                    window.setTtsSavedMode?.(payload.tts.mode);
+                }
                 if (status) { status.textContent = t('setup.config.saved', 'Configuration saved.'); }
                 try {
                     // The mode and edit counts belong to the submitted form.
@@ -2809,6 +2899,7 @@
                 if (config.tts.design_text_max_chars != null) {
                     document.getElementById('design-text-max-chars').value = config.tts.design_text_max_chars;
                 }
+                window.setTtsSavedMode?.(config.tts.mode || 'local');
                 toggleTTSMode();
 
                 // Load custom prompts if they exist and are non-empty
@@ -3635,7 +3726,7 @@
                 details = `<div>${escapeHtml(t('script.preflight.planned-calls', 'Predicted full-book calls: Step 1 {step1}, Step 2 {step2}, Step 3 {step3}. Retries can add calls.', {step1: plan[1] ?? 0, step2: plan[2] ?? 0, step3: plan[3] ?? 0}))}</div>`;
                 details += (summary.samples || []).map(sample => {
                     const codes = Object.entries(sample.failure_codes || {}).map(([code, count]) => `${code}: ${count}`).join(', ');
-                    return `<div>${escapeHtml(t('script.preflight.sample-row', '{label} sample, source chunk {chunk}: {status}', {label: sample.label, chunk: sample.chunk_index + 1, status: sample.status}))}${codes ? ` — ${escapeHtml(codes)}` : ''}${sample.error ? ` — ${escapeHtml(sample.error)}` : ''}</div>`;
+                    return `<div>${escapeHtml(t('script.preflight.sample-row', '{label} sample, source chunk {chunk}: {status}', {label: sample.label, chunk: sample.chunk_index + 1, status: sample.status}))}${codes ? ` — ${escapeHtml(codes)}` : ''}${sample.error ? ` — ${escapeHtml(formatTaskLogLine(sample.error))}` : ''}</div>`;
                 }).join('');
             }
             panel.innerHTML = `<strong>${escapeHtml(t('script.preflight.heading', 'Book test: {status}', {status: result.status}))}</strong> · ${escapeHtml(result.source_filename || '')}${stale}${details}${result.error ? `<div class="text-danger">${escapeHtml(result.error)}</div>` : ''}<div class="text-muted">${escapeHtml(t('script.preflight.guidance', 'Samples use the configured model and prompts. Passing samples does not establish full-book accuracy. Adjust settings or start generation when ready.'))}</div>`;
@@ -3771,15 +3862,48 @@
                 const replacement = window.getScriptAdmissionByToken?.(runToken);
                 if (replacement) { replacement.restartPredecessor = predecessor; }
             }
+            let selectionUnverified = false;
             try {
-                const result = await API.post('/api/generate_script', {
+                const options = {
                     strip_front_matter: _isStripFrontMatterChecked(),
                     ...(_isLiteralSourcePreservingChecked() ? {literal_source_preserving: true} : {}),
                     first_person_narrator:
                         document.getElementById('script-first-person-narrator').value.trim() || null,
                     start_over: startOver,
                     ...(expectedRestartClaimId ? {expected_restart_claim_id: expectedRestartClaimId} : {}),
-                });
+                };
+                let result;
+                try {
+                    result = await API.post('/api/generate_script', options);
+                } catch (error) {
+                    const proof = error?.data?.discard_confirmation;
+                    const isCurrent = () => isCurrentScriptRecoveryRun(runToken)
+                        && scriptRecoverySelectionMatches(submittedSelection)
+                        && confirmedEpoch === window._bookSelectionEpoch
+                        && !document.getElementById('script-batch-mode').checked;
+                    if (startOver || error?.status !== 409
+                        || error.messageKey !== 'safety.generation.recovery_evidence_refusal'
+                        || !/^[0-9a-f]{64}$/.test(proof?.checkpoint_token)
+                        || !/^[0-9a-f]{64}$/.test(proof?.book_token)
+                        || !isCurrent()) { throw error; }
+                    if (!submittedSelection.book
+                        || submittedSelection.selection?.token !== proof.book_token
+                        || (submittedSelection.selection.filename
+                            && submittedSelection.selection.filename !== submittedSelection.book)) {
+                        selectionUnverified = true;
+                        throw error;
+                    }
+                    const actionLabel = t('safety.script.run.start-over', 'Start over');
+                    const discard = await showConfirm(describeApiError(error), {
+                        title: `${actionLabel}: ${submittedSelection.book}`, actionLabel, danger: true,
+                    });
+                    if (!discard || !isCurrent()) { throw error; }
+                    result = await API.post('/api/generate_script', {
+                        ...options, start_over: true,
+                        legacy_checkpoint_token: proof.checkpoint_token,
+                        legacy_book_token: proof.book_token,
+                    });
+                }
                 const record = window.getScriptAdmissionByToken?.(runToken);
                 const restartClaimId = record?.restartClaimId;
                 const stop = record?.restartStop;
@@ -3809,7 +3933,10 @@
                 if (scriptRecoverySelectionMatches(submittedSelection)) {
                     const restart = e?.messageKey && getStartOverRefusalKind(e.messageKey);
                     if (restart) {
-                        statusEl.innerHTML = `<span class="text-danger" style="white-space: pre-line"><i class="fas fa-times me-1"></i>${escapeHtml(describeApiError(e))}</span>`;
+                        const message = selectionUnverified
+                            ? `${describeApiError(e)} ${t('script.start.reselect-recovery', 'Reselect the book file before clicking Generate Annotated Script again.')}`
+                            : describeApiError(e);
+                        statusEl.innerHTML = `<span class="text-danger" style="white-space: pre-line"><i class="fas fa-times me-1"></i>${escapeHtml(message)}</span>`;
                     } else if (detail.includes('No input file')) {
                         statusEl.innerHTML = `<span class="text-danger"><i class="fas fa-exclamation-triangle me-1"></i>${escapeHtml(t('script.upload.no-file', 'No file loaded. Please select a text file first.'))}</span>`;
                     } else {
@@ -3910,9 +4037,13 @@
             onSuccess,
             errorMessage = (e) => getActionErrorMessage(t('core.cancel.not-confirmed', 'Cancellation was not confirmed'), e, t('core.cancel.recovery', 'Check the current task state before cancelling again; work may still be running.')),
             toastType = 'warning',
+            timeoutMs = null,
+            timeoutMessage = null,
         } = {}) {
             try {
-                const result = await API.post(url, {});
+                const result = timeoutMs !== null
+                    ? await API.post(url, {}, {timeoutMs, ...(timeoutMessage ? {timeoutMessage} : {})})
+                    : await API.post(url, {});
                 if (onSuccess) { onSuccess(result); }
                 return true;
             } catch (e) {
@@ -3936,11 +4067,14 @@
             const button = document.getElementById(buttonId);
             const hint = document.getElementById('script-cancellation-status');
             const operation = { button, hint, pending: true };
+            const unconfirmedMessage = t('safety.script.cancel_unconfirmed', 'Cancellation of {task} was not confirmed. Check the task activity before trying again; work may still be running.', {task: label});
             scriptCancellationRequests.set(taskName, operation);
             button.disabled = true;
             hint.hidden = false;
             hint.textContent = t('script.cancel.requesting', 'Requesting cancellation of {task}…', {task: label});
             const accepted = await cancelTask(url, {
+                timeoutMs: 10000,
+                timeoutMessage: unconfirmedMessage,
                 onSuccess: (result) => {
                     if (scriptCancellationRequests.get(taskName) !== operation) { return; }
                     _resetPauseBtn(pauseId);
@@ -3952,7 +4086,8 @@
             if (!accepted && scriptCancellationRequests.get(taskName) === operation) {
                 operation.pending = false;
                 button.disabled = false;
-                hint.textContent = t('safety.script.cancel_unconfirmed', 'Cancellation of {task} was not confirmed. Check the task activity before trying again; work may still be running.', {task: label});
+                hint.textContent = unconfirmedMessage;
+                window.updateEtaStatus?.();
             }
             return accepted;
         }
@@ -4572,16 +4707,46 @@
             }
             window._scriptRecoveryDetail = detail;
             const last = detail.last_error || {};
-            const attemptRows = (detail.attempts || []).map(a => `
+            const lastCause = formatScriptLlmError(last.message_key, last.message_values);
+            const lastErrorText = lastCause || last.error;
+            const formatFailureCodes = (record, category) => {
+                const codes = Array.isArray(record.failure_codes) ? record.failure_codes : [];
+                const labels = codes.map(code => {
+                    const rules = record.quote_rules && Object.hasOwn(record.quote_rules, code)
+                        ? record.quote_rules[code] : null;
+                    return Array.isArray(rules) && rules.length ? `${code} (${rules.join(', ')})` : code;
+                });
+                if (category && !codes.includes(category)) {
+                    labels.unshift(category);
+                }
+                return labels.join(', ');
+            };
+            const stopMessage = (() => {
+                switch (detail.stop_reason) {
+                    case 'deterministic_repeat': return t('script.recovery.stop-repeat', 'At temperature zero, another retry would repeat the same request.');
+                    case 'retries_exhausted': return t('script.recovery.stop-retries', 'The retry limit was reached.');
+                    case 'split_exhausted': return t('script.recovery.stop-split', 'The chunk could not be split further.');
+                    case 'token_budget_exhausted': return t('script.recovery.stop-tokens', 'The reply reached the token limit.');
+                    case 'reasoning_overflow': return t('script.recovery.stop-reasoning', 'The model ran out of tokens while reasoning.');
+                    case 'source_cut': return t('script.recovery.stop-cut', 'A chunk boundary needs review.');
+                    case 'recombination_rejected': return t('script.recovery.stop-join', 'The combined parts failed validation.');
+                    case 'api_error': return t('script.recovery.stop-api', 'The model request failed.');
+                    default: return '';
+                }
+            })();
+            const attemptRows = (detail.attempts || []).map(a => {
+                const attemptError = formatScriptLlmError(a.message_key, a.message_values) || a.error || '';
+                return `
                 <tr>
                     <td>${escapeHtml(String(a.attempt ?? ''))}</td>
                     <td>${escapeHtml(a.outcome || '')}</td>
                     <td>${a.http_status != null ? escapeHtml(String(a.http_status)) : '—'}</td>
-                    <td>${escapeHtml(a.error_category || (a.failure_codes || []).join(', ') || '')}</td>
+                    <td>${escapeHtml(a.error_category || formatFailureCodes(a))}</td>
                     <td>${a.finish_reason ? escapeHtml(a.finish_reason) : ''}${a.completion_tokens != null ? ' · ' + escapeHtml(t('script.recovery.tokens-unit', '{count} tok', {count: a.completion_tokens})) : ''}</td>
                     <td>${a.next_retry_seconds != null ? escapeHtml(t('script.recovery.seconds-unit', '{count} s', {count: a.next_retry_seconds})) : '—'}</td>
-                    <td class="text-truncate" style="max-width: 24em;" title="${escapeHtml(a.error || '')}">${escapeHtml(a.error || '')}</td>
-                </tr>`).join('');
+                    <td class="text-truncate" style="max-width: 24em;" title="${escapeHtml(attemptError)}">${escapeHtml(attemptError)}</td>
+                </tr>`;
+            }).join('');
             const profile = detail.retry_profile || {};
             const isAttribute = detail.failed_pass === 'attribute';
             const where = isAttribute
@@ -4596,11 +4761,13 @@
                 <div class="card-header"><strong>${t('script.recovery.title', 'Script generation needs your help')}</strong></div>
                 <div class="card-body">
                     <p>${t('script.recovery.intro', 'Generation stopped because the model did not return a usable result. Review this section, then retry, use Copy prompt with another model, paste a result for validation, or use the fallback action below.')}</p>
+                    ${lastCause ? `<p class="mb-2" data-recovery-cause>${escapeHtml(lastCause)}</p>` : ''}
                     <details class="mb-3">
                         <summary>${t('script.recovery.technical', 'Technical details')}</summary>
                     <strong><i class="fas fa-triangle-exclamation me-1"></i>${escapeHtml(t('script.recovery.stopped-at', 'Generation stopped at {pass} · {where}', {pass: detail.failed_pass || t('script.recovery.pass-segment', 'segment'), where}))}</strong>
                     <span class="small text-muted">${escapeHtml(t('script.recovery.profile-line', '{done} chunks accepted · retries {limit}, backoff {seconds}s ×{multiplier} ±{jitter}%, on exhaustion: {mode}', {done: String(detail.chunks_done), limit: String(profile.api_retry_limit ?? t('script.recovery.default', 'default')), seconds: String(profile.retry_initial_delay_seconds), multiplier: String(profile.retry_multiplier), jitter: Math.round((profile.retry_jitter || 0) * 100), mode: profile.on_api_exhaustion || 'fail'}))}</span>
-                    <div class="small mb-2">${escapeHtml(t('script.recovery.last-error', 'Last error: {category}', {category: last.category || (detail.failure_codes || []).join(', ') || detail.reason || t('script.recovery.unknown', 'unknown')}))}${last.http_status != null ? ' ' + escapeHtml(t('script.recovery.http', '(HTTP {status})', {status: String(last.http_status)})) : ''}${last.error ? ` — ${escapeHtml(last.error)}` : ''}${isAttribute && detail.roster ? `<br>${escapeHtml(t('script.recovery.roster', 'Roster: {names}', {names: detail.roster.join(', ')}))}` : ''}</div>
+                    <div class="small mb-2">${escapeHtml(t('script.recovery.last-error', 'Last error: {category}', {category: lastCause || formatFailureCodes(detail, last.category) || detail.reason || t('script.recovery.unknown', 'unknown')}))}${last.http_status != null ? ' ' + escapeHtml(t('script.recovery.http', '(HTTP {status})', {status: String(last.http_status)})) : ''}${!lastCause && lastErrorText ? ` — ${escapeHtml(lastErrorText)}` : ''}${isAttribute && detail.roster ? `<br>${escapeHtml(t('script.recovery.roster', 'Roster: {names}', {names: detail.roster.join(', ')}))}` : ''}</div>
+                    ${stopMessage ? `<div class="small mb-2">${escapeHtml(stopMessage)}</div>` : ''}
                     <div class="table-responsive mb-2">
                         <table class="table table-sm small mb-0">
                             <thead><tr><th>#</th><th>${t('script.recovery.col-outcome', 'Outcome')}</th><th>${t('script.recovery.col-http', 'HTTP')}</th><th>${t('script.recovery.col-category', 'Category / codes')}</th><th>${t('script.recovery.col-finish', 'Finish')}</th><th>${t('script.recovery.col-retry', 'Next retry')}</th><th>${t('script.recovery.col-error', 'Error')}</th></tr></thead>
@@ -6081,7 +6248,7 @@
             try {
                 // Only the unkeyed "Cast already exists" 409 means the cast is
                 // there. A keyed 409 (a busy library) must stop the run.
-                try { await API.post('/api/voice_library/casts', { name: cast }); } catch (e) { if (e.status !== 409 || e.messageKey) { throw e; } }
+                try { await API.post('/api/voice_library/casts', { name: cast, exist_ok: true }); } catch (e) { if (e.status !== 409 || e.messageKey) { throw e; } }
                 const res = await API.post('/api/voice_library/save', { cast, characters: have, cast_specific: [] });
                 showToast(t('voice.library.saved', 'Saved {count} current voices to the library as "{cast}".', {count: have.length, cast}), 'success');
                 if (typeof loadCastLibrary === 'function') { try { await loadCastLibrary(); } catch (e) { /* display only */ } }
@@ -6144,7 +6311,7 @@
             const previous = field.dataset.bookToken === token && field.dataset.speaker === speaker ? field.value : '';
             field.innerHTML = (states.length ? `<option value="" disabled>${escapeHtml(t('voices.recovery.choose-state', 'Choose base or state persona'))}</option>` : '')
                 + `<option value="__base__" data-i18n="voices.recovery.base" data-i18n-source="Base character persona">${escapeHtml(t('voices.recovery.base', 'Base character persona'))}</option>`
-                + states.map(state => `<option value="${escapeHtml(state.version_id)}">${escapeHtml(`${state.gender} · ${state.age_group.replaceAll('_', ' ')} · state ${state.state_number}`)}</option>`).join('');
+                + states.map(state => `<option value="${escapeHtml(state.version_id)}">${escapeHtml(t('voices.recovery.state-option', '{gender} · {age} · state {number}', {gender: state.gender, age: state.age_group.replaceAll('_', ' '), number: state.state_number}))}</option>`).join('');
             field.value = states.length ? (previous === '__base__' || states.some(state => state.version_id === previous) ? previous : '') : '__base__';
             field.dataset.bookToken = token;
             field.dataset.speaker = speaker;
@@ -6739,6 +6906,11 @@
         function createVoiceCard(voice, index, bookId = window._voiceRosterBookToken || '') {
             const roster = ensureVoiceRosterCache();
             const config = voice.config || {};
+            // Saved changes outlive the detected states when the script changes, and
+            // this panel is the only place to clear them (#3413).
+            const states = voice.traits?.states || [];
+            const savedChanges = Array.isArray(config.version_timeline) ? config.version_timeline : [];
+            const changeCount = states.length > 1 ? states.length - 1 : savedChanges.length;
             const label = voice.display_name || voice.name;
             const voiceType = config.type || 'custom';
             const reference = getLibraryVoiceReference(config.ref_audio);
@@ -6781,7 +6953,7 @@
                                     <button class="btn btn-outline-secondary" type="button" aria-label="${escapeHtml(t('voice.card.add-version-aria', 'Add voice version for {name}', {name: label}))}" onclick="addVoiceVersion(this)">${uiMessageMarkup('voice.card.add-version', 'Version')}</button>
                                 </div>
                                 <div class="form-text" ${voice.version_id ? 'hidden' : ''}>${uiMessageMarkup('voice.card.version-help', 'Selecting a saved version replaces the current voice settings. Save the current settings as a version first if you want to return to them later.')}</div>
-                                ${((voice.traits && voice.traits.states) || []).length > 1 ? `<div class="voice-states mt-1"><button class="btn btn-sm btn-outline-primary" type="button" aria-label="${escapeHtml(t('voice.card.voice-changes-aria', 'Load voice changes for {name}', {name: label}))}" onclick="openVoiceStates(this)"><i class="fas fa-user-clock me-1"></i>${escapeHtml(voice.traits.states.length === 2 ? t('voice.card.voice-changes.one', 'Voice changes ({count} change)', {count: 1}) : t('voice.card.voice-changes.many', 'Voice changes ({count} changes)', {count: voice.traits.states.length - 1}))}</button><div class="form-text">${uiMessageMarkup('voice.card.voice-changes-help', 'Review which voice is used before and after each change.')}</div><div class="voice-state-rows"></div></div>` : ''}
+                                ${changeCount ? `<div class="voice-states mt-1"><button class="btn btn-sm btn-outline-primary" type="button" aria-label="${escapeHtml(t('voice.card.voice-changes-aria', 'Load voice changes for {name}', {name: label}))}" onclick="openVoiceStates(this)"><i class="fas fa-user-clock me-1"></i>${escapeHtml(changeCount === 1 ? t('voice.card.voice-changes.one', 'Voice changes ({count} change)', {count: 1}) : t('voice.card.voice-changes.many', 'Voice changes ({count} changes)', {count: changeCount}))}</button><div class="form-text">${uiMessageMarkup('voice.card.voice-changes-help', 'Review which voice is used before and after each change.')}</div><div class="voice-state-rows"></div></div>` : ''}
                                 <button class="btn btn-sm btn-outline-secondary mt-1" type="button" aria-label="${escapeHtml(t('voice.card.more-candidates-aria', 'Generate more voice candidates for {name}', {name: label}))}" onclick="suggestMoreVoices(this)"><i class="fas fa-wand-magic-sparkles me-1"></i>${uiMessageMarkup('voice.card.more-candidates', 'Generate more candidates')}</button>
                                 <div class="saved-voice-candidates">${getVoiceCandidateMarkup(config.candidates, config.active_candidate)}</div>
                                 ${voice.version_id ? `<label class="form-label small mt-1">${uiMessageMarkup('voice.card.state-seed', 'State seed')}<input class="form-control form-control-sm voice-seed" type="number" min="-1" max="4294967295" aria-label="${escapeHtml(t('voice.card.seed-aria', 'Seed for {name}', {name: label}))}" value="${escapeHtml(String(config.seed ?? '-1'))}"></label>` : ''}
@@ -6869,7 +7041,7 @@
 
                                 <!-- Clone Options -->
                                 <div class="clone-opts" style="display: ${voiceType === 'clone' ? 'block' : 'none'}">
-                                    <div class="form-text">${uiMessageMarkup('voice.card.clone-delivery-note', 'Clone voices ignore per-line delivery instructions.')}</div>
+                                    ${(typeof getTtsExternalCloneDeliveryMode === 'function' && getTtsExternalCloneDeliveryMode() === 'supported') ? '' : `<div class="form-text clone-delivery-note">${typeof getCloneDeliveryNoteMarkup === 'function' ? getCloneDeliveryNoteMarkup() : uiMessageMarkup('voice.card.clone-delivery-note', 'Clone voices ignore per-line delivery instructions.')}</div>`}
                                     <div class="row g-2 mb-2 align-items-center">
                                         <div class="col">
                                             <select class="form-select designed-voice-select" aria-label="${escapeHtml(t('voice.card.clone-reference-aria', 'Reference voice for {name}', {name: label}))}" onchange="onDesignedVoiceSelect(this)">
@@ -6969,7 +7141,7 @@
 
         function getSavedAdapterOption(adapterId, models) {
             if (!adapterId || models.some(model => model.id === adapterId)) { return ''; }
-            return `<option value="${escapeHtml(adapterId)}" selected>${escapeHtml(adapterId)} (saved, not in the current list)</option>`;
+            return `<option value="${escapeHtml(adapterId)}" selected>${escapeHtml(t('voice.card.adapter-saved-missing', '{name} (saved, not in the current list)', {name: adapterId}))}</option>`;
         }
 
         function showVoiceTypeOptions(radio) {
@@ -7123,6 +7295,8 @@
         let _voiceResourcesRefreshedAt = -Infinity;
         let _voiceCardsRevision = null;
         let _voiceCardsBookToken = null;
+        let _voiceSeedRepairBannerRevision = null;
+        let _voiceSeedRepairBannerBookToken = null;
 
         let _voiceSeedRepairPending = false;
 
@@ -7130,21 +7304,65 @@
             const changes = snapshot?.seed_changes || [];
             if (!changes.length) { return ''; }
             const rows = changes.map(change => `<li class="voice-seed-proposal" data-name="${escapeHtml(change.name)}" data-seed="${escapeHtml(change.seed)}">${uiMessageMarkup('voice.seed.proposal', '{name}: proposed seed {seed}', {name: change.name, seed: change.seed})}</li>`).join('');
-            return `<div class="alert alert-warning"><strong>${t('safety.voice.seed_title', '{count} unseeded voice settings', {count: changes.length})}</strong>
+            return `<div class="alert alert-warning" data-voice-seed-repair="1"><strong>${t('safety.voice.seed_title', '{count} unseeded voice settings', {count: changes.length})}</strong>
                 <ul>${rows}</ul><p>${t('safety.voice.seed_body', 'An original-file backup will be saved. Existing rendered audio is kept. Regenerated audio may sound different. Individual and fast-batch rendering use saved character seeds; a nonnegative batch seed overrides them.')}</p>
                 <button type="button" class="btn btn-sm btn-outline-warning" onclick="applyStableVoiceSeeds()" ${_voiceSeedRepairPending ? 'disabled' : ''}>${uiMessageMarkup('voice.seed_apply', 'Apply stable seeds to unseeded entries only')}</button></div>`;
+        }
+
+        function renderVoiceSeedRepairBanner(snapshot) {
+            const container = document.getElementById('voices-list');
+            if (!container || typeof container.querySelector !== 'function') { return false; }
+            const existing = container.querySelector('[data-voice-seed-repair="1"]');
+            const markup = getVoiceSeedRepairMarkup(snapshot);
+            if (existing) {
+                if (markup) {
+                    existing.outerHTML = markup;
+                } else {
+                    existing.remove();
+                }
+            } else if (markup && typeof container.insertAdjacentHTML === 'function') {
+                container.insertAdjacentHTML('beforeend', markup);
+            } else if (markup) {
+                return false;
+            }
+            return true;
+        }
+
+        function syncVoiceSaveSeedRepair(prevRevision, bookToken, result) {
+            const hasSeedChanges = Array.isArray(result.seed_changes);
+            _voiceSaveSnapshot = {
+                ..._voiceSaveSnapshot,
+                revision: result.revision,
+                ...(hasSeedChanges ? { seed_changes: result.seed_changes } : {}),
+            };
+            if (_voiceCardsBookToken === bookToken
+                    && (_voiceCardsRevision === prevRevision
+                        || (_voiceSeedRepairBannerBookToken === bookToken && _voiceSeedRepairBannerRevision === prevRevision))
+                    && (hasSeedChanges || result.revision === prevRevision)) {
+                const bannerUpdated = !hasSeedChanges || renderVoiceSeedRepairBanner(_voiceSaveSnapshot);
+                if (bannerUpdated) {
+                    _voiceSeedRepairBannerRevision = result.revision;
+                    _voiceSeedRepairBannerBookToken = bookToken;
+                }
+            }
         }
 
         window.applyStableVoiceSeeds = async function applyStableVoiceSeeds() {
             if (_voiceSeedRepairPending) { return; }
             _voiceSeedRepairPending = true;
             try {
+                const shownSeedChanges = JSON.stringify(_voiceSaveSnapshot?.seed_changes || []);
                 await flushVoiceSaves();
+                if (window._narratorStrategySave) { await window._narratorStrategySave; }
                 const snapshot = _voiceSaveSnapshot;
                 const changes = snapshot.seed_changes || [];
                 if (!changes.length) { return; }
-                if (voiceSaveQueue.isDirty() || snapshot.revision !== _voiceCardsRevision
-                        || snapshot.book_token !== _voiceCardsBookToken) {
+                const displayedSeedRevision = (_voiceSeedRepairBannerBookToken === snapshot.book_token
+                        && _voiceSeedRepairBannerRevision)
+                    ? _voiceSeedRepairBannerRevision : _voiceCardsRevision;
+                if (voiceSaveQueue.isDirty() || snapshot.revision !== displayedSeedRevision
+                        || snapshot.book_token !== _voiceCardsBookToken
+                        || JSON.stringify(changes) !== shownSeedChanges) {
                     throw new Error(t('safety.voice.seed_changed', 'Voice settings changed; reload voices to review the new seed suggestions.'));
                 }
                 const result = await API.post('/api/voice_config/seed_unseeded', {
@@ -7170,6 +7388,13 @@
                 showActionError(t('voice.seed_failed', 'Stable seed repair failed'), e, t('safety.voice.seed_failed_recovery', 'Reload Voices and review the current seed suggestions before applying again; the book or voice settings may have changed.'));
             } finally {
                 _voiceSeedRepairPending = false;
+                if (_voiceSaveSnapshot && _voiceSaveSnapshot.book_token === _voiceCardsBookToken) {
+                    const container = document.getElementById('voices-list');
+                    if (container && typeof container.querySelector === 'function'
+                            && container.querySelector('[data-voice-seed-repair="1"]')) {
+                        renderVoiceSeedRepairBanner(_voiceSaveSnapshot);
+                    }
+                }
             }
         };
 
@@ -7498,6 +7723,8 @@
                 window.applyTtsCapabilityGuidance?.();
                 _voiceCardsRevision = ownRevision;
                 _voiceCardsBookToken = ownBookToken;
+                _voiceSeedRepairBannerRevision = null;
+                _voiceSeedRepairBannerBookToken = null;
                 if (typeof renderPersonaRecoveryTargets === 'function') { renderPersonaRecoveryTargets(); }
                 renderReadyCount();
                 onToggleHideReady();
@@ -7613,7 +7840,8 @@
                 // place would make returned rows' snapshot binding
                 // point at this NEW revision, defeating the
                 // loader's stale-row detection.
-                _voiceSaveSnapshot = { ..._voiceSaveSnapshot, revision: result.revision };
+                const prevRevision = _voiceSaveSnapshot.revision;
+                syncVoiceSaveSeedRepair(prevRevision, token, result);
                 window.refreshEditorForVoiceChange?.();
                 if (isLatest()) { showToast(t('voice.narrator.saved', 'Narrator strategy saved.'), 'success'); }
             })();
@@ -8783,7 +9011,10 @@
 
         function renderVoiceStateRows(data, speaker = t('voice.states.this-character', 'this character')) {
             const states = (data && data.states) || [];
-            if (!states.length) { return `<div class="small text-muted">${t('voice.states.none', 'No detected change in age or gender for this character.')}</div>`; }
+            const clear = `<button class="btn btn-sm btn-outline-secondary" type="button" aria-label="${escapeHtml(t('voice.states.clear-aria', 'Clear voice changes for {speaker}', {speaker}))}" onclick="clearVoiceStates(this)">${t('voice.states.clear', 'Clear')}</button>`;
+            if (!states.length) {
+                return `<div class="small text-muted">${t('voice.states.none', 'No detected change in age or gender for this character.')}</div>${data?.applied?.length ? `<div class="mt-1">${clear}</div>` : ''}`;
+            }
             const option = (value, label, selected) => `<option value="${escapeHtml(value)}" ${value === selected ? 'selected' : ''}>${escapeHtml(label)}</option>`;
             const rows = states.map((state, index) => {
                 const sources = state.sources || {};
@@ -8810,7 +9041,7 @@
                     + `<select class="form-select form-select-sm voice-state-source" onchange="this.dataset.changed = 'true'" aria-label="${escapeHtml(t('voice.states.voice-aria', 'Voice for {speaker}, {gender}, {age}, {where}', {speaker, gender: state.gender, age: state.age_group.replace(/_/g, ' '), where}))}"${mapped ? '' : ' disabled'}>${options}</select>${generate}</div>`;
             }).join('');
             const revealHelp = `<div class="small mt-2">${t('voice.states.reveal-help', 'Narrative age and gender labels are evidence, not instructions to change the voice. For one consistent voice, set the character’s base voice and choose Main voice for every segment.')} <button class="btn btn-sm btn-outline-secondary" type="button" aria-label="${escapeHtml(t('voice.states.choose-main-aria', 'Choose Main voice throughout for {speaker}', {speaker}))}" onclick="chooseMainVoiceStates(this)">${t('voice.states.choose-main', 'Choose Main voice throughout')}</button> ${t('voice.states.review-then-apply', 'Review, then Apply.')}</div>`;
-            return rows + revealHelp + `<div class="mt-1"><button class="btn btn-sm btn-primary" type="button" aria-label="${escapeHtml(t('voice.states.apply-aria', 'Apply voice changes for {speaker}', {speaker}))}" onclick="applyVoiceStates(this)">${t('voice.states.apply', 'Apply')}</button> <button class="btn btn-sm btn-outline-secondary" type="button" aria-label="${escapeHtml(t('voice.states.clear-aria', 'Clear voice changes for {speaker}', {speaker}))}" onclick="clearVoiceStates(this)">${t('voice.states.clear', 'Clear')}</button></div>`;
+            return rows + revealHelp + `<div class="mt-1"><button class="btn btn-sm btn-primary" type="button" aria-label="${escapeHtml(t('voice.states.apply-aria', 'Apply voice changes for {speaker}', {speaker}))}" onclick="applyVoiceStates(this)">${t('voice.states.apply', 'Apply')}</button> ${clear}</div>`;
         }
 
         function chooseMainVoiceStates(button) {
@@ -9168,7 +9399,7 @@
                 // re-send the pre-ACK value (including drafts captured
                 // while the strategy POST was in flight) and silently
                 // revert the acknowledged strategy.
-                for (const key of ['type', 'voice', 'character_style', 'default_style', 'seed', 'ref_audio', 'ref_text', 'adapter_id', 'adapter_path', 'description', 'members', 'alias_of', 'ready', 'narrator_strategy']) {
+                for (const key of [...getVoiceFormKeys('design'), 'alias_of', 'ready', 'narrator_strategy']) {
                     delete preserved[key];
                 }
                 config[name] = { ...preserved, ...config[name], seed: String(card.querySelector('.voice-seed')?.value ?? metadata.seed ?? config[name].seed).trim() || "-1" };
@@ -9187,6 +9418,19 @@
                   if ((isLoRA(oldType) || isLoRA(newType)) && (oldType !== newType || (metadata.adapter_id || '') !== (config[name].adapter_id || ''))) {
                       delete config[name].adapter_generation_sha256;
                   } }
+                // A voice that nobody edited stays as it is saved. The page writes some values in another
+                // form (seed 7 as "7", no style as ""), and that alone would reset the finished audio
+                // (#3674). After an edit the page's values count until the next redraw, because an edit
+                // that was saved and then undone has to be saved again.
+                if (!card.dataset.voiceEdited && isSavedVoiceShown(metadata, config[name])) {
+                    for (const key of getVoiceFormKeys(type)) {
+                        delete config[name][key];
+                        // A save replaces a whole state version, so that one carries its saved values.
+                        if (card.dataset.version) { config[name][key] = metadata[key]; }
+                    }
+                } else {
+                    card.dataset.voiceEdited = '1';
+                }
             });
             const merged = Object.create(null);
             cards.forEach(card => {
@@ -9197,7 +9441,7 @@
                 if (!card.dataset.version) { return; }
                 const name = card.dataset.voice;
                 const fields = config[getVoiceCardKey(card)];
-                fields.description = getVoiceCardDescription(card);
+                fields.description ??= getVoiceCardDescription(card);
                 delete fields.alias_of;
                 const metadata = getVoiceCardMetadata(card);
                 // Pending cards must not become generated voices merely by rendering.
@@ -9207,6 +9451,28 @@
                 merged[name].versions = {...(merged[name].versions || {}), [card.dataset.version]: fields};
             });
             return merged;
+        }
+
+        // The fields that make a card's voice. Only Voice Design speaks its description.
+        function getVoiceFormKeys(type) {
+            return ['type', 'voice', 'character_style', 'default_style', 'seed', 'ref_audio', 'ref_text',
+                'adapter_id', 'adapter_path', 'members', ...(type === 'design' ? ['description'] : [])];
+        }
+
+        // Does the card show the voice that is saved? The page shows no value as '' (no seed as -1), a
+        // number as text, two lines as one, a preset's old default_style as its style, and ensemble
+        // members in script order. A saved value that cannot be rendered or shown (an empty seed or
+        // adapter path, no preset name, a member who left the book) is not the one on the card.
+        function isSavedVoiceShown(saved, shown) {
+            const getText = value => String(value ?? '').replace(/[\r\n]/g, '');
+            const getMembers = value => JSON.stringify([...new Set(value)].sort());
+            const voice = {...saved, type: saved.type || 'custom'};
+            if (voice.type === 'custom') { voice.character_style ||= voice.default_style; }
+            return getVoiceFormKeys(shown.type).filter(key => key in shown).every(key => {
+                if (key === 'seed') { return String(voice.seed === undefined ? -1 : voice.seed) === shown.seed; }
+                if (key === 'members') { return Array.isArray(voice.members) && getMembers(voice.members) === getMembers(shown.members); }
+                return getText(voice[key]) === getText(shown[key]);
+            });
         }
 
         function onVoiceReadyChange(box) {
@@ -9372,7 +9638,8 @@
                 if (result.book_token !== draft.book_token || !/^[0-9a-f]{64}$/.test(result.revision)) {
                     throw new Error(t('safety.voice.save_unconfirmed', 'The voice save could not be confirmed. Your edits were retained.'));
                 }
-                _voiceSaveSnapshot = { ..._voiceSaveSnapshot, revision: result.revision };
+                const prevRevision = _voiceSaveSnapshot.revision;
+                syncVoiceSaveSeedRepair(prevRevision, draft.book_token, result);
                 window.refreshEditorForVoiceChange?.();
                 if (draft.recovered) { removeVoiceDraftRecord(draft.recovered); }
                 if (_voiceDraftRecord?.generation === draft.draft_generation) {
@@ -9712,14 +9979,33 @@
         function buildSpeakerSelect(chunk) {
             const roster = ensureVoiceRosterCache();
             const current = (chunk.speaker || '').trim();
-            const label = current && !roster.editorSet.has(current) ? `${current} (custom)` : current;
-            const option = `<option value="${escapeHtml(current)}" selected>${escapeHtml(label || '-- No speaker selected --')}</option>`;
+            const label = current && !roster.editorSet.has(current) ? t('core.editor.speaker-custom', '{name} (custom)', {name: current}) : current;
+            const option = `<option value="${escapeHtml(current)}" selected>${escapeHtml(label || t('core.editor.no-speaker-selected', '-- No speaker selected --'))}</option>`;
             return `<label class="visually-hidden" for="chunk-speaker-${chunk.id}">${escapeHtml(t('core.editor.speaker-line', 'Speaker for line {line}', {line: chunk.id + 1}))}</label><select id="chunk-speaker-${chunk.id}" class="form-select form-select-sm" data-voice-roster="speaker" data-roster-book="${escapeHtml(roster.book)}" onchange="updateChunk(${chunk.id}, 'speaker', this.value)">${option}</select>${buildHtmlChoice(chunk)}`;
         }
 
         function buildHtmlChoice(chunk) {
+            if (chunk.html_choices?.length) {
+                return chunk.html_choices.map(choice => {
+                    const source = t('core.editor.html-source', 'Source entry {entry}', {entry: choice.source_index + 1});
+                    return `<div class="small chunk-html-choice"><strong>${escapeHtml(source)}</strong> ${escapeHtml(getHtmlReading(choice))}</div>`;
+                }).join('');
+            }
             const choice = chunk.html_choice;
             if (!choice) { return ''; }
+            const pick = getHtmlReading(choice);
+            const speaker = choice.role === 'system' ? 'SYSTEM' : choice.speaker || '';
+            const story = choice.role === 'system'
+                ? t('core.editor.html-system', 'Story text (System)')
+                : t('core.editor.html-speech', 'Story text (choose speaker)');
+            return `<div class="small chunk-html-choice">
+                <strong>${escapeHtml(t('core.editor.html-question', 'HTML or story text?'))}</strong> ${escapeHtml(pick)}
+                <button type="button" class="btn btn-sm btn-outline-secondary" data-speaker="NARRATOR" onclick="onHtmlChoice(this)">${escapeHtml(t('core.editor.html-narrate', 'HTML (Narrator)'))}</button>
+                <button type="button" class="btn btn-sm btn-outline-secondary" data-speaker="${escapeHtml(speaker)}" onclick="onHtmlChoice(this)">${escapeHtml(story)}</button>
+            </div>`;
+        }
+
+        function getHtmlReading(choice) {
             const isStory = choice.model === 'story';
             let pick;
             if (choice.origin === 'model') {
@@ -9735,15 +10021,7 @@
                 pick = isStory ? t('core.editor.html-saved-story', 'Saved as story text.')
                     : t('core.editor.html-saved-markup', 'Saved as HTML.');
             }
-            const speaker = choice.role === 'system' ? 'SYSTEM' : choice.speaker || '';
-            const story = choice.role === 'system'
-                ? t('core.editor.html-system', 'Story text (System)')
-                : t('core.editor.html-speech', 'Story text (choose speaker)');
-            return `<div class="small chunk-html-choice">
-                <strong>${escapeHtml(t('core.editor.html-question', 'HTML or story text?'))}</strong> ${escapeHtml(pick)}
-                <button type="button" class="btn btn-sm btn-outline-secondary" data-speaker="NARRATOR" onclick="onHtmlChoice(this)">${escapeHtml(t('core.editor.html-narrate', 'HTML (Narrator)'))}</button>
-                <button type="button" class="btn btn-sm btn-outline-secondary" data-speaker="${escapeHtml(speaker)}" onclick="onHtmlChoice(this)">${escapeHtml(story)}</button>
-            </div>`;
+            return pick;
         }
 
         function onHtmlChoice(button) {
@@ -9938,17 +10216,23 @@
         function renderChunkDeliveryNote(row, chunk) {
             const note = row.querySelector('.chunk-delivery-note');
             if (!note) { return; }
-            const show = chunk?.clone_ignores_delivery === true && row.dataset.uid === chunk.uid
+            const cloneMode = typeof getTtsExternalCloneDeliveryMode === 'function' ? getTtsExternalCloneDeliveryMode() : 'local';
+            const show = chunk?.clone_ignores_delivery === true && cloneMode !== 'supported' && row.dataset.uid === chunk.uid
                 && row.dataset.bookToken === chunkSnapshotBookToken
                 && row.querySelector('select').value === (chunk.speaker || '').trim();
+            if (row.dataset) { row.dataset.cloneIgnoresDelivery = chunk?.clone_ignores_delivery === true ? 'true' : 'false'; }
             if (show !== note.hasChildNodes()) {
-                note.innerHTML = show ? uiMessageMarkup('voice.card.clone-delivery-note', 'Clone voices ignore per-line delivery instructions.') : '';
+                const markup = typeof getCloneDeliveryNoteMarkup === 'function'
+                    ? getCloneDeliveryNoteMarkup()
+                    : uiMessageMarkup('voice.card.clone-delivery-note', 'Clone voices ignore per-line delivery instructions.');
+                note.innerHTML = show ? markup : '';
                 const field = row.querySelector('.chunk-instruct');
                 const descriptions = new Set((field.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean));
                 if (show) { descriptions.add(note.id); }
                 else { descriptions.delete(note.id); }
                 if (descriptions.size) { field.setAttribute('aria-describedby', [...descriptions].join(' ')); }
                 else { field.removeAttribute('aria-describedby'); }
+                field.disabled = show && cloneMode === 'unsupported';
             }
         }
 
@@ -10270,6 +10554,8 @@
                 chunkSnapshotRevision = null;
                 throw new Error(t('core.editor.snapshot-incomplete', 'Editor snapshot is incomplete.'));
             }
+            const sameBook = chunkSnapshotBook === refreshBook && tokenAtRead === snapshot.book_token;
+            const hadGeneratingChunk = sameBook && cachedChunks.some(c => c.status === 'generating');
             const completed = chunks.filter(c => c.status === 'done').length;
             window.renderPendingCount?.(chunks);
             const total = chunks.length;
@@ -10286,7 +10572,6 @@
                 return chunks;
             }
 
-            const sameBook = chunkSnapshotBook === refreshBook && tokenAtRead === snapshot.book_token;
             const playing = sameBook && !forceFullRedraw && (isPlayingSequence || isAudioPlaying());
             const mounted = Array.from(tbody.children);
             const sameRows = !forceFullRedraw &&
@@ -10373,6 +10658,14 @@
                         const statusColor = chunk.status === 'done' ? 'success' :
                                           chunk.status === 'generating' ? 'warning' :
                                           chunk.status === 'error' ? 'danger' : 'secondary';
+                        const cloneDeliveryMode = typeof getTtsExternalCloneDeliveryMode === 'function' ? getTtsExternalCloneDeliveryMode() : 'local';
+                        const cloneDeliveryInert = chunk.clone_ignores_delivery === true && cloneDeliveryMode !== 'supported';
+                        const cloneDeliveryExternalOff = cloneDeliveryInert && cloneDeliveryMode === 'unsupported';
+                        const cloneDeliveryNoteHtml = cloneDeliveryInert
+                            ? (typeof getCloneDeliveryNoteMarkup === 'function' ? getCloneDeliveryNoteMarkup() : uiMessageMarkup('voice.card.clone-delivery-note', 'Clone voices ignore per-line delivery instructions.'))
+                            : '';
+                        const cloneDeliveryAttrs = (cloneDeliveryInert ? ` aria-describedby="chunk-delivery-note-${chunk.id}"` : '')
+                            + (cloneDeliveryExternalOff ? ' disabled' : '');
 
                         const audioPlayer = chunk.audio_path ?
                             `<audio class="chunk-audio" data-id="${chunk.id}" controls src="${encodeURI(`/${chunk.audio_path}`)}?t=${encodeURIComponent(chunk.audio_revision || Date.now())}" style="width: 200px; height: 30px;" onplay="stopOthers(${chunk.id})"></audio>` :
@@ -10383,15 +10676,15 @@
                             `<button class="btn btn-sm ${chunk.status === 'error' ? 'btn-outline-danger' : 'btn-primary'}" onclick="generateChunk(${chunk.id})"><i class="fas fa-play"></i> ${chunk.status === 'error' ? uiMessageMarkup('core.editor.retry-line', 'Retry') : uiMessageMarkup('core.editor.generate-short', 'Gen')}</button>`;
 
                         return `
-                            <tr data-id="${chunk.id}" data-uid="${escapeHtml(chunk.uid)}" data-book-token="${escapeHtml(snapshot.book_token)}" data-render-state="${window.getChunkRowState?.(chunk) || 'pending'}" class="chunk-row">
+                            <tr data-id="${chunk.id}" data-uid="${escapeHtml(chunk.uid)}" data-book-token="${escapeHtml(snapshot.book_token)}" data-render-state="${window.getChunkRowState?.(chunk) || 'pending'}" data-clone-ignores-delivery="${chunk.clone_ignores_delivery === true ? 'true' : 'false'}" class="chunk-row">
                                 <td class="text-center align-middle" style="white-space:nowrap;">
                                     <button type="button" class="chunk-action-btn" onclick="selectEditorReviewLineById(${chunk.id})" title="${escapeHtml(t('core.editor.inspect-line', 'Inspect line {line}', {line: chunk.id + 1}))}" aria-label="${escapeHtml(t('core.editor.inspect-line', 'Inspect line {line}', {line: chunk.id + 1}))}"><i class="fas fa-magnifying-glass"></i></button><button class="chunk-action-btn chunk-toggle-btn" onclick="toggleChunkExpand(this)" title="${escapeHtml(t('core.editor.expand', 'Expand/collapse'))}"><i class="fas fa-chevron-down"></i></button><button class="chunk-action-btn" onclick="insertChunkAfter(${chunk.id})" title="${escapeHtml(t('core.editor.insert-line', 'Insert line below'))}"><i class="fas fa-plus"></i></button><button class="chunk-action-btn" onclick="deleteChunk(${chunk.id})" title="${escapeHtml(t('core.editor.delete-line', 'Delete line'))}"><i class="fas fa-trash" style="color:#dc3545;"></i></button><button class="chunk-action-btn" onclick="voiceChangesHere(${chunk.id})" title="${escapeHtml(t('core.editor.voice-change', 'Voice changes here: from this line on, this character sounds different (time skip, older)'))}"><i class="fas fa-user-clock"></i></button>${document.getElementById('reproducible-takes')?.checked === true ? `<button class="chunk-action-btn" onclick="differentTake(${chunk.id})" title="${escapeHtml(t('core.editor.different-take', 'Different take: render this line again with a new seed'))}"><i class="fas fa-dice"></i></button>` : ''}
                                 </td>
                                 <td>${buildSpeakerSelect(chunk)}</td>
                                 <td><label class="visually-hidden" for="chunk-text-${chunk.id}">${escapeHtml(t('core.editor.text-line', 'Text for line {line}', {line: chunk.id + 1}))}</label><textarea id="chunk-text-${chunk.id}" class="form-control form-control-sm chunk-text" rows="2" onchange="updateChunk(${chunk.id}, 'text', this.value)">${escapeHtml(chunk.text)}</textarea></td>
                                 <td>
-                                    <label class="visually-hidden" for="chunk-instruct-${chunk.id}">${escapeHtml(t('core.editor.delivery-line', 'Delivery instruction for line {line}', {line: chunk.id + 1}))}</label><textarea id="chunk-instruct-${chunk.id}" class="form-control form-control-sm chunk-instruct" rows="2"${chunk.clone_ignores_delivery === true ? ` aria-describedby="chunk-delivery-note-${chunk.id}"` : ''} onchange="updateChunk(${chunk.id}, 'instruct', this.value)" title="${escapeHtml(t('core.editor.delivery-title', 'Delivery instruction (3-8 words)'))}">${escapeHtml(chunk.instruct || '')}</textarea>
-                                    <small class="chunk-delivery-note text-muted" id="chunk-delivery-note-${chunk.id}">${chunk.clone_ignores_delivery === true ? uiMessageMarkup('voice.card.clone-delivery-note', 'Clone voices ignore per-line delivery instructions.') : ''}</small>
+                                    <label class="visually-hidden" for="chunk-instruct-${chunk.id}">${escapeHtml(t('core.editor.delivery-line', 'Delivery instruction for line {line}', {line: chunk.id + 1}))}</label><textarea id="chunk-instruct-${chunk.id}" class="form-control form-control-sm chunk-instruct" rows="2"${cloneDeliveryAttrs} onchange="updateChunk(${chunk.id}, 'instruct', this.value)" title="${escapeHtml(t('core.editor.delivery-title', 'Delivery instruction (3-8 words)'))}">${escapeHtml(chunk.instruct || '')}</textarea>
+                                    <small class="chunk-delivery-note text-muted" id="chunk-delivery-note-${chunk.id}">${cloneDeliveryNoteHtml}</small>
                                     <div class="chunk-pause-row d-none mt-1 align-items-center gap-1">
                                         <small class="text-muted text-nowrap">${escapeHtml(t('core.editor.pause-after', 'Pause after (ms):'))}</small>
                                         <label class="visually-hidden" for="chunk-pause-after-${chunk.id}">${escapeHtml(t('core.editor.pause-line', 'Pause after line {line} (milliseconds)', {line: chunk.id + 1}))}</label>
@@ -10458,7 +10751,7 @@
                                 if (saved.selector === 'select' && !Array.from(field.options).some(option => option.value === saved.value)) {
                                     const option = document.createElement('option');
                                     option.value = saved.value;
-                                    option.textContent = saved.value + ' (custom)';
+                                    option.textContent = t('core.editor.speaker-custom', '{name} (custom)', {name: saved.value});
                                     field.appendChild(option);
                                 }
                                 field.value = saved.value;
@@ -10503,12 +10796,26 @@
 
             window.renderEditorQualityInbox?.();
 
-            // If any chunk is generating, poll (without full redraw)
-            if (!isRenderingAll && chunks.some(c => c.status === 'generating')) {
+            // If any chunk is generating, poll (without full redraw). Once a
+            // single-chunk render finishes, reload the saved-server clone
+            // delivery state because the request may have observed a schema change.
+            const pendingDelivery = window._pendingSingleChunkDeliveryRefresh;
+            const pendingMatchesBook = !!(pendingDelivery
+                && pendingDelivery.book === refreshBook
+                && pendingDelivery.token === snapshot.book_token);
+            const hasGeneratingChunk = chunks.some(c => c.status === 'generating');
+            if (!isRenderingAll && hasGeneratingChunk) {
                 loadChunksTimer = setTimeout(() => loadChunks(false), 2000);
+            } else if (!isRenderingAll && (hadGeneratingChunk || pendingMatchesBook)) {
+                finishRenderDeliveryRefresh();
             }
 
             return chunks;
+        }
+
+        function finishRenderDeliveryRefresh() {
+            window._pendingSingleChunkDeliveryRefresh = null;
+            window.refreshTtsExternalCloneDeliveryState?.();
         }
 
         function cacheChunkSnapshot(chunks, book, snapshot) {
@@ -11357,6 +11664,7 @@
 
         window.generateChunk = async (id) => {
             try {
+                const book = currentBookFilename;
                 const context = captureChunkMutation(id);
                 // First, save any pending edits in this row
                 await saveRowEdits(id);
@@ -11395,6 +11703,7 @@
                 }
 
                 await API.post(`/api/chunks/${id}/generate?${context.query}`, {});
+                window._pendingSingleChunkDeliveryRefresh = {book, token: context.bookToken};
 
                 // Start polling with incremental updates (no full redraw)
                 setTimeout(() => loadChunks(false), 1000);
@@ -11523,6 +11832,7 @@
                         if (!isRenderingAll) { return; }
                         document.querySelectorAll('tr').forEach(r => r.classList.remove('table-info'));
                         cancelRender(true);
+                        finishRenderDeliveryRefresh();
 
                         if (batchBook !== currentBookFilename || batchToken !== chunkSnapshotBookToken) {
                             showToast(t('safety.core.editor.previous-book', 'Render finished for a previous book. Open that book to check its audio.'), 'warning');
@@ -12462,7 +12772,9 @@
             const track = { count: -1, changedAt: Date.now() };
             const renderLogs = createTaskLogRenderer(el);
             const fetchStatus = () => {
-                if (!initialStatus) { return API.get(`/api/status/${taskName}`); }
+                if (!initialStatus) {
+                    return API.get(`/api/status/${taskName}`, taskName === 'script' ? {timeoutMs: 10000} : undefined);
+                }
                 const status = initialStatus;
                 initialStatus = null;
                 return status;

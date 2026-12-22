@@ -48,6 +48,17 @@ module.exports = {
       }
     },
     {
+      // librosa saves its compiled functions at their first use, and two processes
+      // that do this together can leave files that crash every later voice
+      // analysis. So one process does it here, before anything else uses the
+      // environment. A rerun checks the files and makes broken ones again.
+      "method": "shell.run",
+      "params": {
+        "venv": "app/env",
+        "message": "python tools/prepare_librosa_cache.py"
+      }
+    },
+    {
       "when": "{{platform === 'darwin' && arch === 'arm64' && exists('mlx_env') && !exists('mlx_env/bin/python3.11')}}",
       "method": "fs.rm",
       "params": {

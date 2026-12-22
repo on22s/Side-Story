@@ -51,7 +51,7 @@ from completed_review_receipt import (REVIEW_ALGORITHM_VERSION, REVIEW_SOURCE_SP
 from llm_bench import ensure_cached_or_benchmarked_concurrency
 from review_prompts import (REVIEW_SYSTEM_PROMPT, REVIEW_USER_PROMPT,
                             REVIEW_TEMPLATE_FIELDS, validate_active_review_user_prompt)
-from generate_script import LLMGenParams, call_llm_for_entries, call_llm_for_object
+from generate_script import LLMGenParams, call_llm_for_entries, call_llm_for_object, print_pronunciation_rule_losses
 from script_selection_binding import MAX_SOURCE_BINDING_HOPS, get_bound_source_path
 from literal_policy import (get_literal_policy, get_literal_policy_identity,
                             get_strip_front_matter_choices,
@@ -70,7 +70,6 @@ from speaker_identity import (get_case_folded,
                               get_normalized_speaker_label,
                               resolve_alias_source,
                               resolve_speaker_label, get_validated_alias_map,
-                              is_group_speaker_label as _is_group_label,
                               is_speaker_merge_allowed, get_resolved_speaker_merge_map,
                               get_validated_alias_graph, get_safe_alias_proposals)
 
@@ -79,6 +78,7 @@ from review_startup import (event as startup_event, bind_current as bind_startup
                             record_run_info, record_run_refusal, bind_run_context, get_provider_mode,
                             get_safe_model_name, get_safe_file_name, get_safe_error,
                             get_path_free_text)
+from bracket_roles import (BRACKET_ROLE_FIELD, SYSTEM_SPEAKER, is_bracket_system_row)
 from dialogue_spans import get_source_span_fragments, SourceSpanError
 
 # ── GPU VRAM watchdog ────────────────────────────────────────────────────────
@@ -418,6 +418,13 @@ def _wire_authorization_digest(profile):
     })
 
 
+def _has_bracket_role_entries(entries):
+    return any(
+        isinstance(entry, dict) and entry.get(BRACKET_ROLE_FIELD) in ('system', 'speech')
+        for entry in (entries or ())
+    )
+
+
 def get_completed_review_fingerprint(config, llm_config, params, args, client, model_name, source_text=None,
                                       *, entries=(), legacy=False, companions=None):
     generation_config = config.get('generation') or {}
@@ -472,6 +479,11 @@ def get_completed_review_fingerprint(config, llm_config, params, args, client, m
         identity['algorithm'] = REVIEW_SOURCE_SPAN_ALGORITHM_VERSION
         identity['review_source_sha256'] = (get_review_entries_fingerprint(source_text)
                                             if source_text is not None else None)
+    # Bind the bracket-role prompt rule only for books that carry bracket_role
+    # rows so plain books keep their exact default fingerprint while bracket
+    # books never resume or reuse a pre-fix checkpoint/receipt (#2989).
+    if _has_bracket_role_entries(entries):
+        identity['review_bracket_role_rule'] = REVIEW_BRACKET_ROLE_RULE
     if not legacy:
         # Bind the current identity to the credential that actually goes on the
         # wire. Rotating a referenced secret must invalidate receipts and
@@ -1467,6 +1479,8 @@ SPEAKER_DEDUPE_SYSTEM_PROMPT = (
 def _collect_speaker_samples(entries, max_per_speaker=4):
     samples = {}
     for e in entries:
+        if is_bracket_system_row(e):
+            continue
         sp = (e.get("speaker") or e.get("type") or "").strip()
         txt = (e.get("text") or "").strip()
         if not get_normalized_speaker_label(sp) or not txt:
@@ -1823,6 +1837,8 @@ def dedupe_speakers(client, model_name, entries, registry_path=None,
     renamed = 0
     changes = []
     for i, e in enumerate(entries):
+        if is_bracket_system_row(e):
+            continue
         sp = (e.get("speaker") or e.get("type") or "").strip()
         if sp in clean_map:
             key = "speaker" if "speaker" in e else "type"
@@ -1837,7 +1853,7 @@ def dedupe_speakers(client, model_name, entries, registry_path=None,
     return DedupeResult(clean_map, renamed, changes, alias_identity, alias_bytes, alias_expected)
 
 
-def _remapped_voice_config(cfg, mapping):
+def _remapped_voice_config(cfg, mapping, *, keep_sources=()):
     """Return (remapped_config, moved) without touching `cfg`.
 
     Chained maps (A->B, B->C) are resolved to their final root before any key
@@ -1864,30 +1880,38 @@ def _remapped_voice_config(cfg, mapping):
 
     # Resolve every variant first so no rename can observe a half-applied map.
     resolved_roots = {variant: resolve_root(variant) for variant in mapping}
+    preserved = set(keep_sources or ())
 
     result = copy.deepcopy(cfg)
     moved = 0
     for variant, root in resolved_roots.items():
         if variant not in cfg or variant == root:
             continue
-        variant_cfg = result[variant]
+        changed = False
+        variant_cfg = copy.deepcopy(result[variant]) if variant in preserved else result[variant]
         if root not in result:
             result[root] = variant_cfg
+            changed = True
         else:
             existing = result[root]
             if isinstance(existing, dict) and isinstance(variant_cfg, dict):
                 for key, value in variant_cfg.items():
                     if key not in existing:
                         existing[key] = value
+                        changed = True
             elif isinstance(variant_cfg, dict):
                 result[root] = variant_cfg
-        result.pop(variant, None)
-        moved += 1
+                changed = True
+        if variant not in preserved:
+            result.pop(variant, None)
+            changed = True
+        if changed:
+            moved += 1
     return result, moved
 
 
 def _remap_voice_config(voice_config_path, mapping, *, return_identity=False, strict=False,
-                        expected_sha256=None, stage_only=False):
+                        expected_sha256=None, stage_only=False, keep_sources=()):
     """Rename voice keys; optionally stage bytes for a shared commit."""
     import hashlib
     def result(moved, identity=None, staged=None):
@@ -1919,7 +1943,7 @@ def _remap_voice_config(voice_config_path, mapping, *, return_identity=False, st
                 cfg = safe_load_json(voice_config_path)
             if cfg is None:
                 return result(0, get_review_sidecar_identity(voice_config_path))
-            cfg, moved = _remapped_voice_config(cfg, mapping)
+            cfg, moved = _remapped_voice_config(cfg, mapping, keep_sources=keep_sources)
             staged = cfg if moved else None
             staged_payload = (json.dumps(cfg, ensure_ascii=False, indent=2,
                                  allow_nan=False).encode('utf-8') if moved else None)
@@ -2067,6 +2091,9 @@ REVIEW_ANNOTATION_RULE = (
     'metadata keys, including unrecognized extra keys, are protected: do not return '
     'or edit them; they are restored from the original entries, so omitting them '
     'does not remove them from the saved script. Do not invent metadata keys. ')
+REVIEW_BRACKET_ROLE_RULE = (
+    'Entries with bracket_role "system" must keep speaker SYSTEM; entries with '
+    'bracket_role "speech" are spoken lines and must not be relabeled NARRATOR.')
 REVIEW_CLASSIC_RESPONSE_RULE = (
     'REVIEW RESPONSE CONTRACT (takes precedence over conflicting format instructions): '
     'Return a JSON array with speaker, text and instruct string fields in every entry. '
@@ -2854,13 +2881,19 @@ def get_review_speaker_bound_entry(entry, original_entries, reference_entries, b
     (#2036): they are the model's evidence, so the unresolved warning is only
     for a changed speaker that carries stale attributes and no explicit ones.
     """
+    if is_bracket_system_row(entry):
+        result = {key: value for key, value in entry.items()
+                  if key not in _BRACKET_SYSTEM_DISALLOWED_FIELDS
+                  and not (key == 'spoken' and value is True)}
+        return result, None
     target = get_case_folded(entry['speaker'].strip())
     if all(get_case_folded(str(original.get('speaker', '')).strip()) == target
            for original in original_entries):
         return entry, None
     def matching(rows):
         return [row for row in rows
-                if get_case_folded(str(row.get('speaker', '')).strip()) == target]
+                if not is_bracket_system_row(row)
+                and get_case_folded(str(row.get('speaker', '')).strip()) == target]
     donors = matching(reference_entries) or matching(batch_entries)
     states = [{key: copy.deepcopy(row[key]) for key in REVIEW_SPEAKER_FIELDS if key in row}
               for row in donors]
@@ -2882,16 +2915,100 @@ def get_review_speaker_bound_entry(entry, original_entries, reference_entries, b
         'attributes were cleared. Source text, provenance and pauses were retained.')}
 
 
+_BRACKET_NARRATION_LABELS = frozenset({'narrator', 'narration', 'narrative'})
+_BRACKET_SYSTEM_DISALLOWED_FIELDS = ('speaker_gender', 'speaker_age_group', 'speaker_ageless')
+
+
+def _get_filtered_bracket_role_annotations(annotations, role, *, rejected):
+    """Return the annotation subset a bracket_role row may receive (#2989)."""
+    if rejected:
+        return {}
+    filtered = dict(annotations)
+    if role == 'system':
+        if filtered.get('type') == 'SPOKEN':
+            filtered.pop('type', None)
+        if filtered.get('spoken') is True:
+            filtered.pop('spoken', None)
+        for field in _BRACKET_SYSTEM_DISALLOWED_FIELDS:
+            filtered.pop(field, None)
+        return filtered
+    if filtered.get('type') == 'NARRATOR':
+        filtered.pop('type', None)
+    if filtered.get('spoken') is False:
+        filtered.pop('spoken', None)
+    return filtered
+
+
+def get_review_bracket_role_bound_entry(entry, original_entries, explicit_annotations=None):
+    """Keep a book's bracket_role contract intact during review (#2989).
+
+    System bracket rows (`bracket_role == 'system'`) keep speaker SYSTEM.
+    Speech bracket rows (`bracket_role == 'speech'`) may change from one
+    character to another, but must not be relabeled NARRATOR. Ordinary
+    characters (including a character named SYSTEM without `bracket_role`)
+    are unaffected. Returns `(bound_entry, filtered_annotations, warning)`
+    without mutating `entry` or `explicit_annotations` (Rule 17).
+    """
+    annotations = copy.deepcopy(explicit_annotations) if isinstance(explicit_annotations, dict) else {}
+    if not original_entries:
+        return entry, annotations, None
+    roles = {original.get(BRACKET_ROLE_FIELD) for original in original_entries if isinstance(original, dict)}
+    if len(roles) != 1:
+        return entry, annotations, None
+    role = next(iter(roles))
+    if role not in ('system', 'speech'):
+        return entry, annotations, None
+
+    proposed = str(entry.get('speaker', '')).strip()
+    result = dict(entry)
+    result[BRACKET_ROLE_FIELD] = role
+
+    rejected = False
+    warning = None
+    if role == 'system':
+        result['speaker'] = SYSTEM_SPEAKER
+        if get_case_folded(proposed) != get_case_folded(SYSTEM_SPEAKER):
+            rejected = True
+            warning = {
+                'code': 'review_bracket_role_preserved',
+                'message': (f"Bracket system row kept speaker {SYSTEM_SPEAKER} "
+                            f"(ignored proposed speaker '{proposed}')."),
+            }
+    elif get_case_folded(proposed) in _BRACKET_NARRATION_LABELS:
+        original_speaker = next(
+            (str(original.get('speaker', '')).strip() for original in original_entries
+             if isinstance(original, dict)
+             and get_case_folded(str(original.get('speaker', '')).strip()) not in _BRACKET_NARRATION_LABELS
+             and str(original.get('speaker', '')).strip()),
+            None,
+        )
+        if original_speaker:
+            result['speaker'] = original_speaker
+            rejected = True
+            warning = {
+                'code': 'review_bracket_role_preserved',
+                'message': (f"Bracket speech row kept speaker {original_speaker} "
+                            f"(ignored proposed speaker '{proposed}')."),
+            }
+    annotations = _get_filtered_bracket_role_annotations(annotations, role, rejected=rejected)
+    return result, annotations, warning
+
+
 def get_review_labelled_entries(batch_entries, ordered):
     """Apply index labels and the same speaker-annotation policy as full review."""
     bound, warnings = [], []
     for number, (original, labels) in enumerate(zip(batch_entries, ordered), 1):
         entry = {**copy.deepcopy(original), 'speaker': labels['speaker'],
                  'instruct': labels['instruct']}
+        raw_annotations = get_review_annotations(labels)
+        entry, annotations, bracket_warning = get_review_bracket_role_bound_entry(
+            entry, [original], raw_annotations)
         entry, warning = get_review_speaker_bound_entry(entry, [original], [], batch_entries,
-                                                       get_review_annotations(labels))
+                                                       annotations)
         bound.append(get_review_row_in_source_key_order(
-            original, apply_review_annotations(entry, labels)))
+            original, apply_review_annotations(entry, annotations)))
+        if bracket_warning:
+            warnings.append({**bracket_warning, 'entry_number': number})
         if warning:
             warnings.append({**warning, 'entry_number': number})
     return bound, warnings
@@ -3487,15 +3604,20 @@ def get_review_source_binding(batch_entries, entries, literal_source_preserving=
                             'entry_number': source_numbers[start], 'changed': False})
                         fragment['rows'].append(row)
                         fragment['changed'] |= left != start or right != stop
+                group_originals = [original for _, _, original in group]
+                row, annotations, bracket_warning = get_review_bracket_role_bound_entry(
+                    row, group_originals, get_review_annotations(entry))
                 row, warning = get_review_speaker_bound_entry(row,
-                    [original for _, _, original in group],
+                    group_originals,
                     [original for _, _, original in sources], batch_entries,
-                    get_review_annotations(entry))
-                row = apply_review_annotations(row, entry)
+                    annotations)
+                row = apply_review_annotations(row, annotations)
                 row = get_review_row_in_source_key_order(original, row)
                 bound.append(row)
                 if 'source_span' in facts and len(group) == 1:
                     span_fragments[start]['rows'][-1] = row
+                if bracket_warning:
+                    warnings.append({**bracket_warning, 'entry_number': number})
                 if warning:
                     warnings.append({**warning, 'entry_number': number})
         position = end + 1
@@ -3641,6 +3763,8 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches, pa
             REVIEW_LABEL_SCHEMA, range(len(batch_entries))))
     else:
         user_prompt = usr_template.format(context=context, batch=batch_json)
+    if _has_bracket_role_entries(batch_entries):
+        sys_prompt += '\n\n' + REVIEW_BRACKET_ROLE_RULE
 
     candidate = None
     attempts = []
@@ -4628,7 +4752,7 @@ def main():
             else:
                 print(f"\nReviewing batch {wave_indices[0]}/{total_batches} ({len(wave_batches[0])} entries)...")
 
-            def _run_one(item):
+            def _run_one(item, wave_tail=wave_tail):
                 ensure_review_not_cancelled()
                 i, batch = item
                 if is_active_llm_on_this_gpu():
@@ -4833,23 +4957,29 @@ def main():
             all_corrected[idx][key] = new_value
         if speakers_merged > 0:
             print(f"Merged {len(dedupe_map)} alias label(s), updating {speakers_merged} entries.")
+        else:
+            print("No duplicate character names found.")
         if not active_review and not saved_review:
             if dedupe_alias_identity is None:
                 dedupe_alias_identity = get_locked_sidecar_identity(args.alias_registry)
             if dedupe_alias_identity is not None:
                 companions['aliases'] = dedupe_alias_identity
             staged_alias_bytes = getattr(dedupe_result, 'alias_bytes', None)
+            preserved_voice_sources = (
+                (SYSTEM_SPEAKER,)
+                if any(is_bracket_system_row(entry) for entry in all_corrected)
+                else ()
+            )
             if dedupe_map:
                 moved, voice_identity, staged_voice_bytes = _remap_voice_config(
                     args.remap_voice_config, dedupe_map, return_identity=True, strict=True,
                     expected_sha256=(companions.get('voice') or {}).get('sha256')
-                    if isinstance(companions, dict) else None, stage_only=True)
+                    if isinstance(companions, dict) else None, stage_only=True,
+                    keep_sources=preserved_voice_sources)
                 if voice_identity is not None:
                     companions['voice'] = voice_identity
                 if moved:
                     print(f"Remapped {moved} voice config entr(y/ies) to canonical names.")
-        else:
-            print("No duplicate character names found.")
 
     output_entries = all_corrected + unreviewed_remainder
     output_entries = retain_literal_policy(output_entries, literal_policy)
@@ -4905,6 +5035,15 @@ def main():
     publication_proof = None
     expected_voice_sha256 = ((companions.get('voice') or {}).get('sha256')
                              if isinstance(companions, dict) else None)
+    preserved_voice_sources = (
+        (SYSTEM_SPEAKER,)
+        if any(is_bracket_system_row(entry) for entry in all_corrected)
+        else ()
+    )
+    voice_remapper = (
+        (lambda cfg, mapping: _remapped_voice_config(cfg, mapping, keep_sources=preserved_voice_sources))
+        if preserved_voice_sources else _remapped_voice_config
+    )
     if publication_withheld:
         pass
     elif active_review:
@@ -4913,7 +5052,7 @@ def main():
         publication_proof = publish_controlled_script_edit(data_dir, original_script_bytes,
             output_bytes,
             voice_config_path=args.remap_voice_config, voice_mapping=dedupe_map,
-            remap_voice_config=_remapped_voice_config, registry_staging=registry_staging,
+            remap_voice_config=voice_remapper, registry_staging=registry_staging,
             alias_registry_path=args.alias_registry,
             expected_voice_sha256=expected_voice_sha256,
             expected_source_identity=review_source_identity)
@@ -4926,7 +5065,7 @@ def main():
         publication_proof = publish_saved_script_edit(data_dir, saved_dir, output_path, original_script_bytes,
             output_bytes,
             voice_config_path=args.remap_voice_config, voice_mapping=dedupe_map,
-            remap_voice_config=_remapped_voice_config, registry_staging=registry_staging,
+            remap_voice_config=voice_remapper, registry_staging=registry_staging,
             alias_registry_path=args.alias_registry,
             expected_voice_sha256=expected_voice_sha256,
             expected_source_identity=review_source_identity)
@@ -4941,6 +5080,7 @@ def main():
             expected_source=expected_source_identity if in_place else None,
             staged_voice_bytes=staged_voice_bytes,
             staged_alias_bytes=staged_alias_bytes)
+    print_pronunciation_rule_losses(getattr(publication_proof, 'pronunciation_rule_losses', ()))
     committed_companions = get_published_companion_identity(
         args, dedupe_map, registry_staging, proof=publication_proof, fallback=companions)
     committed_output_sha = (getattr(publication_proof, 'output_entries_sha256', None)

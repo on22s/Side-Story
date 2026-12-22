@@ -77,6 +77,13 @@ module.exports = {
       }
     },
     {
+      "method": "shell.run",
+      "params": {
+        "venv": "preparer_env",
+        "message": "python tools/prepare_librosa_cache.py"
+      }
+    },
+    {
       "method": "script.start",
       "params": {
         "uri": "llama_cpp.js",

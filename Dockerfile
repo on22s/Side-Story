@@ -8,7 +8,7 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 # Preserve the image's CUDA torch stack during transitive dependency installs.
-COPY app/requirements.txt /alexandria/app/requirements.txt
+COPY app/requirements.txt app/constraints-fastapi.txt /alexandria/app/
 RUN python -c "import importlib.metadata as m, pathlib; names={'torch','torchvision','torchaudio','triton'}; pathlib.Path('/tmp/torch-constraints.txt').write_text('\n'.join(f'{d.metadata[\"Name\"]}=={d.version}' for d in m.distributions() if d.metadata['Name'].lower() in names)+'\n')" && \
     pip install --no-cache-dir -c /tmp/torch-constraints.txt -r app/requirements.txt && \
     pip install --no-cache-dir -c /tmp/torch-constraints.txt qwen-tts==0.1.1

@@ -416,9 +416,14 @@ def get_orphaned_delivery_lines(voice_config, chunks):
     Their line was deleted or regenerated with a new uid, or the recorded
     index is past the end. Malformed storage is reported per line instead.
     """
-    counts = {}
+    return {name: len(points) for name, points in get_orphaned_delivery_assignments(voice_config, chunks).items()}
+
+
+def get_orphaned_delivery_assignments(voice_config, chunks):
+    """Return only the saved anchors and clip names needed for Editor cleanup."""
+    missing = {}
     if not isinstance(voice_config, dict) or not isinstance(chunks, list):
-        return counts
+        return missing
     uid_index = build_uid_index(chunks)
     for name, entry in voice_config.items():
         if not isinstance(entry, dict):
@@ -427,10 +432,12 @@ def get_orphaned_delivery_lines(voice_config, chunks):
             lines = get_validated_delivery_lines(entry.get("delivery_lines"))
         except ValueError:
             continue
-        count = sum(is_orphaned_delivery_line(point, uid_index, chunks) for point in lines)
-        if count:
-            counts[name] = count
-    return counts
+        for point in lines:
+            if is_orphaned_delivery_line(point, uid_index, chunks):
+                missing.setdefault(name, []).append({
+                    "from_index": get_style_timeline_index(point), "from_uid": point.get("from_uid"),
+                    "clip": point.get("clip") if isinstance(point.get("clip"), str) else None})
+    return missing
 
 
 def _has_clips(entry):
@@ -516,3 +523,7 @@ def get_delivery_clip_record(voice, ref_audio, ref_text, *, staged_audio_validat
         raise DeliveryClipRecordError("clip_unreadable") from exc
     return {"ref_audio": relative, "ref_text": ref_text, "sha256": digest,
             "for_ref_audio": voice["ref_audio"], "for_ref_sha256": reference, "source": "register"}
+
+
+from loaded_module_code import save_loaded_module_code as _save_loaded_module_code
+_LOADED_RECOVERY_CODE_SHA256 = _save_loaded_module_code()

@@ -68,13 +68,12 @@
 
 自上次移植以来新增的用户可见功能：
 
-- **仅含括号的段落**：选择书籍后，可在 **Setup → Expert settings → Script strategy → Bracketed paragraphs** 中为单独成段的括号行（`[ ]`、`< >`、`《 》`、`【 】`）选择处理方式。每种括号按书保存，默认为 **Narration**（旁白），也可改为 **Speech**（送往第 2 步识别说话人）或 **System voice**（在 **Voices** 中分配 `SYSTEM` 声音）。句子或引文内部的括号不受影响；遇到可能是 HTML 或游戏文本的尖括号行时，可在恢复界面选择按 HTML 或正文处理。
-- **第 1 步模型标注 SYSTEM 语音**：在 **Setup → Expert settings → Script strategy → Bracketed paragraphs** 中可开启 **Let the Step 1 model label any line SYSTEM**，适合包含游戏窗口、状态画面和系统公告的异世界或 LitRPG 书籍（无论是否带括号）。该选项默认关闭，在 **Voices** 中为 `SYSTEM` 选择声音；开启后，除非选择 **Quote marks only**，否则本书的所有分块都会发送给模型。
-- **Reasoning effort 的 `off` 选项**：**Setup → Provider request options → Reasoning effort** 在原有选项外新增了 `off`，供要求使用 `off` 关闭推理的服务器使用。默认仍为 **Server default**；若服务器拒绝所选级别，生成会停止并列出服务器支持的级别。
-- **本机 GPU 锁提示**：当 **Runs on this machine's GPU?** 保存为 `No`，但 Base URL 指向本机地址时，**Setup** 会显示警告。如果本地 LLM 与音频生成共用本机显卡，请改为 `Auto` 或 `Yes`，以便任务按顺序等待显卡。
-- **说话人身份警告与别名原因**：在 **Script** 的 Cast List 和 **Speaker-label suggestions** 中，重音折叠后指向同一身份的说话人或别名会被标出供人工确认，不再静默合并。自动发现的角色别名现在也会随书籍保存并显示建议原因。
-- **设置变更恢复说明与保留已完成音频**：如果因 Setup 设置改变导致保存的脚本任务无法续跑，**Script** 会列出变动的设置，方便恢复原值或点击 **Start over**（同时保留检查点）。重新发布脚本时，未改动行已生成的音频片段会直接保留。
-- **克隆声音指令提示与 API 演绎参考片段**：**Editor** 和 **Voices** 会提示克隆声音会忽略逐行演绎指令。通过 API（暂未提供 Web UI 控件），克隆声音还支持按行指定演绎参考片段，包括从 Voice Designer 声音生成的低语和喊叫片段。
+- **PC-98 Light 与 PC-98 Dark 主题**：在顶部导航栏的 **Theme** 按钮中可切换到 **PC-98 Light** 或 **PC-98 Dark**，使用内置 16 点阵字体的 16 色复古桌面风格；默认主题仍为 **Light**。
+- **外部服务器 Voice Design 试听**：在 **Setup** 中点击 **Check saved server** 时，现在会检测外部 TTS 服务器是否提供 Voice Design 接口。服务器支持时，可直接在 **Voices** 角色卡片的 **Design** 控件中通过外部服务器试听设计的声音。
+- **外部克隆声音的逐行演绎指令**：在外部服务器模式下，**Setup** 中的 **Check saved server** 会检测各已保存服务器是否支持克隆声音的逐行演绎指令。支持时会自动发送，**Voices** 中的克隆卡片也会显示已保存服务器的支持状态（内置本地克隆声音仍会忽略逐行演绎指令）。
+- **Editor 审校队列管理**：在 **Editor** 中可以清除因删行残留的演绎参考片段分配，并在脚本修改后通过 **Dismiss pronunciation warnings** 确认并清除丢失的发音规则提醒。
+- **保留历史退场音频与更持久的音频回执**：替换脚本或书籍原文时，旧的音频片段会保留在恢复包中，不再直接丢弃。音频回执现在只记录会影响成音的代码，后续无关更新不会让已保存的音频片段失去一键恢复能力。
+- **更安全的阵容应用、声音保存与冲突检查**：应用系列阵容会保留本书已有的所有声音并汇总改动内容。保存 **Voices** 时，只要声音实际未变化就会保留已完成音频，仅在声音被替换时重置对应行。若仅大小写或重音不同的同一角色拼写分配了两个不同声音，音频与角色声音生成会直接报错并列出两个拼写。
 
 <details>
 <summary>更多功能</summary>

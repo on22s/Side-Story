@@ -10,6 +10,7 @@ from script_recovery_facts import three_pass_checkpoint_path, three_pass_manifes
 from script_recovery_guard import (RECOVERY_CAST_INVALIDATED_DETAIL, SCRIPT_PATH_NAME,
                                    is_script_recovery_cast_invalidated)
 import hashlib
+import itertools
 import json
 import math
 from generation_checkpoint_deltas import GenerationCheckpointDeltas, load_generation_delta_checkpoint
@@ -25,25 +26,27 @@ from pathlib import Path
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import replace
+from http import HTTPStatus
 from types import MappingProxyType
 
 from core import llm_timeout_seconds
 from source_encoding import read_source_text, get_normalized_source_newlines
 from llm_provider import (make_llm_client, make_run_client, get_effective_authorization,
-                          get_run_model_binding,
-                          get_run_fingerprint_identity, get_provider_extra_body)
+                          apply_script_split_policy, get_run_model_binding,
+                          get_run_fingerprint_identity, get_provider_extra_body,
+                          SERVING_EFFORT_LEVELS)
 from llm_request_budget import get_prompt_token_estimate
 
 from qwen_align import is_scene_quote_policy
 from judge_reason_log import record_judge_run
-from generate_script import (call_llm_for_entries, split_into_chunks,
+from generate_script import (call_llm_for_entries, get_chunk_rejection_evidence, split_into_chunks,
                              split_into_chunk_records,
                              get_preprocessed_source, LLMGenParams,
                              split_failed_chunk, is_trigram_only_near_miss,
-                             ensure_run_request_params, validate_generation_output_path)
-from chunk_quality import is_segment_near_miss
+                             ensure_run_request_params, validate_generation_output_path,
+                             print_pronunciation_rule_losses)
 from dialogue_spans import PAIRED, apply_dialogue_map, is_inch_mark
-from bracket_roles import (MODEL_SYSTEM_KEY, SYSTEM_SPEAKER, get_bracket_gate_rows, get_bracket_paragraphs,
+from bracket_roles import (BRACKET_ROLES_KEY, MODEL_SYSTEM_KEY, SYSTEM_SPEAKER, get_bracket_paragraphs,
                            get_bracket_role_rows, get_bracket_roles, is_bracket_system_row,
                            get_html_hint_prompt, get_model_system_prompt, get_model_system_rows,
                            is_model_system_allowed, is_model_system_row)
@@ -58,6 +61,7 @@ from speaker_identity import (get_main_speaker_identity_key,
 from silent_word_characters import remove_silent_word_characters
 from speaker_traits import get_established_traits
 from repair_source_encoding import preflight_source
+from scene_breaks import is_scene_break_ornament
 from script_repair import build_deterministic_repair
 from compact_pass1 import segment_chunk_compact
 from default_prompts import (load_segment_prompts, load_attribute_prompts,
@@ -72,7 +76,8 @@ from pass_quality import (NAME_ATTESTATION_ATTESTED,
                           is_paragraph_initial_opener,
                           strip_roster_alias_echo,
                           classify_lexical_quote_regions, get_auto_quote_reply_spans, matches_auto_quote_roles,
-                          get_system_mask_views, get_system_quote_analysis,
+                          get_system_quote_analysis,
+                          is_segment_quality_accepted, validate_segment_for_controls, is_turn_after_pause,
                           iter_chunk_quote_analyses, LEGACY_AUTO_QUOTE_ROLES, GROUNDED_AUTO_QUOTE_ROLES,
                           ATTACHED_AUTO_QUOTE_ROLES, GOVERNING_AUTO_QUOTE_ROLES,
                           CLAUSE_AUTO_QUOTE_ROLES, READING_AUTO_QUOTE_ROLES, BOUND_AUTO_QUOTE_ROLES,
@@ -84,7 +89,8 @@ from pass_quality import (NAME_ATTESTATION_ATTESTED,
                           validate_instruct, index_head_check, coerce_index,
                           DELIVERY_DIRECTIONS,
                           analyze_outer_quote_regions, split_outer_quote_regions,
-                          QUOTE_MARKS)
+                          QUOTE_MARKS, QUOTE_PRESEGMENTED, QUOTE_PRESEGMENTED_REPAIRED,
+                          QUOTE_PRESEGMENTED_CONTINUATION, QUOTE_FORCED)
 from review_script import normalize_text
 from config_settings import load_app_config, get_generation_config, get_llm_retry_delay_settings
 from lmstudio_settings import (ensure_ideal_settings, get_active_llm_config,
@@ -1149,12 +1155,21 @@ def get_exhausted_runtime_batch_ranges(client, batch, attempts):
     return []
 
 
+def is_attribution_outage(attempts):
+    """Only a leaf with no HTTP reply throughout its budget is offline."""
+    return bool(attempts) and all(
+        attempt.get("outcome") == "api_error" and attempt.get("transport_failure")
+        for attempt in attempts)
+
+
+@apply_script_split_policy()
 def attribute_batch(client, model_name, frozen_batch, params, roster,
                     max_retries=3, on_exhaustion="fail", neighbor_contexts=None,
                     attempt_observer=None, source_text=None,
                     exhaustion_sink=None, entries_provider=None, surround=None,
                     cast=None, keep_scope="line", speaker_traits=False, roster_traits=None,
-                    *, repair_exact_shift=False, targeted_shift_feedback=False):
+                    *, repair_exact_shift=False, targeted_shift_feedback=False,
+                    _batch_offset=0):
     """Assign speakers to one batch of frozen {type,text} entries. Enforces the
     text freeze; retries on invalid output. On exhaustion: 'fail' raises
     PassExhausted (testing default); 'fallback' keeps frozen text and labels
@@ -1311,10 +1326,14 @@ def attribute_batch(client, model_name, frozen_batch, params, roster,
                 surround=surround, cast=cast, keep_scope=keep_scope,
                 speaker_traits=speaker_traits, roster_traits=roster_traits,
                 repair_exact_shift=repair_exact_shift,
-                targeted_shift_feedback=targeted_shift_feedback))
+                targeted_shift_feedback=targeted_shift_feedback,
+                _batch_offset=_batch_offset + start))
         return combined
     if exhaustion_sink is not None:
-        exhaustion_sink.append(True)
+        # Positions refer to the caller's batch, even through nested splits.
+        # A later sibling can succeed and replace the global latest attempt.
+        outage = attempts[-1] if is_attribution_outage(attempts) else None
+        exhaustion_sink.extend((_batch_offset + i, outage) for i in range(len(frozen_batch)))
     if on_exhaustion == "keep" and (
             len(frozen_batch) == 1
             or (keep_scope == "batch" and is_keepable_exhaustion(
@@ -1484,7 +1503,7 @@ def retry_delivery_instructions(client, model_name, entries, params,
                 raise TokenBudgetError("One instruction entry plus context/output does not fit; use a capable endpoint.")
             attempts = []
 
-            def observe(attempt):
+            def observe(attempt, attempts=attempts):
                 attempts.append(attempt)
                 if attempt_observer:
                     attempt_observer(attempt)
@@ -1702,43 +1721,15 @@ def get_segment_request_prompts(params, *, chunk=None, quote_analysis=None):
 
 
 def validate_segment_for_params(source_text, entries, params, quote_analysis=None):
-    """Run pass 1's fidelity gate with the current quote controls.
-
-    With the book's bracket choice set (#2808), the gate reads a view where a
-    Speech paragraph's SPOKEN rows are narration, as the quote marks expect.
-    Every model reply passes through here, so every model path gets it."""
-    gate_entries = entries
-    if getattr(params, "bracket_roles", None) and isinstance(entries, list):
-        quote_analysis = get_segment_analysis(source_text, params, quote_analysis)
-        if is_model_system_allowed(params):
-            quote_analysis = get_system_quote_analysis(
-                source_text, entries, quote_analysis, auto_quote_roles=get_segment_auto_quote_policy(params))
-            views = get_system_mask_views(quote_analysis)
-            if len(views) > 1:
-                # Each smallest SYSTEM mask has its own bracket view (#3130).
-                reports = [validate_segment_for_params(source_text, entries, params, view) for view in views]
-                return next((report for report in reports if not report["passed"]), reports[0])
-        gate_entries = get_bracket_gate_rows(source_text, entries, get_bracket_paragraphs(
-            source_text, quote_analysis, params.bracket_roles))
-    quality = validate_segment_quality(
-        source_text, gate_entries, quote_analysis=quote_analysis, auto_quote_roles=get_segment_auto_quote_policy(params),
+    """Run pass 1's shared fidelity gate with the current quote controls (Rule 15)."""
+    return validate_segment_for_controls(
+        source_text, entries, quote_analysis=quote_analysis,
+        auto_quote_roles=get_segment_auto_quote_policy(params),
+        bracket_roles=getattr(params, "bracket_roles", None),
         model_system=is_model_system_allowed(params),
         quoted_must_be_spoken=params.quoted_must_be_spoken,
-        unquoted_must_be_narrator=params.unquoted_must_be_narrator)
-    if getattr(params, "literal_source_preserving", False):
-        from literal_fidelity import audit_literal_words
-        from pass_quality import get_segment_finding_evidence
-        literal = audit_literal_words(source_text, entries)
-        quality["literal_source_fidelity"] = literal
-        if not literal["passed"]:
-            finding = {"code": "literal_source_word_mismatch",
-                       "message": "Segmentation changed ordered source words.",
-                       "details": literal}
-            quality["findings"].append(finding)
-            quality["rejection_evidence"] = [*quality.get("rejection_evidence", []),
-                                             get_segment_finding_evidence(source_text, entries, finding)]
-            quality["passed"] = False
-    return quality
+        unquoted_must_be_narrator=params.unquoted_must_be_narrator,
+        literal_source_preserving=bool(getattr(params, "literal_source_preserving", False)))
 
 
 def _is_row_mark_paragraph_final_closer(chunk, row, index, predicate=None):
@@ -1761,9 +1752,10 @@ def _is_row_mark_paragraph_final_closer(chunk, row, index, predicate=None):
     return True
 
 
+@apply_script_split_policy()
 def _call_segment(client, model_name, chunk, sys_prompt, user_prompt, params,
                   label, max_retries, near_miss_sink, validate=None,
-                  attempt_observer=None, retry_decider=None, quote_analysis=None):
+                  attempt_observer=None, retry_decider=None, quote_analysis=None, piece_start=0):
     """Shared body for every pass-1 segment call (plain and context-rescue):
     the segment repair transform, the segment fidelity gate (optionally wrapped),
     and trigram-only near-miss capture. Callers build sys_prompt/user_prompt so
@@ -1774,17 +1766,31 @@ def _call_segment(client, model_name, chunk, sys_prompt, user_prompt, params,
     # Include per-line JSON overhead while keeping both requests and retries
     # bounded, so short lines fit without letting a weak model expand forever.
     source_words = max(1, len(chunk.split()))
-    completion_ceiling = resolve_completion_ceiling(
-        source_words, params, reasoning_allowance=params.reasoning_allowance,
-        source_text=chunk)
-    completion_ceiling = min(params.request_output_ceiling or completion_ceiling,
-                             completion_ceiling)
-    bounded_params = replace(
-        params, max_tokens=min(params.max_tokens, completion_ceiling),
-        hard_max_tokens=min(params.hard_max_tokens, completion_ceiling),
-        request_output_ceiling=completion_ceiling,
-        temperature=(params.segment_temperature
-                     if params.segment_temperature is not None else params.temperature))
+
+    def get_bounded_params(allowance):
+        ceiling = resolve_completion_ceiling(
+            source_words, params, reasoning_allowance=allowance, source_text=chunk)
+        ceiling = min(params.request_output_ceiling or ceiling, ceiling)
+        return replace(
+            params, max_tokens=min(params.max_tokens, ceiling),
+            hard_max_tokens=min(params.hard_max_tokens, ceiling),
+            request_output_ceiling=ceiling, reasoning_allowance=allowance,
+            temperature=(params.segment_temperature
+                         if params.segment_temperature is not None else params.temperature))
+
+    bounded_params = get_bounded_params(params.reasoning_allowance)
+
+    def get_reasoning_retry_params(tokens):
+        # The run observer has already counted this reply. Standalone segment
+        # calls without a run observer can still learn from their first trace.
+        allowance = params.reasoning_allowance
+        if not allowance:
+            observed = ReasoningAllowance()
+            observed.observe(tokens, truncated=True)
+            allowance = observed.current()
+        if allowance > bounded_params.reasoning_allowance:
+            return get_bounded_params(allowance)
+
     def repair(entries):
         repaired = build_deterministic_repair(
             entries, chunk, merge_empty_into_pause=False)
@@ -1887,6 +1893,8 @@ def _call_segment(client, model_name, chunk, sys_prompt, user_prompt, params,
     return call_llm_for_entries(
         client, model_name, sys_prompt, user_prompt, bounded_params,
         log_name="llm_responses.log", label=label, max_retries=max_retries,
+        segment_piece=(piece_start, piece_start + len(chunk)),
+        reasoning_retry_params=get_reasoning_retry_params if label == "SEGMENT" else None,
         # Same deterministic structural repair (unicode-homoglyph fixups) the
         # single-pass path runs before its gate, so pass 1 doesn't waste a retry
         # on issues single-pass silently repairs. build_deterministic_repair is
@@ -1901,7 +1909,7 @@ def _call_segment(client, model_name, chunk, sys_prompt, user_prompt, params,
 
 def segment_chunk(client, model_name, chunk, params, max_retries=4,
                   near_miss_sink=None, failure_sink=None, attempt_sink=None,
-                  quote_analysis=None, attempt_observer=None):
+                  quote_analysis=None, attempt_observer=None, piece_start=0):
     """Pass 1 single attempt-budget over one chunk -> [{type,text}], via the
     segment fidelity gate. Captures a trigram-only near-miss into near_miss_sink
     (same mechanism call_llm_for_entries uses for single-pass). Returns [] on
@@ -1927,7 +1935,7 @@ def segment_chunk(client, model_name, chunk, params, max_retries=4,
     entries = _call_segment(
         client, model_name, chunk, sys_prompt, user_prompt, params, "SEGMENT",
         max_retries, near_miss_sink, attempt_observer=observe,
-        retry_decider=decide, quote_analysis=quote_analysis,
+        retry_decider=decide, quote_analysis=quote_analysis, piece_start=piece_start,
         validate=lambda candidate: _validate_segment_with_context(
             chunk, candidate, params, quote_analysis, quote_analysis.get("previous_quote_tail"), ""))
     if not entries and failure_sink is not None and attempts:
@@ -2051,6 +2059,51 @@ def quote_regions_decision(mode, chunk, analysis, quoted_must_be_spoken=True,
     return (entries, resolution, reason) if with_reason else (entries, resolution)
 
 
+def get_step1_quote_decisions(chunks, controls, quote_analyses=None, *, count=None):
+    """-> (regions, resolution, reason) per chunk: what the quote marks settle before any model call.
+
+    The pass-1 loop and checkpoint recovery both ask here (Rule 15), so recovery
+    learns which chunks the marks settled from the source and the run's saved
+    controls, never from the checkpoint's own `resolutions` (#3250). `controls`
+    is the run's params or a mapping of them. `count` limits the answer to the
+    first chunks; the quote analysis still reads the whole plan."""
+    def read(key):
+        return controls.get(key) if isinstance(controls, Mapping) else getattr(controls, key)
+
+    if quote_analyses is None:
+        quote_analyses = iter_chunk_quote_analyses(
+            chunks, auto_quote_roles=get_segment_auto_quote_policy(controls),
+            bracket_roles=(controls.get("bracket_roles") if isinstance(controls, Mapping)
+                           else getattr(controls, "bracket_roles", None)))
+    pairs = itertools.islice(zip(chunks, quote_analyses), count)
+    return [quote_regions_decision(
+        read("segmentation"), chunk, analysis, read("quoted_must_be_spoken"), read("unquoted_must_be_narrator"),
+        auto_quote_roles=read("auto_quote_roles"), with_reason=True, model_system=is_model_system_allowed(controls))
+        for chunk, analysis in pairs]
+
+
+def get_step1_quote_resolutions(chunks, controls, count=None):
+    """-> one per chunk: the Step 1 resolution its quote marks settle, or None when the model decides."""
+    return [resolution for _, resolution, _ in get_step1_quote_decisions(chunks, controls, count=count)]
+
+
+def get_missing_resolutions(quote_resolutions):
+    """-> per completed chunk, the resolution to use when the checkpoint saved none (#3645).
+
+    `quote_resolutions` is `get_step1_quote_resolutions`' answer: a chunk the
+    quote marks settle has that resolution, which the resume check requires."""
+    return [resolution or "resumed" for resolution in quote_resolutions]
+
+
+def is_missing_resolutions(checkpoint):
+    """True when a run from before run receipts saved no Step 1 labels (#3645).
+
+    Only an absent key counts: a saved value is checked as it is, even an
+    empty one. A run with a receipt always saves its labels, so there an
+    absent key is damage."""
+    return "resolutions" not in checkpoint and CHECKPOINT_DIGEST not in checkpoint
+
+
 def _decide_quote_regions(mode, chunk, analysis, quoted_must_be_spoken, unquoted_must_be_narrator,
                           *, title_context, auto_quote_roles):
     if mode == "llm":
@@ -2106,7 +2159,7 @@ def _decide_quote_regions(mode, chunk, analysis, quoted_must_be_spoken, unquoted
                 unquoted_must_be_narrator=unquoted_must_be_narrator)
             if not quality["passed"]:
                 _report_quote_gate_not_met(quality)
-            return regions, "quote_forced", "single_quote_split_unvouched"
+            return regions, QUOTE_FORCED, "single_quote_split_unvouched"
     if mode == "lexical":
         analysis = classify_lexical_quote_regions(chunk, analysis, title_context=title_context)
     regions = analysis["regions"]
@@ -2116,7 +2169,7 @@ def _decide_quote_regions(mode, chunk, analysis, quoted_must_be_spoken, unquoted
             and not analysis.get("initial_depth") and not analysis.get("final_depth")
             and not has_quote_boundaries(analysis)):
         if validate_segment_quality(chunk, regions, quote_analysis=analysis)["passed"]:
-            return regions, "quote_presegmented", "html_markup"
+            return regions, QUOTE_PRESEGMENTED, "html_markup"
     if has_quote_boundaries(analysis):
         quality = validate_segment_quality(
             chunk, regions, quote_analysis=analysis,
@@ -2131,10 +2184,10 @@ def _decide_quote_regions(mode, chunk, analysis, quoted_must_be_spoken, unquoted
             # quote needed a role other than its default (#2735).
             reason = ("auto_quote_roles_agree" if spans else "auto_quote_roles_skipped_no_auto_quote_spans"
                       if policy else "segment_gate_passed")
-            return regions, ("quote_presegmented_repaired" if analysis["repairs"]
-                             else "quote_presegmented_continuation"
+            return regions, (QUOTE_PRESEGMENTED_REPAIRED if analysis["repairs"]
+                             else QUOTE_PRESEGMENTED_CONTINUATION
                              if (analysis.get("initial_depth") or analysis.get("final_depth"))
-                             else "quote_presegmented"), reason
+                             else QUOTE_PRESEGMENTED), reason
         if mode == "quotes":
             _report_quote_gate_not_met(quality)
         reason = "segment_gate_failed"
@@ -2143,9 +2196,9 @@ def _decide_quote_regions(mode, chunk, analysis, quoted_must_be_spoken, unquoted
     if mode != "quotes":
         return None, None, reason
     if regions:
-        return regions, "quote_forced", reason
+        return regions, QUOTE_FORCED, reason
     return [{"type": "SPOKEN" if analysis.get("initial_depth") else "NARRATOR",
-             "text": chunk.strip()}], "quote_forced", reason
+             "text": chunk.strip()}], QUOTE_FORCED, reason
 
 
 # Progress lines the Script tab's activity row and core._compute_eta both
@@ -2180,7 +2233,7 @@ def planned_calls_from_preflight(report):
 
 
 def plan_line(planned):
-    return (f"Plan: Step 1 ~ {planned[1]} model calls, Step 2 ~ {planned[2]} windows, "
+    return (f"Plan: Step 1 ~ {planned[1]} chunks, Step 2 ~ {planned[2]} windows, "
             f"Step 3 ~ {planned[3]} windows")
 
 
@@ -2194,24 +2247,32 @@ def format_duration(seconds):
 
 
 class RunProgress:
-    """Where the run is in model calls, and the ETA it prints after every
-    finished unit. One estimate for the whole job (Rule 15): the pipeline is
-    the only thing that knows the plan, the actual counts as each pass
-    starts, and when the first call went out. Average seconds per call so
-    far, over the calls left - an estimate, and the line says "about".
-    Restored work counts toward completion, but only newly completed work is
-    paired with this run's elapsed interval to estimate its rate.
+    """Where the run is, and the ETA it prints after every finished unit.
+    One estimate for the whole job (Rule 15): the pipeline is the only thing
+    that knows the plan, the actual counts as each pass starts, and when each
+    step's first request went out. A unit is a Step 1 chunk or a Step 2/3
+    window, not a provider request: a retried unit is still one unit, so the
+    line reports this run's provider requests as a separate number (#3337).
 
-    `planned` = {step: predicted calls} from the preflight; each step's actual
+    Each step has its own rate, seconds per unit measured on units finished
+    in this run, because a Step 3 window costs a different amount than a
+    Step 2 window. A step with no measured unit yet borrows the rate of the
+    step being reported: an estimate, and the line says "about". Restored
+    work counts toward completion but never toward a rate.
+
+    `planned` = {step: predicted units} from the preflight; each step's actual
     total replaces its estimate when known (set_total). Quote-mark chunks are
-    not calls. The machine-readable tail is what core._compute_eta reads."""
+    not units. The machine-readable tail is what core._compute_eta reads."""
+
+    UNITS = {1: ("chunk", "chunks"), 2: ("window", "windows"), 3: ("window", "windows")}
 
     def __init__(self, planned):
         self.planned = dict(planned)
         self.totals = {}
         self.done = {1: 0, 2: 0, 3: 0}
         self.restored_done = {1: 0, 2: 0, 3: 0}
-        self.started = None
+        self.step_started = {}
+        self.last_done_at = {}
 
     def set_total(self, step, total):
         self.totals[step] = total
@@ -2220,33 +2281,124 @@ class RunProgress:
         self.done[step] = count
         self.restored_done[step] = count
 
-    def note_call_started(self):
-        if self.started is None:
-            self.started = time.time()
+    def note_call_started(self, step):
+        self.step_started.setdefault(step, time.time())
 
     def note_done(self, step):
         self.done[step] += 1
+        self.last_done_at[step] = time.time()
+
+    def note_dropped(self, step):
+        """A unit this run gave up on: neither done nor left to do (#3297)."""
+        self.totals[step] = self.totals.get(step, self.planned.get(step, 0)) - 1
+
+    def total_for(self, step):
+        return max(self.totals.get(step, self.planned.get(step, 0)), self.done[step])
 
     def total_calls(self):
-        return sum(self.totals.get(step, self.planned.get(step, 0)) for step in (1, 2, 3))
+        return sum(self.total_for(step) for step in (1, 2, 3))
 
-    def eta_line(self, step, now=None):
+    def get_step_rate(self, step, now, current):
+        """Seconds per unit finished in this run, or None before the first.
+        The current step is timed to now; any other to its last finished unit."""
+        measured = self.done[step] - self.restored_done[step]
+        if not measured or step not in self.step_started:
+            return None
+        until = now if step == current else self.last_done_at[step]
+        return max(0.0, until - self.step_started[step]) / measured
+
+    def eta_line(self, step, now=None, requests=None):
+        now = now if now is not None else time.time()
         done = sum(self.done.values())
         total = max(self.total_calls(), done)
         fraction = done / total if total else 1.0
-        elapsed = ((now if now is not None else time.time()) - self.started
-                   if self.started is not None else 0.0)
-        measured_done = done - sum(self.restored_done.values())
-        remaining = (elapsed / measured_done) * (total - done) if measured_done else 0.0
+        rates = {s: self.get_step_rate(s, now, step) for s in (1, 2, 3)}
+        # Every line follows a unit finished in this run, except the final
+        # one, which has nothing left to price.
+        fallback = rates[step] if rates[step] is not None else 0.0
+        remaining = sum((rates[s] if rates[s] is not None else fallback)
+                        * (self.total_for(s) - self.done[s]) for s in (1, 2, 3))
+        singular, plural = self.UNITS[step]
+        step_total = self.total_for(step)
+        counts = f"{self.done[step]} of {step_total} {singular if step_total == 1 else plural} done"
+        if requests is not None:
+            counts += f", {requests} provider request{'' if requests == 1 else 's'} this run"
         return (f"ETA: about {format_duration(remaining)} left "
-                f"(Step {step} of 3, {done} of {total} model calls done) "
+                f"(Step {step} of 3, {counts}) "
                 f"[eta_seconds={int(round(remaining))} fraction={fraction:.3f}]")
+
+
+def _restore_split_dividers(part, rows):
+    """Restore only whole divider lines around verbatim rows, or none at all."""
+    restored = []
+    cursor = 0
+    # A final empty boundary includes the gap after the last row.
+    for row in itertools.chain(rows, (None,)):
+        at = part.find(row["text"], cursor) if row is not None else len(part)
+        if at < 0:
+            return rows
+        gap = part[cursor:at]
+        if gap.strip():
+            if cursor and gap.partition("\n")[0].strip():
+                return rows
+            if row is not None and gap.rpartition("\n")[2].strip():
+                return rows
+            for line in gap.splitlines():
+                if line.strip():
+                    if not is_scene_break_ornament(line):
+                        return rows
+                    restored.append({"type": "NARRATOR", "text": line.strip()})
+        if row is not None:
+            restored.append(row)
+            cursor = at + len(row["text"])
+    return restored
+
+
+def _repair_split_join(parts, pieces, analysis, findings):
+    """Reconcile slice-local decisions only where the parent can verify them."""
+    repaired = []
+    crossings = {f["entry_number"] for f in findings if f["code"] == "crosses_quote_boundary"}
+    pairs = {(a, b) for a, b, _ in analysis.get("outer_quote_pairs", ())}
+    row_start = 0
+    for part, (start, reading, rows) in zip(parts, pieces, strict=True):
+        first = row_start + 1
+        row_start += len(rows)
+        if analysis.get("auto_quote_spans") and not reading.get("auto_quote_spans"):
+            repaired.extend(_restore_split_dividers(part, rows))
+            continue
+        # An unpaired mark elsewhere can leave the parent with the ordinary
+        # region gate. A child may have merged a default speech with the tag
+        # that follows it. Split only a unique, exact pair inside this child.
+        for index, row in enumerate(rows, first):
+            if index in crossings and row["type"] == "NARRATOR":
+                for a, b, role in reading.get("auto_quote_defaults", ()):
+                    if role != "SPOKEN" or (start + a, start + b) not in pairs:
+                        continue
+                    body = part[a + 1:b].strip()
+                    if not row["text"].startswith(body + " ") or part.count(body) != 1:
+                        continue
+                    tail = row["text"][len(body):].strip()
+                    if tail and part[b + 1:].lstrip().startswith(tail):
+                        repaired.append({**row, "type": "SPOKEN", "text": body})
+                        row = {**row, "text": tail}
+                        break
+            repaired.append(row)
+    return repaired
+
+
+def is_permanent_script_failure(attempts):
+    """A mixed history can still benefit from subdivision."""
+    return bool(attempts) and all(
+        attempt.get("outcome") == "api_error"
+        and attempt.get("permanent")
+        for attempt in attempts)
 
 
 def segment_chunk_adaptively(client, model_name, chunk, params,
                              resolution_sink=None, failure_sink=None,
                              attempt_sink=None, quote_analysis=None,
-                             quote_decision=None, attempt_observer=None):
+                             quote_decision=None, attempt_observer=None,
+                             piece_start=0, blocker_sink=None):
     """Pass 1 with the full safety net: full-chunk attempt, then a
     natural-boundary split whose halves each recurse, and exhaustion-only
     trigram-only near-miss acceptance. Mirrors process_chunk_adaptively but for
@@ -2267,9 +2419,22 @@ def segment_chunk_adaptively(client, model_name, chunk, params,
             _record_resolution(resolution_sink, resolution)
             return regions
     near_miss = []
-    local_failures = []
+    # A recovered branch contributes history, but none of its rejections
+    # blocked the chunk. Only propagate evidence when recovery also fails.
+    def exhausted(blockers):
+        recovered = _resolved_near_miss(near_miss, resolution_sink)
+        if not recovered:
+            if failure_sink is not None:
+                failure_sink[:] = [get_blocking_codes(blockers)]
+            if blocker_sink is not None:
+                blocker_sink.extend(blockers)
+        return recovered
+
+    if attempt_sink is None:
+        attempt_sink = []
+    first_attempt = len(attempt_sink)
     entries = segment_chunk(client, model_name, chunk, params,
-                            near_miss_sink=near_miss, failure_sink=local_failures,
+                            near_miss_sink=near_miss, piece_start=piece_start,
                             attempt_sink=attempt_sink, quote_analysis=quote_analysis,
                             attempt_observer=attempt_observer)
     if entries:
@@ -2291,13 +2456,13 @@ def segment_chunk_adaptively(client, model_name, chunk, params,
         # accepted in one call; splitting it to the 800-character floor could
         # cost dozens more for the same warning (#1921).
         return _resolved_near_miss(near_miss, resolution_sink)
+    if is_permanent_script_failure(attempt_sink[first_attempt:]):
+        return exhausted(attempt_sink[-1:])
     parts = split_failed_chunk(chunk)
     if not parts:
-        if failure_sink is not None:
-            failure_sink[:] = local_failures
-        return _resolved_near_miss(near_miss, resolution_sink)
+        return exhausted(attempt_sink[-1:] if len(attempt_sink) > first_attempt else [])
     print(f"  Adaptive split (segment): -> {len(parts[0])} + {len(parts[1])} chars")
-    combined, any_failed = [], False
+    pieces, blockers = [], []
     # Splitting cannot prove a reading the whole chunk could not vouch
     # for. Both halves still get their own model attempts.
     analyses = iter_chunk_quote_analyses(
@@ -2307,33 +2472,41 @@ def segment_chunk_adaptively(client, model_name, chunk, params,
         initial_outer_opener=quote_analysis.get("initial_outer_opener"),
         allow_open_end=bool(quote_analysis.get("final_depth")),
         unverified_parent=is_marks_split_unvouched(quote_analysis),
-        previous_tail=quote_analysis.get("previous_quote_tail", ""))
-    for part, part_analysis in zip(parts, analyses, strict=True):
+        previous_tail=quote_analysis.get("previous_quote_tail", ""),
+        after_pause=is_turn_after_pause(quote_analysis))
+    # split_failed_chunk strips the separator and both outside edges.
+    # Anchor each half to its own edge, even for identical paragraphs.
+    starts = (len(chunk) - len(chunk.lstrip()), len(chunk.rstrip()) - len(parts[1]))
+    for part, part_analysis, start in zip(parts, analyses, starts, strict=True):
         part_entries = segment_chunk_adaptively(
             client, model_name, part, params, attempt_sink=attempt_sink,
+            piece_start=piece_start + start, blocker_sink=blockers,
             quote_analysis=part_analysis, attempt_observer=attempt_observer)
-        if not part_entries:
-            any_failed = True
-            continue
-        combined.extend(part_entries)
-    if any_failed:
-        if failure_sink is not None:
-            failure_sink[:] = local_failures
-        return _resolved_near_miss(near_miss, resolution_sink)
+        if part_entries:
+            pieces.append((start, part_analysis, part_entries))
+    if len(pieces) != len(parts):
+        return exhausted(blockers)
+    combined = [row for _, _, rows in pieces for row in rows]
     combined_analysis = (classify_lexical_quote_regions(chunk, quote_analysis)
                          if params.segmentation == "lexical" else quote_analysis)
     combined_quality = validate_segment_for_params(
         chunk, combined, params, quote_analysis=combined_analysis)
+    if (not combined_quality["passed"] and get_segment_auto_quote_policy(params) is True
+            and all(f["code"] in {"quote_region_misclassified", "crosses_quote_boundary"}
+                    for f in combined_quality["findings"])):
+        repaired = _repair_split_join(parts, pieces, combined_analysis, combined_quality["findings"])
+        if repaired != combined:
+            quality = validate_segment_for_params(chunk, repaired, params, quote_analysis=combined_analysis)
+            if quality["passed"]:
+                combined, combined_quality = repaired, quality
     if not combined_quality["passed"]:
         codes = {f.get("code") for f in combined_quality["findings"]}
         m = combined_quality["metrics"]
-        # Both halves already passed their own segment gate (we only reach here
-        # when any_failed is False), so the recombined whole has adequate content
-        # coverage. A whole-chunk trigram dip when trigram is the ONLY defect is a
+        # Both halves passed their own segment gate. A whole-chunk trigram dip when trigram is the ONLY defect is a
         # split-seam artifact, not lost content - accept it if it still clears the
         # trigram-only near-miss floor rather than discarding two good halves.
         # Recall / ratio / cyrillic / duplicate defects are NOT waived (real).
-        if is_segment_near_miss(combined_quality):
+        if is_segment_quality_accepted(combined_quality, allow_near_miss=True):
             if _has_missing_run(combined_quality):
                 print(get_missing_run_warning(combined_quality), flush=True)
             print(f"  Adaptive split (segment) recombination accepted: both halves "
@@ -2345,9 +2518,32 @@ def segment_chunk_adaptively(client, model_name, chunk, params,
         # trigram-seam brittleness from real content loss / duplication.
         print(f"  Adaptive split (segment) recombination REJECTED: codes={sorted(codes)} "
               f"metrics={m}")
-        return _resolved_near_miss(near_miss, resolution_sink)
+        return exhausted([{"failure_codes": sorted(codes), "stop_reason": "recombination_rejected",
+                           "split_seam": {"left_end": piece_start + starts[0] + len(parts[0]),
+                                          "right_start": piece_start + starts[1],
+                                          "failure_codes": sorted(codes)},
+                           "rejection_evidence": get_chunk_rejection_evidence(combined_quality, piece_start)}])
     _record_resolution(resolution_sink, "adaptive_split")
     return combined
+
+
+def get_blocking_codes(blockers):
+    return {code for item in blockers for code in item.get("failure_codes", ()) if code} or {"segment_exhausted"}
+
+
+def get_segment_stop_reason(blocker):
+    reason = blocker.get("stop_reason")
+    if reason == "adaptive_split":
+        return "split_exhausted"
+    if reason:
+        return reason
+    if blocker.get("outcome") == "api_error":
+        return "api_error"
+    if "reasoning_overflow" in blocker.get("failure_codes", ()):
+        return "reasoning_overflow"
+    if blocker.get("finish_reason") == "length":
+        return "token_budget_exhausted"
+    return "retries_exhausted"
 
 
 def should_rescue_with_context(failure_codes):
@@ -2488,6 +2684,12 @@ REPORT_SUBJECT_QUOTE_CUT_PLAN = 'report_subject_quote_roles_bounded_splits'
 AUTO_QUOTE_CUT_PLAN = 'parse_agreement_quote_roles_bounded_splits'
 TAIL_AUTO_CUT_PLAN = 'tail_parse_agreement_quote_roles_bounded_splits'
 TAIL_RANK_CUT_PLAN = 'tail_event_phrase_rank_bounded_splits'
+BINARY_TAIL_AUTO_CUT_PLAN = 'binary_tail_parse_agreement_quote_roles_bounded_splits'
+BINARY_TAIL_RANK_CUT_PLAN = 'binary_tail_event_phrase_rank_bounded_splits'
+CONTEXT_BINARY_AUTO_CUT_PLAN = 'context_binary_tail_parse_agreement_quote_roles_bounded_splits'
+CONTEXT_BINARY_RANK_CUT_PLAN = 'context_binary_tail_event_phrase_rank_bounded_splits'
+NATIVE_CUT_PLAN_KEY = 'native_cut_plan'
+NATIVE_CONTEXT_CUT_PLAN = 'context_original_cuts'
 # Native CLI without cut relocation still needs a durable segmentation policy.
 GROUNDED_NATIVE_QUOTE_PLAN = 'grounded_quote_roles_original_cuts'
 ATTACHED_NATIVE_QUOTE_PLAN = 'attached_quote_roles_original_cuts'
@@ -2514,11 +2716,16 @@ ATTACHED_QUALIFIER_NATIVE_QUOTE_PLAN = 'attached_qualifier_quote_roles_original_
 TIMED_QUALIFIER_NATIVE_QUOTE_PLAN = 'timed_qualifier_quote_roles_original_cuts'
 MATRIX_REPORT_NATIVE_QUOTE_PLAN = 'matrix_report_quote_roles_original_cuts'
 REPORT_SUBJECT_NATIVE_QUOTE_PLAN = 'report_subject_quote_roles_original_cuts'
-NATIVE_AUTO_QUOTE_PLAN = 'parse_agreement_quote_roles_original_cuts'
+PARSE_AGREEMENT_NATIVE_QUOTE_PLAN = 'parse_agreement_quote_roles_original_cuts'
+NATIVE_AUTO_QUOTE_PLAN = 'context_parse_agreement_quote_roles_original_cuts'
 NATIVE_QUOTE_PLANS = (GROUNDED_NATIVE_QUOTE_PLAN, ATTACHED_NATIVE_QUOTE_PLAN,
                       GOVERNING_NATIVE_QUOTE_PLAN, CLAUSE_NATIVE_QUOTE_PLAN,
                       READING_NATIVE_QUOTE_PLAN, BOUND_NATIVE_QUOTE_PLAN,
-                      READER_EVENT_NATIVE_QUOTE_PLAN, ADJACENT_NATIVE_QUOTE_PLAN, REFERENCE_NATIVE_QUOTE_PLAN, SCOPED_NATIVE_QUOTE_PLAN, CONTEXT_NATIVE_QUOTE_PLAN, UTTERANCE_NATIVE_QUOTE_PLAN, DEVICE_NATIVE_QUOTE_PLAN, EVENT_NATIVE_QUOTE_PLAN, TIME_NATIVE_QUOTE_PLAN, ASSERTION_NATIVE_QUOTE_PLAN, MAIN_CLAUSE_NATIVE_QUOTE_PLAN, ASIDE_SPAN_NATIVE_QUOTE_PLAN, ORDERED_ASIDE_NATIVE_QUOTE_PLAN, HOST_PREDICATE_NATIVE_QUOTE_PLAN, QUALIFIED_PREDICATE_NATIVE_QUOTE_PLAN, ATTACHED_QUALIFIER_NATIVE_QUOTE_PLAN, TIMED_QUALIFIER_NATIVE_QUOTE_PLAN, MATRIX_REPORT_NATIVE_QUOTE_PLAN, REPORT_SUBJECT_NATIVE_QUOTE_PLAN, NATIVE_AUTO_QUOTE_PLAN)
+                      READER_EVENT_NATIVE_QUOTE_PLAN, ADJACENT_NATIVE_QUOTE_PLAN, REFERENCE_NATIVE_QUOTE_PLAN, SCOPED_NATIVE_QUOTE_PLAN, CONTEXT_NATIVE_QUOTE_PLAN, UTTERANCE_NATIVE_QUOTE_PLAN, DEVICE_NATIVE_QUOTE_PLAN, EVENT_NATIVE_QUOTE_PLAN, TIME_NATIVE_QUOTE_PLAN, ASSERTION_NATIVE_QUOTE_PLAN, MAIN_CLAUSE_NATIVE_QUOTE_PLAN, ASIDE_SPAN_NATIVE_QUOTE_PLAN, ORDERED_ASIDE_NATIVE_QUOTE_PLAN, HOST_PREDICATE_NATIVE_QUOTE_PLAN, QUALIFIED_PREDICATE_NATIVE_QUOTE_PLAN, ATTACHED_QUALIFIER_NATIVE_QUOTE_PLAN, TIMED_QUALIFIER_NATIVE_QUOTE_PLAN, MATRIX_REPORT_NATIVE_QUOTE_PLAN, REPORT_SUBJECT_NATIVE_QUOTE_PLAN, PARSE_AGREEMENT_NATIVE_QUOTE_PLAN, NATIVE_AUTO_QUOTE_PLAN)
+NATIVE_CONTEXT_PLANS = (NATIVE_CONTEXT_CUT_PLAN, NATIVE_AUTO_QUOTE_PLAN)
+_CONTEXT_BINARY_PLANS = (CONTEXT_BINARY_AUTO_CUT_PLAN, CONTEXT_BINARY_RANK_CUT_PLAN)
+_BINARY_CUT_PLANS = (BINARY_TAIL_AUTO_CUT_PLAN, BINARY_TAIL_RANK_CUT_PLAN, *_CONTEXT_BINARY_PLANS)
+_CONTEXT_SIZED_PLANS = (*_CONTEXT_BINARY_PLANS, *NATIVE_CONTEXT_PLANS)
 _RANK_BOUNDARY_POLICIES = {
     DEVICE_QUOTE_CUT_PLAN: 'event_phrase',
     MATRIX_REPORT_QUOTE_CUT_PLAN: 'event_phrase',
@@ -2537,6 +2744,10 @@ _RANK_BOUNDARY_POLICIES = {
     AUTO_QUOTE_CUT_PLAN: 'event_phrase',
     TAIL_AUTO_CUT_PLAN: 'event_phrase',
     TAIL_RANK_CUT_PLAN: 'event_phrase',
+    BINARY_TAIL_AUTO_CUT_PLAN: 'event_phrase',
+    BINARY_TAIL_RANK_CUT_PLAN: 'event_phrase',
+    CONTEXT_BINARY_AUTO_CUT_PLAN: 'event_phrase',
+    CONTEXT_BINARY_RANK_CUT_PLAN: 'event_phrase',
     CONTEXT_QUOTE_CUT_PLAN: 'event_phrase',
     SCOPED_QUOTE_CUT_PLAN: 'event_phrase',
     REFERENCE_QUOTE_CUT_PLAN: 'event_phrase',
@@ -2581,15 +2792,44 @@ _SAVED_CUT_PLANS = (BOUNDED_CUT_PLAN, EXECUTION_CUT_PLAN, EXECUTION_SPLIT_CUT_PL
                     VERIFIED_SPLIT_CUT_PLAN, TITLE_AWARE_CUT_PLAN, *_RANK_BOUNDARY_POLICIES)
 
 
+def is_spec_literal_source_preserving(spec):
+    """True when the admitted run asked for literal source-preserving Step 1.
+
+    The run's options carry the choice, not its params: the worker and
+    recovery both read it here (Rule 15)."""
+    return bool((spec.get("options") or {}).get("literal_source_preserving", False))
+
+
+class UnreadableCutPlanError(ValueError):
+    """A saved run names a cut plan this build does not know, or two at once."""
+
+
 def get_source_cut_plan(spec):
     if spec and "auto_quote_policy" in spec:
-        if spec["auto_quote_policy"] not in NATIVE_QUOTE_PLANS or "relocate_source_cuts" in spec:
-            raise ValueError("Saved generation checkpoint has an unknown or conflicting quote policy.")
+        if (spec["auto_quote_policy"] not in NATIVE_QUOTE_PLANS
+                or "relocate_source_cuts" in spec or NATIVE_CUT_PLAN_KEY in spec):
+            raise UnreadableCutPlanError("Saved generation checkpoint has an unknown or conflicting quote policy.")
         return spec["auto_quote_policy"]
+    if spec and NATIVE_CUT_PLAN_KEY in spec:
+        if spec[NATIVE_CUT_PLAN_KEY] != NATIVE_CONTEXT_CUT_PLAN or "relocate_source_cuts" in spec:
+            raise UnreadableCutPlanError("Saved generation checkpoint has an unknown or conflicting cut plan.")
+        return spec[NATIVE_CUT_PLAN_KEY]
     value = (spec or {}).get('relocate_source_cuts')
     if value is True:
         return LEGACY_CUT_PLAN
     return value if value in _SAVED_CUT_PLANS else False
+
+
+def get_checkpoint_cut_plan(identity):
+    """-> the cut plan a saved checkpoint names, for every route that may resume it (#3646).
+
+    A plan this build cannot read raises: read as "no plan", it would look
+    like another job, and that job would start over the saved work."""
+    stored = identity.get('relocate_source_cuts')
+    if not (stored is None or isinstance(stored, bool)
+            or stored in _SAVED_CUT_PLANS):
+        raise UnreadableCutPlanError('Saved generation checkpoint has an unknown cut plan.')
+    return get_source_cut_plan(identity)
 
 
 def is_verified_split_plan(plan):
@@ -2609,6 +2849,8 @@ def get_saved_cut_plan(plan, *, params=None):
 def get_saved_plan_fields(plan, *, params=None):
     if plan in NATIVE_QUOTE_PLANS:
         fields = {"auto_quote_policy": plan}
+    elif plan == NATIVE_CONTEXT_CUT_PLAN:
+        fields = {NATIVE_CUT_PLAN_KEY: plan}
     else:
         fields = {"relocate_source_cuts": get_saved_cut_plan(plan, params=params)} if plan else {}
     policy = get_segment_auto_quote_policy(params, plan) if params is not None else get_auto_quote_policy(plan)
@@ -2617,6 +2859,39 @@ def get_saved_plan_fields(plan, *, params=None):
         # are part of the policy: a different parser is a different job.
         fields["auto_quote_parser"] = get_parser_identity()
     return fields
+
+
+# Which Step 1 reply estimate planned a saved chunk layout (#3433). A new run
+# plans with the Chinese/Japanese-aware estimate; a layout saved without this
+# field was planned with characters / 3 and is replayed with it.
+OUTPUT_ESTIMATE_KEY = "segment_output_estimate"
+UNSPACED_OUTPUT_ESTIMATE = "unspaced_v1"
+
+
+def get_layout_output_estimate(saved):
+    """-> True when the saved run's chunk layout was planned with the unspaced estimate.
+
+    `saved` is a receipt spec or checkpoint fingerprint. This is the one place
+    that decides which estimate replays a saved layout (Rule 15); a new run
+    passes True itself.
+    """
+    value = (saved or {}).get(OUTPUT_ESTIMATE_KEY)
+    if value is None:
+        return False
+    if value != UNSPACED_OUTPUT_ESTIMATE:
+        raise ValueError("Saved generation layout has an unknown output estimate.")
+    return True
+
+
+def get_output_estimate_fields(count_unspaced_scripts, source_text):
+    """-> the field a saved layout records, or {} when both estimates agree.
+
+    Text without a counted character gets the same estimate either way, so its
+    receipts and checkpoints stay exactly what they were before #3433.
+    """
+    if count_unspaced_scripts and _UNSPACED_SCRIPT_CHARACTER.search(source_text):
+        return {OUTPUT_ESTIMATE_KEY: UNSPACED_OUTPUT_ESTIMATE}
+    return {}
 
 
 def get_inert_parser_fields(saved, plan, params):
@@ -2688,7 +2963,50 @@ def get_auto_quote_policy(plan):
         return EVENT_AUTO_QUOTE_ROLES
     if plan in (UTTERANCE_QUOTE_CUT_PLAN, UTTERANCE_NATIVE_QUOTE_PLAN):
         return UTTERANCE_AUTO_QUOTE_ROLES
-    return plan is True or plan in (AUTO_QUOTE_CUT_PLAN, TAIL_AUTO_CUT_PLAN, NATIVE_AUTO_QUOTE_PLAN)
+    return plan is True or plan in (
+        AUTO_QUOTE_CUT_PLAN, TAIL_AUTO_CUT_PLAN, BINARY_TAIL_AUTO_CUT_PLAN,
+        CONTEXT_BINARY_AUTO_CUT_PLAN, PARSE_AGREEMENT_NATIVE_QUOTE_PLAN, NATIVE_AUTO_QUOTE_PLAN)
+
+
+def _is_sha256(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def get_start_over_advice(output_path):
+    """-> what a refusal says after its reason: the work is safe, and how to begin again on purpose.
+
+    Start over replaces only the app's active book, so no other output is sent
+    there. That book needs it: once the file of a run with a receipt is gone,
+    Generate and Retry refuse."""
+    data_dir = get_runtime_data_dir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    app = "use Start over in the app. From the command line, " if is_active_script_output(
+        data_dir, str(output_path)) else ""
+    return (f"It was preserved. To begin again, {app}move or delete "
+            f"{get_safe_file_name(three_pass_checkpoint_path(output_path))}, next to the output file, and run again.")
+
+
+def validate_checkpoint_fingerprint(identity, output_path):
+    """Refuse a saved identity that no build writes (#3645, #3646).
+
+    Another job may write over the saved work only after this passes: a
+    damaged identity, or a cut plan or size estimate this build does not know,
+    may still belong to this book."""
+    try:
+        if isinstance(identity, dict):
+            get_checkpoint_cut_plan(identity)
+            get_layout_output_estimate(identity)
+        if not (isinstance(identity, dict) and identity.get("pipeline") == "three_pass"
+                and _is_sha256(identity.get("source_sha256"))
+                # The first build saved its chunk size and no settings hash.
+                and (_is_sha256(identity.get("settings_sha256")) or (
+                    "settings_sha256" not in identity and type(identity.get("chunk_size")) is int))
+                and "model_name" in identity and isinstance(identity["model_name"], (str, type(None)))
+                and isinstance(identity.get("model_binding", {}), dict)
+                and isinstance(identity.get("auto_quote_parser", ""), str)
+                and not any(value is None for key, value in identity.items() if key != "model_name")):
+            raise ValueError("Saved generation checkpoint has an invalid fingerprint.")
+    except ValueError as error:
+        raise type(error)(f"{error} {get_start_over_advice(output_path)}") from error
 
 
 def get_output_source_cut_plan(output_path, source_text, default_plan):
@@ -2702,46 +3020,77 @@ def get_output_source_cut_plan(output_path, source_text, default_plan):
         raise ValueError("Saved progress belongs to an admitted run spec; it was preserved.")
     identity = checkpoint.get('fingerprint')
     if (not isinstance(identity, dict) or identity.get('pipeline') != 'three_pass'
-            or any(not isinstance(identity.get(key), str) or not re.fullmatch(r'[0-9a-f]{64}', identity[key])
-                   for key in ('source_sha256', 'settings_sha256'))):
-        raise ValueError('Saved generation checkpoint has an invalid fingerprint.')
+            or any(not _is_sha256(identity.get(key)) for key in ('source_sha256', 'settings_sha256'))):
+        raise ValueError('Saved generation checkpoint has an invalid fingerprint. '
+                         + get_start_over_advice(output_path))
     if identity['source_sha256'] != hashlib.sha256(source_text.encode('utf-8')).hexdigest():
         return default_plan, None, None
-    stored = identity.get('relocate_source_cuts')
-    if not (stored is None or isinstance(stored, bool)
-            or stored in _SAVED_CUT_PLANS):
-        raise ValueError('Saved generation checkpoint has an unknown cut plan.')
+    validate_checkpoint_fingerprint(identity, output_path)
+    plan = get_checkpoint_cut_plan(identity)
     validate_three_pass_checkpoint(checkpoint)
-    return get_source_cut_plan(identity), checkpoint, digest
+    return plan, checkpoint, digest
+
+
+def get_fresh_native_cut_plan(chunk_size, params):
+    """Return the cut policy for a fresh native (unrelocated) run."""
+    if get_segment_auto_quote_policy(params):
+        return NATIVE_AUTO_QUOTE_PLAN
+    if params.context_length and params.segmentation != "quotes" and (
+            chunk_size <= 30000 or get_initial_reasoning_allowance(params)):
+        return NATIVE_CONTEXT_CUT_PLAN
+    return False
 
 
 def get_context_cut_plan(plan, chunk_size, params):
-    """Version only new large targets. Older receipts replay their original budget."""
-    if plan is True and chunk_size > 30000 and params.context_length:
-        return TAIL_AUTO_CUT_PLAN if get_segment_auto_quote_policy(params, plan) is True else TAIL_RANK_CUT_PLAN
+    """Version fresh context-sized layouts. Saved plans retain their original cuts."""
+    if plan is True and params.context_length and (chunk_size > 30000 or params.segmentation != "quotes"):
+        return (CONTEXT_BINARY_AUTO_CUT_PLAN if get_segment_auto_quote_policy(params, plan) is True
+                else CONTEXT_BINARY_RANK_CUT_PLAN)
     return plan
 
 
-def get_segment_chunk_records(source_text, chunk_size, params, *, relocate_source_cuts=False):
-    """Bound opt-in large Pass-1 targets with the same prompt/output budget."""
+def get_segment_chunk_records(source_text, chunk_size, params, *, relocate_source_cuts=False,
+                              count_unspaced_scripts=True, context_windows=None):
+    """Bound Pass-1 targets with the same prompt/output budget.
+
+    count_unspaced_scripts picks the Step 1 reply estimate: True for a new run,
+    and get_layout_output_estimate(saved) when replaying a saved layout (#3433).
+    """
+    return _get_segment_chunk_plan(
+        source_text, chunk_size, params, relocate_source_cuts=relocate_source_cuts,
+        count_unspaced_scripts=count_unspaced_scripts, context_windows=context_windows)[0]
+
+
+def _get_segment_chunk_plan(source_text, chunk_size, params, *, relocate_source_cuts=False,
+                            count_unspaced_scripts=True, context_windows=None):
+    """Return (records, cached_forecast_or_None) for get_segment_chunk_records and planners."""
     relocate_source_cuts = get_context_cut_plan(relocate_source_cuts, chunk_size, params)
-    count_tail = relocate_source_cuts in (TAIL_AUTO_CUT_PLAN, TAIL_RANK_CUT_PLAN)
+    binary_search = relocate_source_cuts in _BINARY_CUT_PLANS
+    context_sized_plan = relocate_source_cuts in _CONTEXT_SIZED_PLANS
+    count_tail = binary_search or relocate_source_cuts in (TAIL_AUTO_CUT_PLAN, TAIL_RANK_CUT_PLAN)
     if relocate_source_cuts:
         params = replace(params, auto_quote_roles=get_auto_quote_policy(relocate_source_cuts))
-    if relocate_source_cuts in NATIVE_QUOTE_PLANS:
+    if context_sized_plan:
+        params = replace(params, reasoning_allowance=get_initial_reasoning_allowance(params))
+    if relocate_source_cuts in NATIVE_QUOTE_PLANS or relocate_source_cuts == NATIVE_CONTEXT_CUT_PLAN:
         relocate_source_cuts = False
     relocate = relocate_source_cuts and (params.quoted_must_be_spoken or params.unquoted_must_be_narrator)
     legacy = relocate_source_cuts == LEGACY_CUT_PLAN
-    size_to_context = chunk_size > 30000 and params.context_length
+    # Old small-target plans (relocated or native) were issued without context
+    # sizing. Only versioned context-sized plans shrink <= 30,000 targets.
+    small_target = chunk_size <= 30000
+    size_to_context = params.context_length and (not small_target or context_sized_plan)
+    if small_target and size_to_context:
+        count_tail = True
     if not size_to_context and (not relocate or legacy):
         return split_into_chunk_records(source_text, max_size=chunk_size,
                                         relocate_source_cuts=relocate, legacy_spelling=legacy,
-                                        allow_split=False, verify_relocated_seams=False)
+                                        allow_split=False, verify_relocated_seams=False), None
     size = chunk_size
     fresh = bool(relocate and not legacy and relocate_source_cuts != BOUNDED_CUT_PLAN)
     allow_split = bool(fresh and relocate_source_cuts != EXECUTION_CUT_PLAN)
 
-    def fits_context(text, analysis=None):
+    def fits_context(text, analysis=None, *, context_only=False):
         if not count_tail and (not relocate or legacy):
             # Preserve the historical large-target plan used by older receipts.
             system_prompt, user_template = load_segment_prompts()
@@ -2750,11 +3099,18 @@ def get_segment_chunk_records(source_text, chunk_size, params, *, relocate_sourc
         else:
             system_prompt, user_template = get_segment_request_prompts(
                 params, chunk=text, quote_analysis=analysis if grounded else None)
-        output_tokens = resolve_completion_ceiling(len(text.split()), params, source_text=text)
+        output_tokens = resolve_completion_ceiling(len(text.split()), params, source_text=text,
+                                                   count_unspaced_scripts=count_unspaced_scripts)
         if (fresh and params.request_output_ceiling is not None
                 and params.request_output_ceiling < output_tokens + max(0, params.reasoning_allowance or 0)):
             return False
         user_prompt = get_segment_user_prompt(user_template.format(chunk=text), analysis if count_tail else None)
+        if context_only:
+            # Profile output overflow has its own refusal and suggested-size
+            # path. Keep the chosen target when only that ceiling is exceeded.
+            return does_request_fit_context(system_prompt, user_prompt,
+                                            replace(params, hard_max_tokens=params.context_length),
+                                            output_tokens, allow_retry_growth=True)
         return does_request_fit_context(system_prompt, user_prompt, params, output_tokens, allow_retry_growth=fresh)
 
     # Sealed layouts used the quote grammar of their issuing planner.
@@ -2763,12 +3119,12 @@ def get_segment_chunk_records(source_text, chunk_size, params, *, relocate_sourc
 
     grounded = _is_grounded_quote_policy(get_segment_auto_quote_policy(params))
 
-    def fits_pass_one(text, analysis):
+    def fits_pass_one(text, analysis, *, context_only=False):
         regions, _ = quote_regions_decision(params.segmentation, text, analysis,
                                              params.quoted_must_be_spoken, params.unquoted_must_be_narrator,
                                              title_context=mixed_siblings, auto_quote_roles=params.auto_quote_roles,
                                              model_system=is_model_system_allowed(params))
-        return regions is not None or fits_context(text, analysis)
+        return regions is not None or fits_context(text, analysis, context_only=context_only)
 
     def fits_pieces(pieces, index, prior_text, last):
         nonlocal cursor, depth, prior_analysis
@@ -2814,58 +3170,380 @@ def get_segment_chunk_records(source_text, chunk_size, params, *, relocate_sourc
             piece_depth = analysis['final_depth']
         return True
 
-    def fits_layout(records):
+    def eval_layout(records):
         if not count_tail and (not fresh or params.segmentation == 'llm'):
-            return all(fits_context(record['text']) for record in records)
+            return len(records) if all(fits_context(record['text']) for record in records) else None
         if params.segmentation == 'quotes':
-            return True
+            return 0
         chunks = [record["text"] for record in records]
         analyses = iter_chunk_quote_analyses(chunks, auto_quote_roles=get_segment_auto_quote_policy(params),
                                              mixed_siblings=mixed_siblings, bracket_roles=params.bracket_roles)
-        for text, analysis in zip(chunks, analyses):
-            if not fits_pass_one(text, analysis):
-                return False
-        return True
+        for text, analysis in zip(chunks, analyses, strict=True):
+            if not fits_pass_one(text, analysis, context_only=small_target):
+                return None
+        return len(chunks)
 
-    while True:
+    def fits_layout(records):
+        return eval_layout(records) is not None
+
+    cursor = depth = 0
+    prior_analysis = {}
+    planned = {}
+
+    def plan_for(target):
+        nonlocal cursor, depth, prior_analysis
+        cached = planned.get(target)
+        if cached is not None:
+            return cached
         cursor = depth = 0
         prior_analysis = {}
-        records = split_into_chunk_records(
-            source_text, max_size=size, relocate_source_cuts=relocate, legacy_spelling=legacy,
+        result = split_into_chunk_records(
+            source_text, max_size=target, relocate_source_cuts=relocate, legacy_spelling=legacy,
             fits_relocated_chunk=fits_context if relocate_source_cuts == BOUNDED_CUT_PLAN else None,
             fits_relocated_group=fits_pieces if fresh else None,
             allow_split=allow_split,
             verify_relocated_seams=is_verified_split_plan(relocate_source_cuts),
             protect_abbreviated_ranks=relocate_source_cuts != VERIFIED_SPLIT_CUT_PLAN,
             rank_boundary_policy=rank_policy)
+        planned[target] = result
+        return result
+
+    if binary_search and size_to_context:
+        eval_cache = {}
+
+        def eval_target(target):
+            cached = eval_cache.get(target)
+            if cached is not None:
+                return cached
+            records = plan_for(target)
+            if params.segmentation == 'quotes':
+                metrics = {
+                    'records': records, 'pass1_ok': True, 'unresolved': 0,
+                    'rescue_ok': True, 'rescue_cov': 0, 'step1_tot': 0,
+                    'pass2_ok': True, 'chunks': None, 'analyses': None, 'entries': None,
+                }
+                eval_cache[target] = metrics
+                return metrics
+            chunks = [record["text"] for record in records]
+            # Keep iter_chunk_quote_analyses lazy so failing layouts short-circuit
+            # on the first oversized chunk instead of analyzing the whole book (L-E).
+            seen_analyses = []
+
+            def lazy_analyses():
+                for analysis in iter_chunk_quote_analyses(
+                        chunks, auto_quote_roles=get_segment_auto_quote_policy(params),
+                        mixed_siblings=mixed_siblings, bracket_roles=params.bracket_roles):
+                    seen_analyses.append(analysis)
+                    yield analysis
+
+            rescue_ok = True
+            rescue_cov = 0
+            step1_tot = 0
+
+            def on_unresolved(index, chunk, analysis):
+                nonlocal rescue_ok, rescue_cov, step1_tot
+                if not fits_context(chunk, analysis, context_only=small_target):
+                    return False
+                step1_tot += len(chunk)
+                segment_system, _ = get_segment_request_prompts(
+                    params, chunk=chunk, quote_analysis=analysis if grounded else None)
+                has_rescue = False
+                for user in _iter_layout_rescue_windows(chunks, index, segment_system, params, context_windows):
+                    has_rescue = True
+                    if rescue_ok and _get_rescue_request_budget(
+                            chunk, len(segment_system), user, params,
+                            saved_estimate=True, count_unspaced_scripts=count_unspaced_scripts) is None:
+                        rescue_ok = False
+                if has_rescue:
+                    rescue_cov += len(chunk)
+                return True
+
+            # In Model-only mode, defer collecting predicted Pass 2 entries (which runs
+            # validate_segment_quality per chunk) until exact Pass 2 verification is needed.
+            # In Auto mode, quote_regions_decision already runs per chunk, so collect entries
+            # now and reuse the forecast in _get_three_pass_quote_plan (L-E).
+            collect_now = params.segmentation != 'llm'
+            forecast = _forecast_quote_plan_entries(
+                chunks, params, analyses=lazy_analyses(), title_context=mixed_siblings,
+                on_unresolved=on_unresolved, collect_entries=collect_now)
+            if forecast is None:
+                metrics = {
+                    'records': records, 'pass1_ok': False, 'unresolved': None,
+                    'rescue_ok': False, 'rescue_cov': 0, 'step1_tot': 0,
+                    'pass2_ok': False, 'chunks': None, 'analyses': None,
+                    'entries': None, 'forecast': None,
+                }
+            else:
+                metrics = {
+                    'records': records, 'pass1_ok': True, 'unresolved': len(forecast[1]),
+                    'rescue_ok': rescue_ok, 'rescue_cov': rescue_cov, 'step1_tot': step1_tot,
+                    'pass2_ok': None, 'chunks': chunks, 'analyses': seen_analyses,
+                    'entries': forecast[0] if collect_now else None,
+                    'forecast': forecast if collect_now else None,
+                }
+            eval_cache[target] = metrics
+            return metrics
+
+        def get_pass2_ok(metrics):
+            if metrics['pass2_ok'] is not None:
+                return metrics['pass2_ok']
+            entries = metrics['entries']
+            if entries is None:
+                forecast = _forecast_quote_plan_entries(
+                    metrics['chunks'], params, analyses=metrics['analyses'],
+                    title_context=mixed_siblings, collect_entries=True)
+                entries = forecast[0]
+                metrics['entries'] = entries
+                metrics['forecast'] = forecast
+            # Lower bound: uses default attribution settings (cast=None, narrator=None,
+            # attribute_context_chars=0); preflight re-checks with the run's settings.
+            ok = does_attribute_layout_fit(source_text, entries, params)
+            metrics['pass2_ok'] = ok
+            return ok
+
+        def cached_plan_meta(metrics):
+            if metrics is None or not mixed_siblings:
+                return None
+            return {
+                'analyses': metrics['analyses'],
+                'forecast': metrics.get('forecast'),
+                'auto_quote_roles': params.auto_quote_roles,
+            }
+
+        def passes_checks(metrics, check_rescue_preflight, min_rescue_share, *, check_pass2=True):
+            if not metrics['pass1_ok']:
+                return False
+            if check_rescue_preflight and not metrics['rescue_ok']:
+                return False
+            if min_rescue_share is not None:
+                req_cov, req_tot = min_rescue_share
+                if metrics['step1_tot'] and metrics['rescue_cov'] * req_tot < req_cov * metrics['step1_tot']:
+                    return False
+            return get_pass2_ok(metrics) if check_pass2 else True
+
+        top = eval_target(chunk_size)
+        if top['pass1_ok'] and (small_target or (top['rescue_ok'] and get_pass2_ok(top))):
+            return top['records'], cached_plan_meta(top)
+
+        # Compute main's Pass-1 halving layout once so binary planning never
+        # exceeds main's chunk count, Step 1 calls, or rescue coverage share
+        # (M-A, M-C, Rule 9 parity).
+        main_metrics = None
+        main_size = chunk_size
+        if top['pass1_ok']:
+            main_metrics = top
+        else:
+            while main_size > 500:
+                main_size = max(500, main_size // 2)
+                cand = eval_target(main_size)
+                if cand['pass1_ok']:
+                    main_metrics = cand
+                    break
+
+        main_records = main_metrics['records'] if main_metrics is not None else None
+        main_unresolved = main_metrics['unresolved'] if main_metrics is not None else None
+        main_pass2_ok = None
+        main_rescue_share = (
+            (main_metrics['rescue_cov'], main_metrics['step1_tot'])
+            if main_metrics is not None and main_metrics['step1_tot'] > 0
+            else None
+        )
+
+        # Descend a fixed chunk_size-independent anchor ladder so settings above
+        # the fitting ceiling share the same [low, high) bracket and converge.
+        anchors = [a for a in (500, 1000, 2000, 4000, 8000, 16000, 30001) if a < chunk_size]
+        anchor = 60000
+        while anchor < chunk_size:
+            anchors.append(anchor)
+            anchor *= 2
+
+        def search_binary(check_rescue_preflight, min_rescue_share, *, check_pass2=True):
+            high = chunk_size
+            low = None
+            best_metrics = None
+            best_size = None
+
+            def consider(candidate_size, metrics):
+                nonlocal best_metrics, best_size
+                if (best_metrics is None
+                        or (metrics['unresolved'], len(metrics['records']), -candidate_size)
+                        < (best_metrics['unresolved'], len(best_metrics['records']), -best_size)):
+                    best_metrics, best_size = metrics, candidate_size
+
+            for candidate_size in reversed(anchors):
+                m = eval_target(candidate_size)
+                if passes_checks(m, check_rescue_preflight, min_rescue_share, check_pass2=check_pass2):
+                    low = candidate_size
+                    consider(low, m)
+                    break
+                high = candidate_size
+
+            if low is not None:
+                step = max(32, low // 32)
+                source_len = len(source_text)
+                while high - low > step:
+                    if math.ceil(source_len / high) >= len(best_metrics['records']):
+                        break
+                    mid = (low + high) // 2
+                    m = eval_target(mid)
+                    if passes_checks(m, check_rescue_preflight, min_rescue_share, check_pass2=check_pass2):
+                        low = mid
+                        consider(mid, m)
+                    else:
+                        high = mid
+            return best_metrics
+
+        def find_best(check_rescue_preflight, min_rescue_share):
+            # Fast path (L-E): search Pass 1 + rescue first and verify Pass 2 once
+            # on the winning candidate; only re-search with per-step Pass 2 checks
+            # when Pass 2 is actually the bottleneck.
+            fast = search_binary(check_rescue_preflight, min_rescue_share, check_pass2=False)
+            if fast is not None and get_pass2_ok(fast):
+                return fast
+            return search_binary(check_rescue_preflight, min_rescue_share, check_pass2=True)
+
+        # Preserve main's rescue-preflight fit (L-B) and rescue-coverage share
+        # (M-C) whenever main itself is admitted. Avoid evaluating main_pass2_ok
+        # when the unconstrained search already produces a rescue-fitting winner (L-E).
+        best_metrics = find_best(False, main_rescue_share)
+        if main_metrics is not None and main_metrics['rescue_ok']:
+            if best_metrics is None or not best_metrics['rescue_ok']:
+                main_pass2_ok = get_pass2_ok(main_metrics)
+                if main_pass2_ok:
+                    best_metrics = find_best(True, main_rescue_share)
+        if best_metrics is None and main_rescue_share is not None:
+            if main_pass2_ok is None and main_metrics is not None:
+                main_pass2_ok = get_pass2_ok(main_metrics)
+            if not main_pass2_ok:
+                best_metrics = find_best(False, None)
+
+        best_records = best_metrics['records'] if best_metrics is not None else None
+        best_unresolved = best_metrics['unresolved'] if best_metrics is not None else None
+        if main_records is not None:
+            if (best_records is None
+                    or len(best_records) > len(main_records)
+                    or best_unresolved > main_unresolved):
+                if main_pass2_ok is None:
+                    main_pass2_ok = get_pass2_ok(main_metrics)
+                if main_pass2_ok:
+                    return main_records, cached_plan_meta(main_metrics)
+        if best_records is not None:
+            return best_records, cached_plan_meta(best_metrics)
+        if main_records is not None:
+            return main_records, cached_plan_meta(main_metrics)
+        raise TokenBudgetError("Pass-1 source plus prompt/output does not fit; use a capable endpoint or reduce the prompt.")
+
+    while True:
+        records = plan_for(size)
         if not size_to_context or fits_layout(records):
-            return records
+            return records, None
         if legacy:
             original = split_into_chunk_records(source_text, max_size=size)
             if original != records and all(fits_context(record['text']) for record in original):
-                return original
+                return original, None
         if size <= 500:
             raise TokenBudgetError("Pass-1 source plus prompt/output does not fit; use a capable endpoint or reduce the prompt.")
         size = max(500, size // 2)
+
+
+def _verify_unmarked_checkpoint_layout(source_text, chunk_size, params, records, checkpoint, *,
+                                       count_unspaced_scripts=True, context_windows=None):
+    """Refuse an unmarked checkpoint whose saved work does not fit the legacy cut plan.
+
+    A context-sized native checkpoint records `native_cut_plan` (or
+    `auto_quote_policy`) outside `settings_sha256`. If that marker is lost,
+    `get_source_cut_plan` falls back to the legacy unrelocated layout. Verify
+    that the saved prefix (and any saved Step 1 failure text) actually matches
+    the legacy chunks whenever a fresh native context layout would cut the text
+    differently, rather than silently skipping or duplicating source words.
+    """
+    fresh_native = (NATIVE_AUTO_QUOTE_PLAN if get_segment_auto_quote_policy(params, True)
+                    else get_fresh_native_cut_plan(chunk_size, params))
+    if not fresh_native:
+        return
+    failed = checkpoint.get("failed")
+    has_failed_segment = (checkpoint.get("stage") == "segment_failed"
+                          and isinstance(failed, dict)
+                          and failed.get("pass") == "segment")
+    diagnostic_segments = [
+        failure for failure in checkpoint.get("diagnostic_failures", [])
+        if failure.get("pass") == "segment"]
+    saved_failures = [*([failed] if has_failed_segment else ()), *diagnostic_segments]
+    count = checkpoint["chunks_done"]
+    segmented = checkpoint["segmented"]
+    resolutions = checkpoint.get("resolutions")
+    chunk_counts = checkpoint.get("segment_chunk_counts")
+    if diagnostic_segments:
+        resume = checkpoint.get("diagnostic_segment_resume") or {}
+        count = resume.get("chunks_done", 0)
+        segmented = segmented[:resume.get("segmented_entries", 0)]
+        resolutions = resolutions[:count] if isinstance(resolutions, list) else resolutions
+        chunk_counts = chunk_counts[:count] if isinstance(chunk_counts, list) else chunk_counts
+    if count == 0 and not saved_failures:
+        return
+    chunks = [record["text"] for record in records]
+    try:
+        fresh_records, _ = _get_segment_chunk_plan(
+            source_text, chunk_size, params, relocate_source_cuts=fresh_native,
+            count_unspaced_scripts=count_unspaced_scripts, context_windows=context_windows)
+    except TokenBudgetError:
+        fresh_records = None
+    if fresh_records is not None and chunks == [record["text"] for record in fresh_records]:
+        return
+    for failure in saved_failures:
+        if "chunks_total" in failure and failure["chunks_total"] != len(chunks):
+            raise ValueError("Saved checkpoint does not match this cut plan; saved progress was preserved.")
+        if "source" in failure:
+            chunk_num = failure.get("chunk")
+            if (type(chunk_num) is not int or not (1 <= chunk_num <= len(chunks))
+                    or failure["source"] != chunks[chunk_num - 1]):
+                raise ValueError("Saved checkpoint does not match this cut plan; saved progress was preserved.")
+    if count == 0:
+        return
+    controls = vars(params)
+    quote_resolutions = get_step1_quote_resolutions(chunks, controls, count)
+    effective_resolutions = (get_missing_resolutions(quote_resolutions) if is_missing_resolutions(checkpoint)
+                             else resolutions[:count] if isinstance(resolutions, list) else resolutions)
+    if not is_completed_prefix_matching(
+            segmented, chunks, count,
+            auto_quote_roles=get_segment_auto_quote_policy(controls),
+            bracket_roles=controls.get("bracket_roles"),
+            model_system=is_model_system_allowed(controls),
+            segment_controls=controls,
+            quote_resolutions=quote_resolutions,
+            resolutions=effective_resolutions,
+            segment_chunk_counts=chunk_counts):
+        raise ValueError("Saved segmentation does not match this cut plan; saved progress was preserved.")
 
 
 def get_interrupted_checkpoint_cut(records, checkpoint, controls):
     """Check the accepted source prefix an interrupted native worker will reuse."""
     count = checkpoint['chunks_done']
     segmented = checkpoint['segmented']
+    resolutions = checkpoint.get('resolutions')
+    chunk_counts = checkpoint.get('segment_chunk_counts')
     if any(failure.get('pass') == 'segment' for failure in checkpoint.get('diagnostic_failures', [])):
         resume = checkpoint.get('diagnostic_segment_resume') or {}
         count = resume.get('chunks_done', 0)
         segmented = segmented[:resume.get('segmented_entries', 0)]
+        resolutions = resolutions[:count] if isinstance(resolutions, list) else resolutions
+        chunk_counts = chunk_counts[:count] if isinstance(chunk_counts, list) else chunk_counts
     cut = get_checkpoint_segment_cut(
         records, count, checkpoint['stage'],
         quoted_must_be_spoken=controls['quoted_must_be_spoken'],
         unquoted_must_be_narrator=controls['unquoted_must_be_narrator'])
-    if cut and not is_completed_prefix_matching(
-            segmented, [r['text'] for r in records], count,
-            auto_quote_roles=get_segment_auto_quote_policy(controls), bracket_roles=controls.get("bracket_roles"),
-            model_system=is_model_system_allowed(controls)):
-        raise ValueError('Saved segmentation does not match the interrupted source prefix.')
+    if cut:
+        chunks = [r['text'] for r in records]
+        quote_resolutions = get_step1_quote_resolutions(chunks, controls, count)
+        if is_missing_resolutions(checkpoint):
+            resolutions = get_missing_resolutions(quote_resolutions)
+        if not is_completed_prefix_matching(
+                segmented, chunks, count,
+                auto_quote_roles=get_segment_auto_quote_policy(controls), bracket_roles=controls.get("bracket_roles"),
+                model_system=is_model_system_allowed(controls), segment_controls=controls,
+                quote_resolutions=quote_resolutions,
+                resolutions=resolutions, segment_chunk_counts=chunk_counts):
+            raise ValueError('Saved segmentation does not match the interrupted source prefix.')
     return cut
 
 
@@ -2922,82 +3600,278 @@ def get_forecast_quote_entries(chunk, spans):
     return entries
 
 
-def _get_three_pass_quote_plan(source_text, settings, params, *, interrupted_checkpoint=None,
-                               check_source_cuts=False):
-    """Predict entries once using the execution quote-boundary policy."""
-    chunk_size = settings["chunk_size"]
-    plan = settings.get("relocate_source_cuts", True)
-    params = replace(params, auto_quote_roles=get_auto_quote_policy(plan))
-    records = get_segment_chunk_records(source_text, chunk_size, params, relocate_source_cuts=plan)
-    if interrupted_checkpoint is not None:
-        cut = get_interrupted_checkpoint_cut(records, interrupted_checkpoint, vars(params))
-        if cut:
-            raise SourceCutError(cut['message'])
-    chunks = [record["text"] for record in records]
+def _forecast_quote_plan_entries(chunks, params, *, analyses=None, records=None,
+                                 check_source_cuts=False, segmentation=None,
+                                 title_context=True, on_unresolved=None,
+                                 collect_entries=True):
+    """Forecast Pass 2 entries and unresolved Step 1 chunks from a chunk layout."""
+    segmentation = params.segmentation if segmentation is None else segmentation
     predicted_entries = []
     unresolved_analyses = {}
     chunks_without_quote_marks = 0
-    evidence = ParagraphCutEvidence(records) if check_source_cuts else None
-    analyses = iter_chunk_quote_analyses(chunks, auto_quote_roles=get_segment_auto_quote_policy(params),
-                                        bracket_roles=params.bracket_roles)
-    for index, (chunk, analysis) in enumerate(zip(chunks, analyses)):
-        if check_source_cuts:
+    evidence = ParagraphCutEvidence(records) if check_source_cuts and records is not None else None
+    if analyses is None:
+        analyses = iter_chunk_quote_analyses(
+            chunks, auto_quote_roles=get_segment_auto_quote_policy(params),
+            bracket_roles=params.bracket_roles)
+    for index, (chunk, analysis) in enumerate(zip(chunks, analyses, strict=True)):
+        if check_source_cuts and records is not None:
             cut = get_admitted_segment_cut(
-                records, index, paragraph_evidence=evidence, quoted_must_be_spoken=params.quoted_must_be_spoken,
+                records, index, paragraph_evidence=evidence,
+                quoted_must_be_spoken=params.quoted_must_be_spoken,
                 unquoted_must_be_narrator=params.unquoted_must_be_narrator)
             if cut:
                 raise SourceCutError(cut['message'])
         chunks_without_quote_marks += not _has_quote_mark(chunk)
         regions, _ = quote_regions_decision(
-            settings["segmentation"], chunk, analysis,
+            segmentation, chunk, analysis,
             params.quoted_must_be_spoken, params.unquoted_must_be_narrator,
+            title_context=title_context,
             auto_quote_roles=params.auto_quote_roles, model_system=is_model_system_allowed(params))
         if regions is None:
+            if on_unresolved is not None and not on_unresolved(index, chunk, analysis):
+                return None
             unresolved_analyses[index] = analysis
+            if not collect_entries:
+                continue
             # Model-only mode still sends Pass 1. Where both gates enforce
             # the quote boundaries, size later passes with those source rows.
             # So does a chunk Auto could not verify: its marks still split it
             # the way the pre-#2690 rule did (#2735).
-            if (settings["segmentation"] == "auto" and analysis.get("auto_quote_unverified")
+            if (segmentation == "auto" and analysis.get("auto_quote_unverified")
                     and analysis.get("unverified_quote_split") and params.quoted_must_be_spoken
                     and params.unquoted_must_be_narrator):
                 # A crossed paragraph blocks certification even with roles off.
                 # Keep the marks for sizing only. Pass 1 stays unresolved.
                 regions = analysis["regions"] or None
-            elif settings["segmentation"] == "llm" or analysis.get("auto_quote_unverified"):
+            elif segmentation == "llm" or analysis.get("auto_quote_unverified"):
                 regions, _ = quote_regions_decision(
-                    "auto", chunk, analysis, params.quoted_must_be_spoken, params.unquoted_must_be_narrator,
-                    auto_quote_roles=False)
-            elif (_is_grounded_quote_policy(get_segment_auto_quote_policy(params)) and (spans := analysis.get("auto_quote_spans"))):
+                    "auto", chunk, analysis, params.quoted_must_be_spoken,
+                    params.unquoted_must_be_narrator, auto_quote_roles=False)
+            elif (_is_grounded_quote_policy(get_segment_auto_quote_policy(params))
+                  and (spans := analysis.get("auto_quote_spans"))):
                 regions = get_forecast_quote_entries(chunk, spans)
+        if not collect_entries:
+            continue
         if regions is not None and params.bracket_roles:
             # Count the book's bracket choice in the forecast, as the run applies it (#2808).
             regions, _ = get_bracket_role_rows(chunk, regions, get_bracket_paragraphs(
                 chunk, analysis, params.bracket_roles))
         predicted_entries.extend(regions if regions is not None else [{"type": "SPOKEN", "text": chunk}])
+    return predicted_entries, unresolved_analyses, chunks_without_quote_marks
 
+
+def iter_planned_attribute_requests(source_text, predicted_entries, params, *,
+                                    cast=None, narrator=None, variant="default",
+                                    texts=None, attribute_batch_size=BATCH_SIZE,
+                                    attribute_context_chars=0, attribute_target_chars=0,
+                                    speaker_traits=False, check_only=False):
+    """Yield (system_prompt, user_prompt, output_tokens) for Pass 2 preflight,
+    or check singleton admission when check_only=True (shared by preflight and planner)."""
+    resolved = [get_deterministic_named_entry(entry, cast) for entry in predicted_entries]
+    initial_names = build_roster((entry for entry in resolved if entry is not None), source_text)
+    established = get_seeded_attribution_roster(initial_names, cast, narrator)
+    estimated_roster = established
+    narrator_indices = {index for index, entry in enumerate(resolved)
+                        if entry is not None and (entry["speaker"] == "NARRATOR"
+                                                  or is_bracket_system_row(entry))}
+    estimated_names = 0
+    attribute_batch_size = int(attribute_batch_size or BATCH_SIZE)
+    context_chars = int(attribute_context_chars or 0)
+    attribute_bounds = (get_entry_window_bounds(predicted_entries, attribute_batch_size, attribute_target_chars)
+                        if attribute_target_chars else None)
+    output_per_entry = 128 if speaker_traits else 24
+
+    def build_planned_attribute(current, roster=None):
+        contexts = get_missing_attribute_contexts(
+            predicted_entries, [index for index, _ in current], attribute_batch_size, attribute_bounds)
+        surround = build_window_surround(
+            predicted_entries, [index for index, _ in current], context_chars)
+        return get_attribute_sizing_request(
+            [entry for _, entry in current], params,
+            estimated_roster if roster is None else roster,
+            contexts, surround, variant, texts, cast)
+
+    if check_only:
+        singleton_output = max(256, output_per_entry)
+        exact_default_template = (
+            variant in (None, "default")
+            and not texts
+            and not params.attribute_user_prompt_template
+            and not params.user_prompt_template
+        )
+        n_entries = len(predicted_entries)
+        text_jlen_cache = {}
+        dict_jlen_cache = {}
+
+        def get_text_jlen(idx):
+            val = text_jlen_cache.get(idx)
+            if val is None:
+                e = predicted_entries[idx]
+                val = (len(json.dumps(e["type"], ensure_ascii=False))
+                       + len(json.dumps(e["text"], ensure_ascii=False)))
+                text_jlen_cache[idx] = val
+            return val
+
+        def get_dict_jlen(idx):
+            val = dict_jlen_cache.get(idx)
+            if val is None:
+                val = len(json.dumps(predicted_entries[idx], ensure_ascii=False))
+                dict_jlen_cache[idx] = val
+            return val
+
+        best_candidate = None
+        for indexed_batch in iter_unique_entry_batches(predicted_entries, attribute_batch_size, attribute_target_chars):
+            if any(resolved[index] is None for index, _ in indexed_batch):
+                pending = get_attribute_pending_entries(indexed_batch, resolved, narrator_indices, [])
+                if not exact_default_template:
+                    for index, entry in pending:
+                        system_prompt, user_prompt = build_planned_attribute([(index, entry)], roster=estimated_roster)
+                        if not does_request_fit_context(system_prompt, user_prompt, params, singleton_output,
+                                                        allow_retry_growth=True):
+                            raise TokenBudgetError("One attribute entry plus context/output does not fit; reduce extra context or use a capable endpoint.")
+                else:
+                    roster_len = len(", ".join(estimated_roster) or "(none yet)")
+                    for index, entry in pending:
+                        if attribute_bounds is None:
+                            win_start = index // attribute_batch_size * attribute_batch_size
+                            win_end = min(win_start + attribute_batch_size, n_entries)
+                        else:
+                            win_start, win_end = attribute_bounds[index]
+                        score = get_text_jlen(index) + roster_len
+                        if index - 1 >= win_start:
+                            score += 22 + get_dict_jlen(index - 1)
+                        if index + 1 < win_end:
+                            score += 18 + get_dict_jlen(index + 1)
+                        if context_chars:
+                            surround = build_window_surround(predicted_entries, [index], context_chars)
+                            if surround["before"]:
+                                score += len(SURROUND_BEFORE_HEADER) + len(surround["before"]) + 3
+                            if surround["after"]:
+                                score += len(SURROUND_AFTER_HEADER) + len(surround["after"]) + 3
+                        if best_candidate is None or score > best_candidate[0]:
+                            best_candidate = (score, index, entry, estimated_roster)
+                estimated_names += sum(resolved[index] is None for index, _ in pending)
+                if estimated_names:
+                    estimated_roster = [*established, "R" * min(4096, 32 * estimated_names)]
+        if best_candidate is not None:
+            _, index, entry, roster_snapshot = best_candidate
+            system_prompt, user_prompt = build_planned_attribute([(index, entry)], roster=roster_snapshot)
+            if not does_request_fit_context(system_prompt, user_prompt, params, singleton_output,
+                                            allow_retry_growth=True):
+                raise TokenBudgetError("One attribute entry plus context/output does not fit; reduce extra context or use a capable endpoint.")
+        return
+
+    for indexed_batch in iter_unique_entry_batches(predicted_entries, attribute_batch_size, attribute_target_chars):
+        if any(resolved[index] is None for index, _ in indexed_batch):
+            # The worker retains deterministic narration as evidence in an
+            # attribution window. Use the seeded roster on the first request.
+            pending = get_attribute_pending_entries(indexed_batch, resolved, narrator_indices, [])
+            work = [pending]
+            while work:
+                current = work.pop(0)
+                system_prompt, user_prompt = build_planned_attribute(current)
+                output_tokens = max(256, output_per_entry * len(current))
+                if not does_request_fit_context(system_prompt, user_prompt, params, output_tokens,
+                                                allow_retry_growth=True):
+                    if len(current) == 1:
+                        raise TokenBudgetError("One attribute entry plus context/output does not fit; reduce extra context or use a capable endpoint.")
+                    midpoint = len(current) // 2
+                    work[0:0] = [current[:midpoint], current[midpoint:]]
+                    continue
+                yield system_prompt, user_prompt, output_tokens
+            estimated_names += sum(resolved[index] is None for index, _ in pending)
+            if estimated_names:
+                estimated_roster = [*established, "R" * min(4096, 32 * estimated_names)]
+
+
+def does_attribute_layout_fit(source_text, predicted_entries, params, **kwargs):
+    """Return whether Pass 2 preflight admits every predicted attribution entry."""
+    if not params.context_length and not params.max_input_tokens:
+        return True
+    try:
+        for _ in iter_planned_attribute_requests(
+                source_text, predicted_entries, params, check_only=True, **kwargs):
+            pass
+    except TokenBudgetError:
+        return False
+    return True
+
+
+def _get_planning_context_windows(settings, context_windows=None):
+    """Resolve configured rescue windows from an explicit argument or settings dict."""
+    if context_windows is not None:
+        return context_windows
+    if settings:
+        if settings.get("context_windows") is not None:
+            return settings["context_windows"]
+        if settings.get("context_rescue_windows") is not None:
+            return settings["context_rescue_windows"]
+    return None
+
+
+def _get_three_pass_quote_plan(source_text, settings, params, *, interrupted_checkpoint=None,
+                               check_source_cuts=False, context_windows=None):
+    """Predict entries once using the execution quote-boundary policy."""
+    chunk_size = settings["chunk_size"]
+    plan = settings.get("relocate_source_cuts", True)
+    params = replace(params, auto_quote_roles=get_auto_quote_policy(plan))
+    context_windows = _get_planning_context_windows(settings, context_windows)
+    records, plan_meta = _get_segment_chunk_plan(
+        source_text, chunk_size, params, relocate_source_cuts=plan,
+        count_unspaced_scripts=settings.get("count_unspaced_scripts", True),
+        context_windows=context_windows)
+    if interrupted_checkpoint is not None:
+        if not plan:
+            _verify_unmarked_checkpoint_layout(
+                source_text, chunk_size, params, records, interrupted_checkpoint,
+                count_unspaced_scripts=settings.get("count_unspaced_scripts", True),
+                context_windows=context_windows)
+        cut = get_interrupted_checkpoint_cut(records, interrupted_checkpoint, vars(params))
+        if cut:
+            raise SourceCutError(cut['message'])
+    chunks = [record["text"] for record in records]
+    segmentation = settings["segmentation"]
+    can_reuse_meta = (
+        plan_meta is not None
+        and not check_source_cuts
+        and segmentation == params.segmentation
+        and plan_meta.get('auto_quote_roles') == params.auto_quote_roles
+    )
+    if can_reuse_meta and plan_meta.get('forecast') is not None:
+        predicted_entries, unresolved_analyses, chunks_without_quote_marks = plan_meta['forecast']
+    else:
+        cached_analyses = plan_meta.get('analyses') if can_reuse_meta else None
+        predicted_entries, unresolved_analyses, chunks_without_quote_marks = _forecast_quote_plan_entries(
+            chunks, params, analyses=cached_analyses, records=records,
+            check_source_cuts=check_source_cuts, segmentation=segmentation)
     return chunks, predicted_entries, unresolved_analyses, chunks_without_quote_marks
 
 
 def get_three_pass_planning_entries(source_text, settings, params, *, interrupted_checkpoint=None,
-                                    check_source_cuts=False):
+                                    check_source_cuts=False, context_windows=None):
     chunks, entries, unresolved, unmarked = _get_three_pass_quote_plan(
         source_text, settings, params, interrupted_checkpoint=interrupted_checkpoint,
-        check_source_cuts=check_source_cuts)
+        check_source_cuts=check_source_cuts,
+        context_windows=_get_planning_context_windows(settings, context_windows))
     return chunks, entries, [chunks[i] for i in unresolved], unmarked
 
 
-def get_three_pass_planned_calls(source_text, settings, params, *, check_source_cuts=False):
+def get_three_pass_planned_calls(source_text, settings, params, *, check_source_cuts=False,
+                                 context_windows=None):
     """Count predicted calls without formatting request prompts or token reports."""
     validate_attribution_vote_settings(settings.get("attribution_votes", 1),
                                        settings.get("vote_temperature", 0.3))
+    resolved_windows = _get_planning_context_windows(settings, context_windows)
     if (settings.get("attribute_target_chars") or settings.get("instruct_target_chars")
             or is_three_pass_context_required(settings["chunk_size"], settings.get("attribute_context_chars", 0))
             or settings.get("instruct_context_chars", 0)):
         return planned_calls_from_preflight(build_three_pass_request_preflight(
-            source_text, settings, params.context_length or 0, 1, params=params, check_source_cuts=check_source_cuts))
+            source_text, settings, params.context_length or 0, 1,
+            context_windows=resolved_windows, params=params, check_source_cuts=check_source_cuts))
     _, predicted, unresolved, _ = get_three_pass_planning_entries(
-        source_text, settings, params, check_source_cuts=check_source_cuts)
+        source_text, settings, params, check_source_cuts=check_source_cuts,
+        context_windows=resolved_windows)
     batch_size = int(settings.get("attribute_batch_size") or BATCH_SIZE)
     attribute_calls = sum(
         any(get_deterministic_named_entry(entry, settings.get("cast")) is None for _, entry in batch)
@@ -3016,7 +3890,7 @@ def build_three_pass_request_preflight(source_text, settings, context_length,
                                        reserve=512, params=None, *, interrupted_checkpoint=None,
                                        check_source_cuts=False):
     """Estimate the real three-pass prompt shapes for context-slot planning."""
-    context_windows = get_context_rescue_windows(context_windows)
+    context_windows = get_context_rescue_windows(_get_planning_context_windows(settings, context_windows))
     validate_attribution_vote_settings(settings.get("attribution_votes", 1),
                                        settings.get("vote_temperature", 0.3))
     chunk_size = settings["chunk_size"]
@@ -3045,6 +3919,8 @@ def build_three_pass_request_preflight(source_text, settings, context_length,
         delivery_direction=settings.get("delivery_direction", "off"),
         compact_system_prompt=settings.get("compact_system_prompt"),
         compact_user_prompt_template=settings.get("compact_user_prompt_template"),
+        reasoning_effort=settings.get("reasoning_effort"),
+        reasoning_allowance=settings.get("reasoning_allowance", 0),
         bracket_roles=settings.get("bracket_roles"), model_system=is_model_system_allowed(settings))
     if "relocate_source_cuts" in settings:
         params = replace(params, auto_quote_roles=get_auto_quote_policy(settings["relocate_source_cuts"]))
@@ -3052,7 +3928,12 @@ def build_three_pass_request_preflight(source_text, settings, context_length,
     validate_instruct_context_chars(instruct_context_chars, params)
     chunks, predicted_entries, unresolved_analyses, chunks_without_quote_marks = (
         _get_three_pass_quote_plan(source_text, settings, params,
-                                        interrupted_checkpoint=interrupted_checkpoint, check_source_cuts=check_source_cuts))
+                                        interrupted_checkpoint=interrupted_checkpoint,
+                                        check_source_cuts=check_source_cuts,
+                                        context_windows=context_windows))
+    layout_params = params
+    allowance = get_initial_reasoning_allowance(params, interrupted_checkpoint)
+    params = copy_run_params(params, reasoning_allowance=allowance)
 
     segmentation_report = {
         "mode": settings["segmentation"], "chunks": len(chunks),
@@ -3066,7 +3947,7 @@ def build_three_pass_request_preflight(source_text, settings, context_length,
 
     def add_request(stage, system_prompt, user_prompt, completion_tokens):
         prompt_tokens = math.ceil((len(system_prompt) + len(user_prompt)) / 3)
-        completion_tokens = int(completion_tokens) + max(0, params.reasoning_allowance or 0)
+        completion_tokens = int(completion_tokens) + allowance
         total = prompt_tokens + completion_tokens + reserve
         if params.max_input_tokens and prompt_tokens > params.max_input_tokens:
             raise TokenBudgetError(f"{stage} prompt estimate ({prompt_tokens}) exceeds the input ceiling ({params.max_input_tokens}). Reduce the source/context target or adjust the profile input ceiling.")
@@ -3095,11 +3976,12 @@ def build_three_pass_request_preflight(source_text, settings, context_length,
     # whose predicted output exceeds it cannot succeed at any retry, and the
     # caller should refuse the run rather than let it fail chunk by chunk.
     output_ceiling = params.hard_max_tokens
-    largest_completion = 0
-    for index in unresolved_analyses:
-        chunk = chunks[index]
-        largest_completion = max(largest_completion, resolve_completion_ceiling(
-            max(1, len(chunk.split())), params, source_text=chunk))
+    # A layout saved before #3433 is checked on the estimate that planned it,
+    # as main admitted it. Every chunk counts: sizing cannot know whether the
+    # worker resumes the saved progress or starts the same layout again.
+    largest_completion = get_largest_segment_completion(
+        [chunks[index] for index in unresolved_analyses], params,
+        count_unspaced_scripts=settings.get("count_unspaced_scripts", True))
     for index, analysis in unresolved_analyses.items():
         chunk = chunks[index]
         completion = min(
@@ -3118,16 +4000,24 @@ def build_three_pass_request_preflight(source_text, settings, context_length,
         # The ordinary request remains a possible fallback after rejected labels.
         add_request("segment", segment_system,
                     get_segment_user_prompt(segment_template.format(chunk=chunk), analysis), completion)
-        max_window = max(context_windows)
-        before_all = _tail_join(chunks[:index], max_window)
-        after_all = _head_join(chunks[index + 1:], max_window)
-        overhead_chars = len(segment_system) + len(_CONTEXT_SEGMENT_USER)
-        for window in context_windows:
-            before, after = before_all[-window:], after_all[:window]
-            if not _rescue_prompt_fits(chunk, before, after, overhead_chars, params):
-                continue
-            rescue_user = _CONTEXT_SEGMENT_USER.format(before=before, after=after, chunk=chunk)
-            add_request("segment_context_rescue", segment_system, rescue_user, completion)
+        requests.extend(_iter_planned_rescue_requests(
+            chunks, index, segment_system, params, context_windows, reserve=reserve))
+
+    # Historical cuts were admitted before reasoning affected the Pass 2
+    # and 3 forecasts. Check predicted entries on their original budget.
+    # Resumed context-sized layouts already passed fresh admission with their
+    # initial allowance; size predicted Pass 2 and 3 entries on that initial
+    # allowance so a learned checkpoint allowance alone does not make coarse
+    # pre-Pass-1 predictions refuse a valid resume. Report the full allowance
+    # above and let the worker size real entries.
+    plan = settings.get("relocate_source_cuts", True)
+    saved_layout = settings.get("saved_layout") or interrupted_checkpoint is not None
+    if saved_layout and plan is not True and plan not in _CONTEXT_SIZED_PLANS:
+        params = layout_params
+    elif interrupted_checkpoint is not None:
+        params = copy_run_params(
+            layout_params,
+            reasoning_allowance=get_initial_reasoning_allowance(layout_params))
 
     variant = settings.get("attribute_prompt_variant") or "default"
     texts = settings.get("attribute_prompt_texts")
@@ -3137,39 +4027,18 @@ def build_three_pass_request_preflight(source_text, settings, context_length,
     if narrator and variant != "default" and not texts:
         texts = {"system": params.attribute_system_prompt}
     cast = settings.get("cast")
-    resolved = [get_deterministic_named_entry(entry, cast) for entry in predicted_entries]
-    initial_names = build_roster((entry for entry in resolved if entry is not None), source_text)
-    established = get_seeded_attribution_roster(initial_names, cast, narrator)
-    estimated_roster = established
-    narrator_indices = {index for index, entry in enumerate(resolved)
-                        if entry is not None and (entry["speaker"] == "NARRATOR"
-                                                  or is_bracket_system_row(entry))}
-    estimated_names = 0
     attribute_batch_size = int(settings.get("attribute_batch_size") or BATCH_SIZE)
     context_chars = int(settings.get("attribute_context_chars") or 0)
-    attribute_budgeted = bool(settings.get("attribute_target_chars") or context_chars > LARGE_CONTEXT_CHARS)
-    attribute_bounds = (get_entry_window_bounds(predicted_entries, attribute_batch_size, settings.get("attribute_target_chars", 0))
-                        if settings.get("attribute_target_chars") else None)
-    def build_planned_attribute(current):
-        contexts = get_missing_attribute_contexts(
-            predicted_entries, [index for index, _ in current], attribute_batch_size, attribute_bounds)
-        surround = build_window_surround(
-            predicted_entries, [index for index, _ in current], context_chars)
-        return get_attribute_sizing_request(
-            [entry for _, entry in current], params, estimated_roster, contexts, surround,
-            variant, texts, settings.get("cast"))
-
-    for indexed_batch in iter_unique_entry_batches(predicted_entries, attribute_batch_size, settings.get("attribute_target_chars", 0)):
-        if any(resolved[index] is None for index, _ in indexed_batch):
-            # The worker retains deterministic narration as evidence in an
-            # attribution window. Use the seeded roster on the first request.
-            pending = get_attribute_pending_entries(indexed_batch, resolved, narrator_indices, [])
-            add_indexed_requests("attribute", pending, build_planned_attribute,
-                                 128 if settings.get("speaker_traits") else 24,
-                                 attribute_budgeted, settings.get("attribution_votes", 1))
-            estimated_names += sum(resolved[index] is None for index, _ in pending)
-            if estimated_names:
-                estimated_roster = [*established, "R" * min(4096, 32 * estimated_names)]
+    votes = settings.get("attribution_votes", 1)
+    for system_prompt, user_prompt, output_tokens in iter_planned_attribute_requests(
+            source_text, predicted_entries, params,
+            cast=cast, narrator=narrator, variant=variant, texts=texts,
+            attribute_batch_size=attribute_batch_size,
+            attribute_context_chars=context_chars,
+            attribute_target_chars=settings.get("attribute_target_chars", 0),
+            speaker_traits=bool(settings.get("speaker_traits"))):
+        for _ in range(votes):
+            add_request("attribute", system_prompt, user_prompt, output_tokens)
 
     named_entries = [{"speaker": ("UNKNOWN" if entry.get("type") == "SPOKEN"
                                    else "NARRATOR"),
@@ -3206,10 +4075,47 @@ def build_three_pass_request_preflight(source_text, settings, context_length,
         # the largest chunk size whose predicted output would fit, for the
         # refusal message; None when the current one already fits
         "suggested_chunk_size": (
-            max(500, int(chunk_size * output_ceiling / largest_completion) // 100 * 100)
+            get_accepted_chunk_size(source_text, settings, layout_params, output_ceiling,
+                                    [chunks[index] for index in unresolved_analyses],
+                                    context_windows=context_windows)
             if largest_completion > output_ceiling else None),
         "requests": requests,
     }, context_length, parallel)
+
+
+def get_largest_segment_completion(chunks, params, *, count_unspaced_scripts=True):
+    """-> the largest Step 1 reply budget among these model-segmented chunks."""
+    return max((resolve_completion_ceiling(max(1, len(chunk.split())), params, source_text=chunk,
+                                           count_unspaced_scripts=count_unspaced_scripts)
+                for chunk in chunks), default=0)
+
+
+def get_accepted_chunk_size(source_text, settings, params, output_ceiling, open_chunks, *,
+                            context_windows=None):
+    """-> a chunk size whose fresh layout the output-ceiling check accepts.
+
+    Chunk lengths do not scale with the setting (a context-sized layout is
+    smaller than it, and cuts move to sentence ends), so each candidate is
+    planned and checked again rather than scaled once (#3433). The search
+    starts from the model-segmented chunks of the refused layout; 500 is the
+    floor.
+    """
+    fresh = {**settings, "count_unspaced_scripts": True}
+    resolved_windows = _get_planning_context_windows(settings, context_windows)
+    if resolved_windows is not None:
+        fresh["context_windows"] = resolved_windows
+    size = settings["chunk_size"]
+    while True:
+        largest = get_largest_segment_completion(open_chunks, params)
+        if largest <= output_ceiling:
+            return size
+        if size <= 500:
+            return 500
+        longest = max(len(chunk) for chunk in open_chunks)
+        size = max(500, min(size - 100, 30000, int(longest * output_ceiling / largest) // 100 * 100))
+        chunks, _, unresolved, _ = _get_three_pass_quote_plan(
+            source_text, {**fresh, "chunk_size": size}, params)
+        open_chunks = [chunks[index] for index in unresolved]
 
 
 def get_three_pass_preflight_capacity(report, context_length, parallel):
@@ -3279,18 +4185,8 @@ def segment_chunk_with_context(client, model_name, chunk, before, after, params,
     the output still covers ONLY the target chunk. Captures a trigram-only
     near-miss into near_miss_sink like the normal segment path. Returns
     [{type,text}] or []."""
-    sys_prompt, _ = load_segment_prompts()
-    if params.segment_system_prompt:
-        sys_prompt = params.segment_system_prompt
-    elif params.system_prompt:
-        sys_prompt = params.system_prompt
-    sys_prompt = apply_segment_gate_controls(sys_prompt, params, chunk=chunk, quote_analysis=quote_analysis)
-    if getattr(params, "literal_source_preserving", False):
-        from literal_prompts import get_literal_system_prompt
-        sys_prompt = get_literal_system_prompt(sys_prompt)
-    user_prompt = _CONTEXT_SEGMENT_USER.format(before=before or "(start of book)",
-                                               after=after or "(end of book)",
-                                               chunk=chunk)
+    sys_prompt, _ = get_segment_request_prompts(params, chunk=chunk, quote_analysis=quote_analysis)
+    user_prompt = _get_rescue_user_prompt(chunk, before, after)
 
     quote_analysis = get_segment_analysis(chunk, params, quote_analysis)
 
@@ -3334,24 +4230,66 @@ def _head_join(parts, limit):
     return "".join(acc)
 
 
+def _iter_rescue_contexts(chunks, index, context_windows):
+    windows = get_context_rescue_windows(context_windows)
+    max_window = max(windows)
+    before_all = _tail_join(chunks[:index], max_window)
+    after_all = _head_join(chunks[index + 1:], max_window)
+    for window in windows:
+        yield before_all[-window:], after_all[:window]
+
+
+def _get_rescue_user_prompt(chunk, before, after):
+    return _CONTEXT_SEGMENT_USER.format(before=before or "(start of book)",
+                                        after=after or "(end of book)", chunk=chunk)
+
+
+def _get_rescue_request_budget(chunk, system_chars, user_prompt, params, reserve=512, *,
+                               saved_estimate=False, count_unspaced_scripts=True):
+    """Return the preflight row for an admissible rescue window, or None."""
+    prompt = (system_chars + len(user_prompt) + 2) // 3
+    if params.max_input_tokens and prompt > params.max_input_tokens:
+        return None
+    visible = resolve_completion_ceiling(len(chunk.split()), params, source_text=chunk,
+                                         count_unspaced_scripts=count_unspaced_scripts)
+    allowance = max(0, params.reasoning_allowance or 0) if saved_estimate else get_initial_reasoning_allowance(params)
+    completion = min(int(params.max_tokens), visible) + allowance
+    total = prompt + completion + reserve
+    if params.context_length and total > params.context_length:
+        return None
+    return {"stage": "segment_context_rescue", "prompt_tokens": prompt,
+            "predicted_completion_tokens": completion, "predicted_total_tokens": total}
+
+
+def _iter_layout_rescue_windows(chunks, index, segment_system, params, context_windows=None):
+    """Score the same candidate windows as the original binary planner.
+
+    Changing this ranking changes chunk digests, even for saved work. It
+    never authorizes a request. Preflight and dispatch budget the real prompt.
+    """
+    chunk = chunks[index]
+    overhead = len(segment_system) + len(_CONTEXT_SEGMENT_USER)
+    for before, after in _iter_rescue_contexts(chunks, index, context_windows):
+        prompt = math.ceil((overhead + len(chunk) + len(before) + len(after)) / 3)
+        if params.max_input_tokens and prompt > params.max_input_tokens:
+            continue
+        if prompt + math.ceil(len(chunk) / 3 * 1.5) + 64 <= params.context_length:
+            yield _CONTEXT_SEGMENT_USER.format(before=before, after=after, chunk=chunk)
+
+
+def _iter_planned_rescue_requests(chunks, index, segment_system, params, context_windows=None, *, reserve=512):
+    chunk = chunks[index]
+    for before, after in _iter_rescue_contexts(chunks, index, context_windows):
+        user = _get_rescue_user_prompt(chunk, before, after)
+        budget = _get_rescue_request_budget(chunk, len(segment_system), user, params, reserve)
+        if budget is not None:
+            yield budget
+
+
 def _rescue_prompt_fits(chunk, before, after, overhead_chars, params):
-    """Estimate whether a context-rescue prompt for this window fits the model's
-    context, leaving room to emit the chunk. Uses the pipeline's chars//3 token
-    estimate. A profile input ceiling bounds the prompt on its own; with
-    neither limit known, returns True (keep prior behavior). Deliberately not
-    does_request_fit_context: that caps the room at max_tokens, which a large
-    chunk's echo exceeds, and would drop every window however ample the context."""
-    ctx_len = getattr(params, "context_length", None)
-    max_input = getattr(params, "max_input_tokens", None)
-    prompt_tokens = math.ceil((overhead_chars + len(chunk) + len(before) + len(after)) / 3)
-    if max_input and prompt_tokens > max_input:
-        return False
-    if not ctx_len:
-        return True
-    # Segment output reproduces the chunk text wrapped in JSON; reserve ~1.5x the
-    # chunk's token estimate plus a small structural margin as the output budget.
-    output_budget = math.ceil(len(chunk) / 3 * 1.5) + 64
-    return prompt_tokens + output_budget <= ctx_len
+    system_chars = overhead_chars - len(_CONTEXT_SEGMENT_USER)
+    user = _get_rescue_user_prompt(chunk, before, after)
+    return _get_rescue_request_budget(chunk, system_chars, user, params) is not None
 
 
 def rescue_chunk_with_context(client, model_name, chunks, index, params,
@@ -3367,25 +4305,14 @@ def rescue_chunk_with_context(client, model_name, chunks, index, params,
     windows = get_context_rescue_windows(windows)
     if max_retries is None:
         max_retries = _CONTEXT_RESCUE_MAX_RETRIES
-    max_window = max(windows)
-    before_all = _tail_join(chunks[:index], max_window)
-    after_all = _head_join(chunks[index + 1:], max_window)
     chunk = chunks[index]
-    sys_prompt, _ = load_segment_prompts()
-    if params.segment_system_prompt:
-        sys_prompt = params.segment_system_prompt
-    elif params.system_prompt:
-        sys_prompt = params.system_prompt
-    sys_prompt = apply_segment_gate_controls(sys_prompt, params, chunk=chunk, quote_analysis=quote_analysis)
-    if getattr(params, "literal_source_preserving", False):
-        from literal_prompts import get_literal_system_prompt
-        sys_prompt = get_literal_system_prompt(sys_prompt)
-    overhead_chars = len(sys_prompt) + len(_CONTEXT_SEGMENT_USER)
+    contexts = _iter_rescue_contexts(chunks, index, windows)
     best_near_miss = []  # holds the single best [(entries, quality)] seen so far
-    for window in windows:
-        before, after = before_all[-window:], after_all[:window]
+    for window, (before, after) in zip(windows, contexts, strict=True):
         request_params = ensure_run_request_params(client, params)
-        if not _rescue_prompt_fits(chunks[index], before, after, overhead_chars, request_params):
+        sys_prompt, _ = get_segment_request_prompts(request_params, chunk=chunk, quote_analysis=quote_analysis)
+        overhead_chars = len(sys_prompt) + len(_CONTEXT_SEGMENT_USER)
+        if not _rescue_prompt_fits(chunk, before, after, overhead_chars, request_params):
             print(f"  context rescue {window}-char window skipped "
                   "(prompt would exceed context budget)")
             continue
@@ -3449,11 +4376,11 @@ def _resolution_counts(resolutions):
         "context_rescued": sum(r.startswith("context_rescue") for r in resolutions),
         "split_recombined": sum(r in ("adaptive_split", "recombination_near_miss")
                                 for r in resolutions),
-        "quote_repairs": sum(r == "quote_presegmented_repaired"
+        "quote_repairs": sum(r == QUOTE_PRESEGMENTED_REPAIRED
                              for r in resolutions),
-        "quote_continuations": sum(r in ("quote_presegmented_continuation", "quote_continuation_fallback")
+        "quote_continuations": sum(r in (QUOTE_PRESEGMENTED_CONTINUATION, "quote_continuation_fallback")
                                    for r in resolutions),
-        "quote_forced": sum(r == "quote_forced" for r in resolutions),
+        "quote_forced": sum(r == QUOTE_FORCED for r in resolutions),
     }
 
 
@@ -3477,7 +4404,11 @@ def _write_manifest(output_path, fingerprint, resolutions, passes, status,
         "passes": passes,
         "legacy_resume": legacy_resume,
         "progress": progress or {},
-        "diagnostic_failures": diagnostic_failures or [],
+        # Step 1 replies and evidence belong only in the local checkpoint.
+        "diagnostic_failures": [
+            {key: item[key] for key in ("pass", "chunk", "source_sha256", "source_characters",
+                                        "source_preview", "failure_codes", "reason") if key in item}
+            if item.get("pass") == "segment" else item for item in diagnostic_failures or []],
         "telemetry": telemetry or {},
         "model_binding": model_binding,
         "delivery_review": delivery_review or {"count": 0, "entries": []},
@@ -3693,6 +4624,16 @@ def validate_three_pass_checkpoint(data, chunk_count=None):
     resolutions = data.get("resolutions", [])
     require(isinstance(resolutions, list) and len(resolutions) <= data["chunks_done"] + 1
             and all(isinstance(value, str) for value in resolutions), "resolutions")
+    segment_chunk_counts = data.get("segment_chunk_counts")
+    if segment_chunk_counts is not None:
+        require(isinstance(segment_chunk_counts, list)
+                and len(segment_chunk_counts) == data["chunks_done"]
+                and all(is_cursor(value) for value in segment_chunk_counts)
+                and sum(segment_chunk_counts) == len(segmented),
+                "segment_chunk_counts")
+    saved_allowance = data.get("reasoning_allowance")
+    if saved_allowance is not None:
+        require(is_cursor(saved_allowance), "reasoning_allowance")
     elapsed = data.get("elapsed_s", {})
     require(isinstance(elapsed, dict) and all(
         isinstance(value, (int, float)) and not isinstance(value, bool)
@@ -3814,6 +4755,12 @@ def _load_three_pass_checkpoint(output_path, fingerprint, chunk_count=None, *,
                         "Saved progress was written with a different pass-2 keep scope; "
                         "it was preserved. Use Start over to begin again.")
                 else:
+                    source = identity.get("source_sha256") if isinstance(identity, dict) else None
+                    if not _is_sha256(source) or source == fingerprint.get("source_sha256"):
+                        # Another job starts over from here and writes over this
+                        # file. Unless the file names another book, it must be
+                        # one this build can read (#3645, #3646).
+                        validate_checkpoint_fingerprint(identity, output_path)
                     return None
             validate_three_pass_checkpoint(data, chunk_count)
         except (OSError, ValueError, UnicodeError) as exc:
@@ -3912,7 +4859,8 @@ def _save_three_pass_checkpoint(output_path, fingerprint, stage, segmented,
                                 elapsed_s=None, diagnostic_failures=None,
                                 failed=None, model_binding=None,
                                 diagnostic_segment_resume=None, checkpoint_writer=None,
-                                pass2_keep_scope=None, checkpoint_spec_digest=None):
+                                pass2_keep_scope=None, checkpoint_spec_digest=None,
+                                segment_chunk_counts=None, reasoning_allowance=None):
     """`failed` (only on a pass-1 fail-fast) carries what the recovery panel
     needs to show and to validate a hand-supplied segmentation: the failed
     chunk's number, its exact source text, how many chunks there are, and the
@@ -3927,6 +4875,10 @@ def _save_three_pass_checkpoint(output_path, fingerprint, stage, segmented,
                         "model_binding": model_binding,
                         "diagnostic_segment_resume": diagnostic_segment_resume,
                         "pass2_keep_scope": pass2_keep_scope}
+    if segment_chunk_counts is not None:
+        data["segment_chunk_counts"] = segment_chunk_counts
+    if reasoning_allowance is not None and reasoning_allowance > 0:
+        data["reasoning_allowance"] = reasoning_allowance
     if checkpoint_spec_digest is not None:
         data[CHECKPOINT_DIGEST] = checkpoint_spec_digest
     path = three_pass_checkpoint_path(output_path)
@@ -3976,7 +4928,7 @@ def run_three_pass(client, model_name, source_text, params, chunk_size,
                     defer_final_publication=False, require_matching_checkpoint=False,
                     run_id=None, run_spec_receipt=None, source_normalizations=None,
                     attribution_attempt_sink=None, on_completed_checkpoint=None,
-                    relocate_source_cuts=None, on_run_start=None):
+                    relocate_source_cuts=None, on_run_start=None, count_unspaced_scripts=True):
     """Full flow. Returns the assembled [{speaker,text,instruct}] list, or raises
     RuntimeError if pass 1 exhausts a chunk. first_person_narrator optionally
     seeds that exact character into the pass-2 roster. When output_path is given, saves a
@@ -4000,9 +4952,26 @@ def run_three_pass(client, model_name, source_text, params, chunk_size,
     # intentionally seeded input values still apply to this run; only the
     # in-run learning is local.
     plan = get_source_cut_plan(run_spec_receipt["spec"]) if run_spec_receipt else relocate_source_cuts
+    if run_spec_receipt:
+        count_unspaced_scripts = get_layout_output_estimate(run_spec_receipt["spec"])
     plan = get_context_cut_plan(plan, chunk_size, params)
-    if plan is None and output_path and get_segment_auto_quote_policy(params):
-        plan, _, _ = get_output_source_cut_plan(output_path, source_text, NATIVE_AUTO_QUOTE_PLAN)
+    if plan is None:
+        if output_path and get_segment_auto_quote_policy(params):
+            try:
+                plan, saved, _ = get_output_source_cut_plan(output_path, source_text, NATIVE_AUTO_QUOTE_PLAN)
+            except UnreadableCutPlanError as error:
+                raise RuntimeError(str(error)) from error
+            if saved is not None:
+                count_unspaced_scripts = get_layout_output_estimate(saved['fingerprint'])
+        else:
+            fresh_native = get_fresh_native_cut_plan(chunk_size, params)
+            if fresh_native and output_path:
+                try:
+                    plan, _, _ = get_output_source_cut_plan(output_path, source_text, fresh_native)
+                except (OSError, ValueError):
+                    plan = fresh_native
+            elif fresh_native:
+                plan = fresh_native
     if (run_spec_receipt is not None and get_segment_auto_quote_policy(params, plan) is True
             and "auto_quote_parser" in run_spec_receipt["spec"]
             and run_spec_receipt["spec"]["auto_quote_parser"] != get_parser_identity()):
@@ -4038,7 +5007,8 @@ def run_three_pass(client, model_name, source_text, params, chunk_size,
     narrator = normalize_narrator_name(first_person_narrator)
     chunk_records = get_segment_chunk_records(
         source_text, chunk_size, params,
-        relocate_source_cuts=plan)
+        relocate_source_cuts=plan, count_unspaced_scripts=count_unspaced_scripts,
+        context_windows=context_windows)
     chunks = [record["text"] for record in chunk_records]
     if run_spec_receipt is not None and (
             len(chunks) != run_spec_receipt['chunk_count']
@@ -4066,6 +5036,7 @@ def run_three_pass(client, model_name, source_text, params, chunk_size,
             first_person_narrator=narrator, speaker_traits=speaker_traits)
 
         native.update(get_saved_plan_fields(plan, params=params))
+        native.update(get_output_estimate_fields(count_unspaced_scripts, source_text))
         return native
 
     if run_spec_receipt is not None:
@@ -4105,6 +5076,14 @@ def run_three_pass(client, model_name, source_text, params, chunk_size,
         # preflight and must start at the first chunk.
         if state['stage'] == 'segment' and state['chunks_done'] == 0:
             state = None
+        elif run_spec_receipt is None and not plan:
+            try:
+                _verify_unmarked_checkpoint_layout(
+                    source_text, chunk_size, params, chunk_records, state,
+                    count_unspaced_scripts=count_unspaced_scripts,
+                    context_windows=context_windows)
+            except ValueError as error:
+                raise RuntimeError(str(error)) from error
     if on_run_start is not None:
         # The checkpoint and cut plan this run actually uses (#2729). Failures
         # an earlier attempt left in the checkpoint are retried, below.
@@ -4132,6 +5111,9 @@ def run_three_pass(client, model_name, source_text, params, chunk_size,
     resumed_binding = (state or {}).get("model_binding")
     segmented = state["segmented"] if state else []
     chunks_done = state["chunks_done"] if state else 0
+    segment_chunk_counts = (list(state["segment_chunk_counts"])
+                            if state and isinstance(state.get("segment_chunk_counts"), list)
+                            else ([] if chunks_done == 0 else None))
     if state:
         # Say so: a run that silently picks up mid-book reads as "it skipped
         # the start" to someone who cancelled and pressed Generate again (#597).
@@ -4148,19 +5130,28 @@ def run_three_pass(client, model_name, source_text, params, chunk_size,
     # eventual outcome instead of emitting two manifest rows for one chunk.
     resolutions = resolutions[:chunks_done]
     if len(resolutions) < chunks_done:
-        resolutions.extend(["resumed"] * (chunks_done - len(resolutions)))
+        # The next resume checks the labels saved here (#3645).
+        resolutions.extend(get_missing_resolutions(
+            get_step1_quote_resolutions(chunks, params, chunks_done))[len(resolutions):])
     elapsed_s = dict(state.get("elapsed_s", {})) if state else {}
     diagnostic_failures = list(state.get("diagnostic_failures", [])) if state else []
     if state:
-        # A new attempt retries unresolved attribution while keeping accepted rows.
-        diagnostic_failures = [failure for failure in diagnostic_failures
-                               if failure.get("pass") != "attribute"]
         # A kept, quality-rejected attribution is flagged, not verified. Leave it
         # pending so the scheduler retries it instead of skipping a populated row
         # and trapping the run in an incomplete checkpoint (#2158 follow-up).
         retry_attribution = {index for index, entry in enumerate(named)
                              if isinstance(entry, dict)
                              and entry.get("attribution_unchecked")}
+        # Diagnostic fallback writes UNKNOWN without an unchecked flag.
+        # Older diagnostics can include context whose speaker was already
+        # resolved from the source. Its instruction is still valid.
+        retry_attribution.update(failure["entry"] for failure in diagnostic_failures
+                                 if failure.get("pass") == "attribute"
+                                 and type(failure.get("entry")) is int
+                                 and 0 <= failure["entry"] < len(named)
+                                 and get_deterministic_named_entry(segmented[failure["entry"]], cast) is None)
+        diagnostic_failures = [failure for failure in diagnostic_failures
+                               if failure.get("pass") != "attribute"]
         for index in retry_attribution:
             named[index] = None
         retry_instructions = {index for index, entry in enumerate(annotated)
@@ -4209,6 +5200,8 @@ def run_three_pass(client, model_name, source_text, params, chunk_size,
         # Repairing missing source changes downstream batch context and indices.
         named, annotated = [], []
         resolutions = resolutions[:chunks_done]
+        if segment_chunk_counts is not None:
+            segment_chunk_counts = segment_chunk_counts[:chunks_done]
         diagnostic_failures = []
     if state and run_spec_receipt is None and state['stage'] in ('segment', 'attribute', 'instruct'):
         try:
@@ -4228,7 +5221,12 @@ def run_three_pass(client, model_name, source_text, params, chunk_size,
     attempts = []
     attempt_passes = {}
 
-    reasoning_allowance = ReasoningAllowance()
+    reasoning_allowance = ReasoningAllowance(
+        initial=get_initial_reasoning_allowance(params, state))
+    saved_allowance = _get_saved_reasoning_allowance(params, state)
+    if saved_allowance:
+        reasoning_allowance.observe(saved_allowance)
+    params.reasoning_allowance = reasoning_allowance.current()
 
     def observe_reasoning(attempt):
         # Size the next call from what this model has actually shown. Stays at
@@ -4264,7 +5262,11 @@ def run_three_pass(client, model_name, source_text, params, chunk_size,
                                          diagnostic_segment_resume=diagnostic_segment_resume,
                                          checkpoint_writer=checkpoint_writer,
                                          pass2_keep_scope=keep_scope,
-                                         checkpoint_spec_digest=checkpoint_spec_digest)
+                                         checkpoint_spec_digest=checkpoint_spec_digest,
+                                         segment_chunk_counts=segment_chunk_counts,
+                                         reasoning_allowance=(reasoning_allowance.current()
+                                                              if reasoning_allowance.has_observations
+                                                              else None))
     passes = {}
     narration_resets = None            # set once the dialogue map has run (#1534)
 
@@ -4341,11 +5343,7 @@ def run_three_pass(client, model_name, source_text, params, chunk_size,
     # room for reasoning at all.
     observed_attempts = 0
     progress = RunProgress(planned_calls) if planned_calls else None
-    quote_decisions = [quote_regions_decision(
-        params.segmentation, chunk, analysis,
-        params.quoted_must_be_spoken, params.unquoted_must_be_narrator,
-        auto_quote_roles=params.auto_quote_roles, with_reason=True, model_system=is_model_system_allowed(params))
-                       for chunk, analysis in zip(chunks, quote_analyses)]
+    quote_decisions = get_step1_quote_decisions(chunks, params, quote_analyses)
     # The reason each chunk was or was not sent goes to the log (#2729).
     quote_reasons = [reason for _, _, reason in quote_decisions]
     quote_decisions = [(regions, resolution) for regions, resolution, _ in quote_decisions]
@@ -4377,8 +5375,10 @@ def run_three_pass(client, model_name, source_text, params, chunk_size,
     model_number = sum(needs_model[:chunks_done])
     bracket_totals = {"applied": 0, "unapplied": 0}
     for i in range(chunks_done, len(chunks)):
+        chunk_start = time.time()
         sink = []
         failures = []
+        blockers = []
         attempts_before = len(attempts)
         source_cut = source_cuts[i]
         by_marks = not needs_model[i]
@@ -4390,26 +5390,29 @@ def run_three_pass(client, model_name, source_text, params, chunk_size,
         if not source_cut and not by_marks:
             announce_step(1, "chunk", model_number, model_total)
             if progress:
-                progress.note_call_started()
+                progress.note_call_started(1)
         seg = []
         if source_cut:
             failures.append({source_cut["code"]})
+            blockers.append({"failure_codes": [source_cut["code"]], "stop_reason": "source_cut"})
         elif params.pass1_format == "compact" and not by_marks:
-            # #744: one compact attempt on a chunk the quote marks did not
-            # settle; anything it can't do falls back to the full ordinary path
-            # below. Top level only, as evaluated (split halves run ordinary).
-            seg = segment_chunk_compact(client, model_name, chunks[i], params,
-                                        attempt_sink=attempts, quote_analysis=quote_analyses[i])
+            # #744: try compact labels only at the top level. An ordinary
+            # prompt can repair a bad answer but not a permanent API refusal.
+            with apply_script_split_policy():
+                seg = segment_chunk_compact(client, model_name, chunks[i], params,
+                                            attempt_sink=attempts, quote_analysis=quote_analyses[i])
             for attempt in attempts[attempts_before:]:
                 observe_reasoning(attempt)
             if seg:
                 _record_resolution(sink, "compact")
+            elif is_permanent_script_failure(attempts[attempts_before:]):
+                blockers.append(attempts[-1])
             else:
                 print(f"  chunk {i + 1}/{len(chunks)}: compact labels not accepted; "
                       "using full-text Pass 1")
-        if not seg and not source_cut:
+        if not seg and not blockers:
             seg = segment_chunk_adaptively(client, model_name, chunks[i], params,
-                                           resolution_sink=sink, failure_sink=failures,
+                                           resolution_sink=sink, failure_sink=failures, blocker_sink=blockers,
                                            attempt_sink=attempts,
                                            quote_analysis=quote_analyses[i],
                                            quote_decision=quote_decisions[i],
@@ -4423,13 +5426,6 @@ def run_three_pass(client, model_name, source_text, params, chunk_size,
                   flush=True)
         if source_cut:
             print(f"Step 1 (split): chunk {i + 1}: {source_cut['message']}", flush=True)
-        elif by_marks:
-            print(f"Step 1 ({STEP_NAMES[1]}): chunk {i + 1} resolved from quote marks", flush=True)
-        else:
-            finish_step(1, "chunk", model_number, model_total, "from the model")
-        if progress and not source_cut and not by_marks:
-            progress.note_done(1)
-            print(progress.eta_line(1), flush=True)
         for attempt in attempts[observed_attempts:]:
             attempt.setdefault("pass", "segment")
         observed_attempts = len(attempts)
@@ -4444,16 +5440,51 @@ def run_three_pass(client, model_name, source_text, params, chunk_size,
                                             quote_analysis=quote_analyses[i],
                                             attempt_observer=lambda attempt: record_attempt(
                                                 "segment_context_rescue", attempt))
+            if not seg and len(attempts) > observed_attempts:
+                blockers = [attempts[-1]]
             # Rescue observers already updated the reasoning allowance live.
             observed_attempts = len(attempts)
+        # A chunk is done only once its rows are accepted, after any rescue (#3297).
+        if source_cut:
+            pass  # The cut plan's message above already says why.
+        elif not seg:
+            print(f"Step 1 ({STEP_NAMES[1]}): chunk {f'{model_number}/{model_total}' if not by_marks else i + 1} "
+                  f"failed after {time.time() - chunk_start:.1f}s; not counted as done", flush=True)
+        elif by_marks:
+            print(f"Step 1 ({STEP_NAMES[1]}): chunk {i + 1} resolved from quote marks", flush=True)
+        else:
+            finish_step(1, "chunk", model_number, model_total, "from the model")
+            if progress:
+                progress.note_done(1)
+                print(progress.eta_line(1, requests=len(attempts)), flush=True)
         resolutions.append(sink[-1] if sink else ("clean" if seg else "fail"))
         if not seg:
+            if not blockers:
+                blockers = [{"failure_codes": sorted(failures[0]) if failures else [],
+                             "stop_reason": "split_exhausted"}]
+            codes = sorted(get_blocking_codes(blockers))
+            details = {
+                "failure_codes": codes,
+                "stop_reason": get_segment_stop_reason(blockers[-1]),
+                "rejection_evidence": [item for blocker in blockers
+                                       for item in blocker.get("rejection_evidence", ())],
+                "attempts_omitted": max(0, len(attempts) - attempts_before - 20),
+                "attempts": [{**attempt, "pass": attempt_passes.get(
+                    id(attempt), attempt.get("pass", "segment"))}
+                    for attempt in attempts[max(attempts_before, len(attempts) - 20):]]}
+            seams = [b["split_seam"] for b in blockers if "split_seam" in b]
+            if seams:
+                details["split_seams"] = seams
             if collect_all_failures:
                 if diagnostic_segment_resume is None:
                     diagnostic_segment_resume = {
                         "chunks_done": i, "segmented_entries": len(segmented)}
-                diagnostic_failures.append(build_segment_failure_record(
-                    i + 1, chunks[i], failures[0] if failures else []))
+                diagnostic_failures.append({**build_segment_failure_record(i + 1, chunks[i], codes),
+                                            "source": chunks[i], **details})
+                if segment_chunk_counts is not None:
+                    segment_chunk_counts.append(0)
+                if progress and not by_marks:
+                    progress.note_dropped(1)
                 chunks_done = i + 1
                 elapsed_s["segment"] = seg_base + time.time() - seg_start
                 save("segment_incomplete")
@@ -4470,12 +5501,24 @@ def run_three_pass(client, model_name, source_text, params, chunk_size,
                    and quote_analyses[i].get("auto_quote_spans") else {}),
                 "quoted_must_be_spoken": params.quoted_must_be_spoken,
                 "unquoted_must_be_narrator": params.unquoted_must_be_narrator,
-                "failure_codes": sorted(failures[0]) if failures else [],
-                "attempts": [{**attempt, "pass": attempt_passes.get(
-                    id(attempt), attempt.get("pass", "segment"))}
-                    for attempt in attempts[attempts_before:][-20:]]})
+                **details})
             emit_manifest("failed", failed_pass="segment", failed_chunk=i + 1)
-            raise RuntimeError(f"pass 1 (segment) failed on chunk {i + 1}/{len(chunks)}")
+            cause = ", ".join(codes)
+            if key := blockers[-1].get("message_key"):
+                cause += f" ({key})"
+            status = blockers[-1].get("http_status") if is_permanent_script_failure(blockers) else None
+            if isinstance(status, int):
+                cause += f" (HTTP {status}"
+                try:
+                    cause += " " + HTTPStatus(status).phrase
+                except ValueError:
+                    pass  # Nonstandard provider status.
+                cause += ")"
+            raise RuntimeError(f"pass 1 (segment) failed on chunk {i + 1}/{len(chunks)}: {cause}")
+        # The run-wide counters need only the original attempt metadata.
+        for attempt in attempts[attempts_before:]:
+            attempt.pop("rejected_reply", None)
+            attempt.pop("rejection_evidence", None)
         if params.bracket_roles:
             # The book's bracket choice (#2808), after the chunk's rows are
             # final, the same way for model and quote-mark chunks.
@@ -4492,6 +5535,8 @@ def run_three_pass(client, model_name, source_text, params, chunk_size,
         if is_model_system_allowed(params):
             seg = get_model_system_rows(seg)
         segmented.extend(seg)
+        if segment_chunk_counts is not None:
+            segment_chunk_counts.append(len(seg))
         chunks_done = i + 1
         elapsed_s["segment"] = seg_base + time.time() - seg_start
         save("segment")
@@ -4578,6 +5623,7 @@ def run_three_pass(client, model_name, source_text, params, chunk_size,
             # nothing to give it context for.
             if not any(index not in deterministic for index, _ in pending):
                 continue
+            # Each accepted subdivision rebuilds roster. Size the next request with its new speakers.
             def get_attribute_singletons(request_params, window=tuple(pending)):
                 traits = get_established_traits(named) if speaker_traits else None
                 for index, entry in window:
@@ -4586,10 +5632,10 @@ def run_three_pass(client, model_name, source_text, params, chunk_size,
                     surround = build_window_surround(segmented, [index], attribute_context_chars)
                     if hasattr(entries_provider, "build_request"):
                         yield entries_provider.build_request(
-                            [entry], request_params, roster, contexts, surround, traits)
+                            [entry], request_params, roster, contexts, surround, traits)  # noqa: B023
                     else:
                         yield get_attribute_sizing_request(
-                            [entry], request_params, roster, contexts, surround,
+                            [entry], request_params, roster, contexts, surround,  # noqa: B023
                             attribute_prompt_variant, attribute_prompt_texts, cast, traits)
 
             def get_attribute_params(request_params, profile_bound=False):
@@ -4634,7 +5680,7 @@ def run_three_pass(client, model_name, source_text, params, chunk_size,
                 part += 1
                 announce_step(2, "window", window_number, window_total, part)
                 if progress:
-                    progress.note_call_started()
+                    progress.note_call_started(2)
                 try:
                     attempt_start = len(attempts)
                     in_flight["current"], in_flight["attempt_start"] = current, attempt_start
@@ -4652,29 +5698,52 @@ def run_three_pass(client, model_name, source_text, params, chunk_size,
                         source_text=source_text, surround=surround,
                         neighbor_contexts=contexts,
                         entries_provider=entries_provider, cast=cast)
-                except PassExhausted:
-                    if len(current) == 1:
-                        if collect_all_failures:
-                            index, entry = current[0]
+                except PassExhausted as exc:
+                    failure = exc
+                else:
+                    failure = None
+                if failure or exhausted:
+                    batch_attempts = attempts[attempt_start:]
+                    api_only = batch_attempts and all(a.get("outcome") == "api_error" for a in batch_attempts)
+                    # A raised vote stops the remaining votes; only a history
+                    # from every configured vote can prove an outage.
+                    unavailable = (is_attribution_outage(batch_attempts)
+                                   and getattr(failure, "votes_observed",
+                                               attribution_votes) >= attribution_votes)
+                    if (failure and len(current) > 1 and not unavailable
+                            and not is_permanent_script_failure(batch_attempts)):
+                        midpoint = len(current) // 2
+                        print(f"  Attribution batch exhausted; subdividing "
+                              f"{len(current)} -> {midpoint} + {len(current) - midpoint}")
+                        work[0:0] = [current[:midpoint], current[midpoint:]]
+                        continue
+                    if collect_all_failures:
+                        # Preserve the incomplete pass when every attempt failed at the API.
+                        # Returned fallback rows need new diagnostics only for
+                        # disconnected leaves. Raised failures have no rows.
+                        if not failure and api_only:
+                            unavailable_passes.add("attribute")
+                        if failure:
+                            last = batch_attempts[-1] if batch_attempts else None
+                            exhausted = [(i, last) for i in range(len(current))]
+                        for position, attempt in exhausted:
+                            index, entry = current[position]
+                            if index in deterministic or (not failure and attempt is None):
+                                continue
+                            if (not failure and on_exhaustion == "keep"
+                                    and not new_named[position].get("attribution_unchecked")):
+                                continue
                             diagnostic_failures.append(build_failure_record(
-                                "attribute", index, entry["text"],
-                                last_attempt_for(index)))
+                                "attribute", index, entry["text"], attempt))
+                        if failure:
                             save("attribute_incomplete")
                             continue
-                        raise
-                    midpoint = len(current) // 2
-                    print(f"  Attribution batch exhausted; subdividing "
-                          f"{len(current)} -> {midpoint} + {len(current) - midpoint}")
-                    work[0:0] = [current[:midpoint], current[midpoint:]]
-                    continue
-                batch_attempts = attempts[attempt_start:]
-                if (exhausted and batch_attempts
-                        and all(attempt.get("outcome") == "api_error"
-                                for attempt in batch_attempts)):
-                    unavailable_passes.add("attribute")
-                    if not collect_all_failures:
-                        raise PassExhausted(
-                            "attribute LLM unavailable; refusing fallback output")
+                    elif unavailable:
+                        raise PassExhausted("attribute LLM unavailable; refusing fallback output") from failure
+                    elif failure:
+                        raise failure
+                    elif api_only:
+                        raise PassExhausted(f"attribution failed for a {len(current)}-entry batch")
                 for position, ((index, _), entry) in enumerate(
                         zip(current, new_named)):
                     if attribution_votes > 1 and position < len(vote_confidences):
@@ -4704,7 +5773,7 @@ def run_three_pass(client, model_name, source_text, params, chunk_size,
             finish_step(2, "window", window_number, window_total, "speakers assigned")
             if progress:
                 progress.note_done(2)
-                print(progress.eta_line(2), flush=True)
+                print(progress.eta_line(2, requests=len(attempts)), flush=True)
     except PassExhausted as exc:
         elapsed_s["attribute"] = attr_base + time.time() - attr_start
         passes["attribute"] = {"elapsed_s": round(elapsed_s["attribute"], 3),
@@ -4720,7 +5789,7 @@ def run_three_pass(client, model_name, source_text, params, chunk_size,
             "reason": str(exc),
             "attempts": attempts[in_flight["attempt_start"]:][-20:]})
         emit_manifest("failed", failed_pass="attribute")
-        if "LLM unavailable" in str(exc):
+        if on_exhaustion != "fail" and "LLM unavailable" in str(exc):
             raise RuntimeError(str(exc)) from exc
         raise
     elapsed_s["attribute"] = attr_base + time.time() - attr_start
@@ -4801,7 +5870,7 @@ def run_three_pass(client, model_name, source_text, params, chunk_size,
             part += 1
             announce_step(3, "window", window_number, window_total, part)
             if progress:
-                progress.note_call_started()
+                progress.note_call_started(3)
             new_annotated = instruct_batch(
                 client, model_name, batch, request_params, neighbor_contexts=contexts,
                 exhaustion_sink=exhausted,
@@ -4847,10 +5916,10 @@ def run_three_pass(client, model_name, source_text, params, chunk_size,
         finish_step(3, "window", window_number, window_total, "delivery notes written")
         if progress:
             progress.note_done(3)
-            print(progress.eta_line(3), flush=True)
+            print(progress.eta_line(3, requests=len(attempts)), flush=True)
             instruction_progress_reported = True
     if progress and not instruction_progress_reported:
-        print(progress.eta_line(3), flush=True)
+        print(progress.eta_line(3, requests=len(attempts)), flush=True)
     elapsed_s["instruct"] = inst_base + time.time() - inst_start
     passes["instruct"] = {"elapsed_s": round(elapsed_s["instruct"], 3),
                           "status": ("incomplete" if any(
@@ -4978,6 +6047,14 @@ def majority_vote(votes):
     return real[0], best / len(real)
 
 
+def _is_full_batch_outage(exhausted, batch_size):
+    return (batch_size > 0 and len(exhausted) == batch_size
+            and {
+                item[0] for item in exhausted
+                if isinstance(item, tuple) and len(item) == 2 and item[1] is not None
+            } == set(range(batch_size)))
+
+
 def attribute_batch_voted(client, model_name, frozen_batch, params, roster,
                           votes=1, vote_temperature=0.3, **kwargs):
     """Attribute one batch, optionally by majority vote across seeded samples.
@@ -5003,24 +6080,59 @@ def attribute_batch_voted(client, model_name, frozen_batch, params, roster,
 
     ballots = []
     fallback = None
-    any_exhausted = False
-    for seed in vote_seeds(votes):
+    fallback_exhausted = []
+    outage_positions = set(range(len(frozen_batch)))
+    first_failure = None
+    first_exhausted = None
+    for vote_number, seed in enumerate(vote_seeds(votes), 1):
         sampled = replace(params, seed=seed, temperature=vote_temperature,
                           attribute_temperature=vote_temperature)
         sample_exhausted = []
         sample_kwargs = {**kwargs, "exhaustion_sink": sample_exhausted}
-        result = attribute_batch(client, model_name, frozen_batch, sampled,
-                                 roster, **sample_kwargs)
+        try:
+            result = attribute_batch(client, model_name, frozen_batch, sampled,
+                                     roster, **sample_kwargs)
+        except PassExhausted as exc:
+            if (_is_full_batch_outage(sample_exhausted, len(frozen_batch))
+                    and not ballots and fallback is None):
+                # Keep running until every vote confirms the outage or one
+                # vote rules it out with a reply or non-outage failure.
+                if first_failure is None:
+                    first_failure = exc
+                    first_exhausted = sample_exhausted
+                continue
+            # Later votes never ran, so the caller cannot treat this
+            # history as proof that every vote was offline.
+            exc.votes_observed = vote_number
+            raise
+        # A reply for a leaf in any vote rules out an outage for that leaf,
+        # even when the first fallback supplies the rows we keep.
+        outage_positions.intersection_update(
+            item[0] for item in sample_exhausted if isinstance(item, tuple) and item[1] is not None)
+        if first_failure is not None:
+            # A later vote returned without raising, so not every vote disconnected.
+            first_failure.votes_observed = vote_number
+            raise first_failure
         if sample_exhausted:
-            any_exhausted = True
-            if fallback is None and result and len(result) == len(frozen_batch):
-                fallback = result
+            if fallback is None:
+                fallback_exhausted = sample_exhausted
+                if result and len(result) == len(frozen_batch):
+                    fallback = result
             continue
         if result and len(result) == len(frozen_batch):
             ballots.append(result)
+    if first_failure is not None:
+        if kwargs.get("exhaustion_sink") is not None:
+            kwargs["exhaustion_sink"].extend(first_exhausted)
+        first_failure.votes_observed = votes
+        raise first_failure
     if not ballots:
-        if any_exhausted and kwargs.get("exhaustion_sink") is not None:
-            kwargs["exhaustion_sink"].append(True)
+        if kwargs.get("exhaustion_sink") is not None:
+            for item in fallback_exhausted:
+                # Preserve a plain exhaustion flag when no row details were supplied.
+                if isinstance(item, tuple) and item[0] not in outage_positions:
+                    item = (item[0], None)
+                kwargs["exhaustion_sink"].append(item)
         return (fallback, [0.0] * len(fallback)) if fallback else ([], [])
     if len(ballots) == 1:
         return ballots[0], [1.0] * len(ballots[0])
@@ -5065,6 +6177,37 @@ def build_failure_record(pass_name, index, text, last_attempt=None):
 
 
 REASONING_ALLOWANCE_FLOOR = 1024
+_REASONING_EFFORT_DISABLED = frozenset({"none", "off"})
+REASONING_EFFORT_ENABLED = frozenset(SERVING_EFFORT_LEVELS) - _REASONING_EFFORT_DISABLED
+
+
+def _get_effective_reasoning_effort(params):
+    effort = getattr(params, "reasoning_effort", None)
+    if not effort:
+        extra = getattr(params, "provider_extra_body", None)
+        if isinstance(extra, dict):
+            effort = extra.get("reasoning_effort")
+    return effort.strip().lower() if isinstance(effort, str) else ""
+
+
+def _get_saved_reasoning_allowance(params, checkpoint):
+    if _get_effective_reasoning_effort(params) in _REASONING_EFFORT_DISABLED:
+        return 0
+    saved = (checkpoint or {}).get("reasoning_allowance")
+    return saved if type(saved) is int and saved > 0 else 0
+
+
+def get_initial_reasoning_allowance(params, checkpoint=None):
+    """Return the conservative starting reasoning allowance for a run or resume (#3438).
+
+    A non-reasoning model (reasoning_effort unset/none/off and no saved
+    positive allowance) gets 0 so its budget stays identical to main.
+    """
+    seeded = max(0, int(getattr(params, "reasoning_allowance", 0) or 0))
+    effort = _get_effective_reasoning_effort(params)
+    saved = _get_saved_reasoning_allowance(params, checkpoint)
+    effort_tokens = REASONING_ALLOWANCE_FLOOR if effort in REASONING_EFFORT_ENABLED else 0
+    return max(saved, seeded, effort_tokens)
 
 
 class ReasoningAllowance:
@@ -5076,8 +6219,13 @@ class ReasoningAllowance:
     keeps an allowance of zero, so non-reasoning behaviour is unchanged.
     """
 
-    def __init__(self):
+    def __init__(self, initial=0):
+        self._initial = max(0, int(initial or 0))
         self._observations = []
+
+    @property
+    def has_observations(self):
+        return bool(self._observations)
 
     def observe(self, reasoning_tokens, truncated=False):
         """Record one call's thinking cost.
@@ -5097,7 +6245,7 @@ class ReasoningAllowance:
 
     def current(self):
         if not self._observations:
-            return 0
+            return self._initial
         ordered = sorted(self._observations)
         index = min(len(ordered) - 1, int(len(ordered) * 0.95))
         return max(REASONING_ALLOWANCE_FLOOR, ordered[index])
@@ -5173,21 +6321,72 @@ def bound_index_request_params(call_params, entry_count, per_entry_tokens):
 
 
 def resolve_completion_ceiling(source_words, params, reasoning_allowance=0, *,
-                               source_text=None):
+                               source_text=None, count_unspaced_scripts=True):
     """Bound segmentation output, leaving room for invisible reasoning.
 
     Keep the word-ratio floor and estimate JSON overhead for line-heavy text.
     One object per nonblank line is a budgeting surrogate, not a segmentation
     rule or a tokenizer guarantee. Words-only callers retain their old bound.
     Reasoning is added once, separately from the visible output allowance.
+    Chinese and Japanese characters count one token each (#3433), and their
+    lines count one object per quoted span and per narration around it,
+    unless count_unspaced_scripts is False, which keeps the
+    3-characters-per-token, one-object-per-line estimate that saved chunk
+    layouts were planned with.
     """
     visible = max(512, math.ceil(max(1, source_words) * params.segment_output_ratio))
     if source_text is not None:
-        entries = [{"type": "NARRATOR", "text": line}
-                   for line in source_text.splitlines() if line.strip()]
+        lines = [line for line in source_text.splitlines() if line.strip()]
+        if count_unspaced_scripts:
+            lines = [row for line in lines for row in get_unspaced_reply_rows(line)]
+        entries = [{"type": "NARRATOR", "text": line} for line in lines]
         serialized = json.dumps(entries, ensure_ascii=False, indent=2)
-        visible = max(visible, get_prompt_token_estimate([{"content": serialized}]))
+        estimate = (get_unspaced_output_token_estimate(serialized) if count_unspaced_scripts
+                    else get_prompt_token_estimate([{"content": serialized}]))
+        visible = max(visible, estimate)
     return visible + max(0, int(reasoning_allowance))
+
+
+# Chinese and Japanese characters: radicals, CJK punctuation, kana, Bopomofo,
+# enclosed and compatibility squares, ideographs, vertical and compatibility
+# forms, and full-width forms. These scripts have no spaces, so split() sees
+# about one "word" per paragraph, and they tokenize near one token per
+# character, not three characters per token (#3433). Korean is written with
+# spaces and stays on the word estimate, so Hangul is left out everywhere:
+# syllables and jamo, enclosed Hangul (U+3200-321F, U+3260-327F) and
+# half-width Hangul (U+FFA0-FFDF).
+_UNSPACED_SCRIPT_CHARACTER = re.compile(
+    "[\u2e80-\u2fdf\u3000-\u303f\u3040-\u30ff\u3100-\u312f\u31a0-\u31bf\u31f0-\u31ff"
+    "\u3220-\u325f\u3280-\u33ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+    "\ufe10-\ufe1f\ufe30-\ufe4f\uff00-\uff9f\uffe0-\uffef"
+    "\U0001b000-\U0001b16f\U00020000-\U0003ffff]")
+
+
+# A quoted span in Chinese or Japanese text: curly double quotes and corner brackets.
+_UNSPACED_QUOTE_SPAN = re.compile("(\u201c[^\u201d]*\u201d|\u300c[^\u300d]*\u300d|\u300e[^\u300f]*\u300f)")
+
+
+def get_unspaced_reply_rows(line):
+    """-> the reply rows one Chinese or Japanese line can take: each quoted span
+    and each narration run around it (#3433). A Step 1 reply gives speech its
+    own row, so a line of dialogue with speech tags is several rows, each with
+    its own JSON overhead. Lines without a counted character stay one row, so
+    spaced text keeps its estimate."""
+    if not _UNSPACED_SCRIPT_CHARACTER.search(line):
+        return [line]
+    return [part for part in _UNSPACED_QUOTE_SPAN.split(line) if part.strip()] or [line]
+
+
+def get_unspaced_output_token_estimate(text):
+    """Estimate reply tokens with Chinese and Japanese characters at one token each.
+
+    Every other character keeps the 3-characters-per-token rate of
+    get_prompt_token_estimate, so text without these characters gets exactly
+    that estimate. Only the Step 1 output budget uses this; prompt admission
+    keeps get_prompt_token_estimate.
+    """
+    rest, unspaced = _UNSPACED_SCRIPT_CHARACTER.subn("", text)
+    return unspaced + get_prompt_token_estimate([{"content": rest}])
 
 
 MAX_REPLACEMENT_DENSITY = 0.02
@@ -5464,6 +6663,90 @@ def get_prepared_source(path, strip_front_matter=True, report=lambda message: No
         path, strip_front_matter, report=report,
         expected_source_sha256=expected_source_sha256, owning_root=owning_root)
     return book, unicode_report
+
+
+def publish_batch_replacement(data_dir, output_path, script_bytes, manifest_bytes, *,
+                              params, strip_front_matter, source_normalizations, before_replace):
+    """Publish a saved book and its paired backups under the library journal.
+
+    The batch dispatcher holds the output file lock throughout generation.
+    Restore all siblings with the same timestamp. An absent marker means
+    remove that live companion when restoring the old script. Identity-bound
+    sound-design companions are backed up and removed so the replacement does
+    not inherit stale cues or fail book-identity validation on load.
+    """
+    from book_state_transaction import apply_book_state_locked, ensure_saved_book_state
+    from project_scope_files import MAX_SCOPE_METADATA_BYTES, MAX_SCRIPT_BYTES, capture_scope_file
+    from readalong_export import get_saved_script_normalization_metadata
+    from sound_design_registry import MAX_REGISTRY_BYTES, get_saved_sound_design_path
+    from sound_design_renditions import MAX_RENDITION_BYTES, get_saved_sound_renditions_path
+    from utils import get_timestamped_backup_path
+
+    script = Path(output_path)
+    root = script.parent
+    meta = script.with_suffix(".meta.json")
+    sound_design = Path(get_saved_sound_design_path(output_path))
+    sound_renditions = Path(get_saved_sound_renditions_path(output_path))
+    metadata = {"strip_front_matter": strip_front_matter}
+    if params.bracket_roles:
+        metadata[BRACKET_ROLES_KEY] = params.bracket_roles
+    if is_model_system_allowed(params):
+        metadata[MODEL_SYSTEM_KEY] = True
+    metadata.update(get_saved_script_normalization_metadata(source_normalizations, script_bytes))
+
+    companions = (
+        (meta, MAX_SCOPE_METADATA_BYTES, False),
+        (sound_design, MAX_REGISTRY_BYTES, True),
+        (sound_renditions, MAX_RENDITION_BYTES, True),
+    )
+
+    with ensure_saved_book_state(data_dir, root), file_lock(meta), \
+            file_lock(sound_design), file_lock(sound_renditions):
+        script_info, old_script = capture_scope_file(
+            root, script.name, limit=MAX_SCRIPT_BYTES, include_bytes=True)
+        if old_script is None:
+            raise ValueError("Saved script disappeared before batch replacement")
+        captured = [
+            (path, limit, remove_live, *capture_scope_file(root, path.name, limit=limit, include_bytes=True))
+            for path, limit, remove_live in companions
+        ]
+        backup = get_timestamped_backup_path(script.name)
+        suffix = backup[len(script.name):]
+        replacements = {
+            backup: old_script,
+            script.name: script_bytes,
+            meta.name: json.dumps(metadata, allow_nan=False).encode("utf-8"),
+            Path(three_pass_manifest_path(output_path)).name: manifest_bytes,
+        }
+        removals = []
+        backup_names = [backup]
+        for path, _limit, remove_live, _info, old_bytes in captured:
+            companion_backup = path.name + suffix
+            absent = companion_backup + ".absent"
+            backup_names.extend((companion_backup, absent))
+            replacements[companion_backup if old_bytes is not None else absent] = (
+                old_bytes if old_bytes is not None else b"")
+            if remove_live:
+                removals.append(path.name)
+
+        checked = False
+
+        def require_current_backup():
+            nonlocal checked
+            before_replace()
+            # On the first call staging has pinned all targets. Close the gap
+            # between reading the backup bytes and the journal's own checks.
+            if not checked:
+                if any(os.path.lexists(root / name) for name in backup_names):
+                    raise ValueError("Batch backup already exists")
+                if (capture_scope_file(root, script.name, limit=MAX_SCRIPT_BYTES)[0] != script_info
+                        or any(capture_scope_file(root, path.name, limit=limit)[0] != info
+                               for path, limit, _remove_live, info, _old_bytes in captured)):
+                    raise ValueError("Saved book changed before batch replacement")
+                checked = True
+
+        apply_book_state_locked(root, replacements, removals, before_replace=require_current_backup)
+    return backup
 
 
 @record_run_refusal
@@ -5762,8 +7045,7 @@ def main(client_factory=None, *, attribution_attempt_sink=None, on_completed_che
                 params.context_length is None or native_params.context_length < params.context_length):
             raise RunRefusal('context_below_admission',
                              'The loaded context cannot serve the admitted chunk plan; saved progress was preserved.')
-        params.literal_source_preserving = admitted_spec['options'].get(
-            'literal_source_preserving', False)
+        params.literal_source_preserving = is_spec_literal_source_preserving(admitted_spec)
         params.literal_input_sha256 = input_source_sha256
         params.literal_strip_front_matter = admitted_spec['options'].get('strip_front_matter')
         model_name = admitted_spec['model_name']
@@ -5832,19 +7114,38 @@ def main(client_factory=None, *, attribution_attempt_sink=None, on_completed_che
           f"attribute_prompt_variant={attribute_prompt_variant}, "
           f"model={get_safe_model_name(model_name)}, pass2_on_exhaustion={args.pass2_on_exhaustion}, "
           f"pass2_keep_scope={keep_scope}")
+    saved_checkpoint = None
     relocate = get_source_cut_plan(admitted_receipt['spec']) if admitted_receipt else args.relocate_source_cuts
-    if not admitted_receipt and not relocate and get_segment_auto_quote_policy(params):
-        relocate = NATIVE_AUTO_QUOTE_PLAN
+    # The Step 1 estimate that plans this run's layout: the receipt's or saved
+    # checkpoint's when one is replayed, else the new run's (#3433).
+    count_unspaced = get_layout_output_estimate(admitted_receipt['spec']) if admitted_receipt else True
+    if not admitted_receipt and not relocate:
+        relocate = get_fresh_native_cut_plan(chunk_size, params)
     if admitted_receipt is None and (args.output or get_segment_auto_quote_policy(params)):
         try:
-            relocate, _, _ = get_output_source_cut_plan(output_path, book, relocate)
+            relocate, saved_checkpoint, _ = get_output_source_cut_plan(output_path, book, relocate)
+            if saved_checkpoint is not None:
+                count_unspaced = get_layout_output_estimate(saved_checkpoint['fingerprint'])
         except (OSError, ValueError) as error:
             raise RunRefusal("saved_layout_unreadable",
                              f"Cannot read saved generation layout: {get_path_free_text(error)}") from error
+    elif admitted_receipt is None:
+        # An app run admitted before receipts keeps main's cut plan here, but
+        # its layout and identity need the saved plan and estimate, or the
+        # checkpoint it resumes no longer matches (#3433, #3480).
+        try:
+            saved_plan, saved_checkpoint, _ = get_output_source_cut_plan(output_path, book, relocate)
+        except (OSError, ValueError):
+            saved_checkpoint = None  # The worker's own checkpoint loader decides, as on main.
+        if saved_checkpoint is not None:
+            if not args.relocate_source_cuts:
+                relocate = saved_plan
+            count_unspaced = get_layout_output_estimate(saved_checkpoint['fingerprint'])
     params.auto_quote_roles = get_auto_quote_policy(relocate)
     # Resolve execution controls once; samples and full runs share this policy.
     run_options = MappingProxyType({
-        **({"relocate_source_cuts": relocate} if not admitted_receipt else {}),
+        **({"relocate_source_cuts": relocate, "count_unspaced_scripts": count_unspaced}
+           if not admitted_receipt else {}),
         "on_exhaustion": args.pass2_on_exhaustion,
         "keep_scope": keep_scope,
         "speaker_traits": speaker_traits,
@@ -5868,7 +7169,8 @@ def main(client_factory=None, *, attribution_attempt_sink=None, on_completed_che
     })
     planning_settings = MappingProxyType({
         **generation_settings, **run_options,
-        'relocate_source_cuts': relocate,
+        'saved_layout': admitted_receipt is not None or saved_checkpoint is not None,
+        'relocate_source_cuts': relocate, 'count_unspaced_scripts': count_unspaced,
     })
 
     # Preflight samples can contain only narration even when the book qualifies.
@@ -5911,6 +7213,7 @@ def main(client_factory=None, *, attribution_attempt_sink=None, on_completed_che
                 info = get_preflight_sample_info(label, index, sample_out,
                                                  sample_plan, entries=sample_entries)
             except (RuntimeError, PassExhausted) as exc:
+                print(f"Preflight failed: {get_path_free_text(exc)}")
                 info = get_preflight_sample_info(label, index, sample_out,
                                                  sample_plan, error=str(exc))
             summary["samples"].append(info)
@@ -5924,7 +7227,14 @@ def main(client_factory=None, *, attribution_attempt_sink=None, on_completed_che
         from book_state_transaction import finish_book_worker_handoff
         finish_book_worker_handoff(data_dir, active_run_id)
     run_id = active_run_id if active_run_id is not None else uuid.uuid4().hex
-    defer_publication = active_run_id is not None or args.batch_backup_output
+    defer_publication = active_run_id is not None or chunks_path is not None or args.batch_backup_output
+    if args.batch_backup_output and chunks_path is None:
+        # Recover any interrupted saved-book journal before run_three_pass
+        # reads or rewrites the completion manifest, then release it before
+        # model calls begin.
+        from book_state_transaction import ensure_saved_book_state
+        with ensure_saved_book_state(data_dir, Path(output_path).parent):
+            pass
 
     def record_generation_run_info(resume, plan):
         from review_startup import record_run_info
@@ -6028,28 +7338,43 @@ def main(client_factory=None, *, attribution_attempt_sink=None, on_completed_che
         refuse(blocker)
     if active_run_id is not None:
         from script_selection_binding import publish_generated_script
-        publish_generated_script(data_dir, args.active_book_token, args.input_file,
-                                 args.active_source_sha256, script_bytes,
-                                 expected_run_id=args.active_run_id,
-                                 complete_manifest=True,
-                                 before_replace=require_source_unchanged)
+        published = publish_generated_script(data_dir, args.active_book_token, args.input_file,
+                                             args.active_source_sha256, script_bytes,
+                                             expected_run_id=args.active_run_id,
+                                             complete_manifest=True,
+                                             before_replace=require_source_unchanged)
+        print_pronunciation_rule_losses(published['pronunciation_rule_losses'])
     else:
-        if args.batch_backup_output and os.path.exists(output_path):
-            backup = backup_file_with_timestamp(output_path)
-            print(f"Backed up existing script as '{os.path.basename(backup)}'.")
         # script_bytes above is the exact byte sequence the manifest is bound
         # to. Pin the text writer's newline so a native-CRLF platform cannot
         # emit different bytes than the digest that was validated.
         if chunks_path is not None:
-            from script_selection_binding import publish_active_cli_generation
-            publish_active_cli_generation(data_dir, script_bytes, args.input_file, publish_source_sha256,
-                                          expected_token=cli_token, before_replace=require_source_unchanged)
+            from script_selection_binding import get_completed_three_pass_manifest, publish_active_cli_generation
+            if args.batch_backup_output and os.path.exists(output_path):
+                backup = backup_file_with_timestamp(output_path)
+                print(f"Backed up existing script as '{os.path.basename(backup)}'.")
+            manifest_rel = os.path.basename(three_pass_manifest_path(output_path))
+            manifest_bytes = json.dumps(
+                get_completed_three_pass_manifest(manifest, run_id, script_bytes),
+                ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+            published = publish_active_cli_generation(
+                data_dir, script_bytes, args.input_file, publish_source_sha256,
+                expected_token=cli_token, before_replace=require_source_unchanged,
+                extra_replacements={manifest_rel: manifest_bytes})
+            print_pronunciation_rule_losses(published['pronunciation_rule_losses'])
+        elif args.batch_backup_output:
+            # Batch recovery requires a complete manifest without an active-book receipt.
+            manifest["status"] = manifest["completion"]["status"] = "complete"
+            manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+            backup = publish_batch_replacement(
+                data_dir, output_path, script_bytes, manifest_bytes, params=params,
+                strip_front_matter=args.strip_front_matter,
+                source_normalizations=preprocessing["source_normalizations"],
+                before_replace=require_source_unchanged)
+            print(f"Backed up existing script as '{backup}'.")
         else:
             atomic_json_write(entries, output_path, allow_nonatomic_fallback=False,
                               newline="\n", before_replace=require_source_unchanged)
-        if args.batch_backup_output:
-            manifest["status"] = manifest["completion"]["status"] = "complete"
-            atomic_json_write(manifest, three_pass_manifest_path(output_path), allow_nonatomic_fallback=False)
     print(f"Wrote {len(entries)} entries to {get_safe_file_name(output_path)}")
 
 

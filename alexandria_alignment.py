@@ -35,7 +35,7 @@ import zipfile
 import unicodedata
 import xml.parsers.expat as expat
 import xml.etree.ElementTree as ET
-from html import escape, unescape
+from html import escape
 from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from collections import Counter
@@ -46,7 +46,7 @@ try:
     import ebooklib
     from ebooklib import epub
     from bs4 import BeautifulSoup, CData, NavigableString
-    from bs4.element import RubyTextString
+    from bs4.element import RubyParenthesisString, RubyTextString
     from bs4.builder import HTMLParserTreeBuilder
     from bs4.builder._htmlparser import BeautifulSoupHTMLParser
     from lxml.etree import ParserError, XMLSyntaxError
@@ -236,6 +236,34 @@ def is_hidden_xml_element(name: str, attrs, ns_map: dict) -> bool:
     return is_html_hidden_attrs(attrs, element_namespace=ns_map.get(prefix, ''))
 
 
+# HTML5 reads these elements and their contents as SVG or MathML. HTML content
+# resumes inside an integration point.
+HTML_FOREIGN_ROOTS = frozenset({'svg', 'math'})
+_HTML_INTEGRATION_POINTS = frozenset({
+    'foreignobject', 'desc', 'title', 'annotation-xml', 'mi', 'mo', 'mn', 'ms', 'mtext'})
+
+
+def is_html_foreign_element(name, parent, *, parent_is_foreign):
+    """Return whether a text/html parser reads this element as SVG or MathML.
+
+    Both names are lowercase. HTML has no namespaces, so the ancestors decide.
+    """
+    return name in HTML_FOREIGN_ROOTS or (
+        parent_is_foreign and parent not in _HTML_INTEGRATION_POINTS)
+
+
+def is_html_hidden(tag, attrs, *, foreign=False) -> bool:
+    """Return whether a text/html chapter hides this element and its contents (#3304).
+
+    ``tag`` is lowercase, and HTML folds attribute names too. As in XHTML, any
+    value of ``hidden`` hides, ``until-found`` included. SVG and MathML elements
+    have no such attribute. HTML5 moves everything a page shows out of a
+    ``head``, so ``hidden`` there hides nothing.
+    """
+    return is_aria_hidden(attrs, html_names=True) or (
+        not foreign and tag != 'head' and any(name.lower() == 'hidden' for name in dict(attrs)))
+
+
 _XHTML_MEDIA_TYPE = 'application/xhtml+xml'
 
 
@@ -300,10 +328,11 @@ def html_hidden_handling_applies(media_type, *, xml_well_formed: bool) -> bool:
 
     True only for an ``application/xhtml+xml`` resource that is well-formed
     XML, where the browser itself parses the document as XML and XML
-    containment *is* the rendering. Every other HTML media type - and
-    malformed XHTML - gets no hidden handling: hidden content is narrated
-    exactly as ``origin/main`` narrated it (a documented leak, never a visible
-    drop). :func:`extract_epub_text` and :func:`load_epub` both call this.
+    containment *is* the rendering. Malformed XHTML gets no hidden handling:
+    hidden content is narrated exactly as ``origin/main`` narrated it (a
+    documented leak, never a visible drop). Every other HTML media type
+    follows :func:`is_html_hidden` instead, through :class:`HtmlFlowParser`.
+    :func:`extract_epub_text` and :func:`load_epub` both call this.
     Extraction also omits the XHTML ``head`` exactly when this holds (#2561):
     the same XML rendering never shows it, so read-aloud never maps it.
     """
@@ -1177,6 +1206,15 @@ def is_xhtml_skipped_tag(name, namespace='', *, xhtml_root=True, in_body=False,
     return ':' not in name or namespace in ('', _XHTML_NS, 'http://www.w3.org/2000/svg')
 
 
+def is_xhtml_break(name, namespace):
+    """Every XHTML reader folds the case of this one element (#3104)."""
+    return name.rpartition(':')[2].lower() == 'br' and namespace in ('', _XHTML_NS)
+
+
+# A start tag whose name is not plain lowercase ASCII. No two matches overlap.
+_CASED_TAG = re.compile(r'<[a-z0-9:._-]*[A-Z\x80-\U0010ffff]')
+
+
 def _needs_xhtml_text_projection(text):
     return '<!DOCTYPE' in text or '<![CDATA[' in text
 
@@ -1184,8 +1222,9 @@ def _needs_xhtml_text_projection(text):
 def needs_xhtml_projection(text):
     """Only a well-formed chapter can use the extra XML rules (#2660)."""
     # A second default namespace can introduce unprefixed foreign children.
+    # The HTML tokenizers would fold the case of an XML name (#3298).
     return (_needs_xhtml_text_projection(text) or bool(_PREFIXED_TAG.search(text))
-            or text.count('xmlns') > 1)
+            or text.count('xmlns') > 1 or bool(_CASED_TAG.search(text)))
 
 
 def is_foreign_namespace(namespace):
@@ -1413,14 +1452,23 @@ HTML_VOID_TAGS = frozenset({
 
 
 class HtmlFlowParser(Html5CommentMixin, HTMLParser):
-    """Balance optional ends before applying inherited aria-hidden in text/html.
+    """Balance optional ends before applying inherited hiding in text/html.
 
     Track open positions by tag. A nested list or table shields the outer
     item, and an unmatched end never needs a scan of the whole stack.
+
+    aria-hidden always applies. ``omit_hidden`` adds the HTML attribute, and
+    defaults to the document mode: malformed XHTML keeps reading that text.
+
+    ``hidden`` on an element that lacks its end tag hides nothing. A browser
+    hides everything up to the end of the parent, so one forgotten ``</div>``
+    would silence the rest of a chapter. An extra sentence is better than a
+    lost one, so this differs from a browser on purpose (#3304).
     """
     _CELLS = {'td', 'th', 'caption', 'colgroup'}
     _ROWS = _CELLS | {'tr'}
     _TABLE = _ROWS | {'thead', 'tbody', 'tfoot'}
+    RUBY_PARTS = frozenset({'rb', 'rt', 'rp', 'rtc'})
     _RULES = {
         'li': ({'li'}, {'ol', 'ul', 'menu'}),
         'dt': ({'dt', 'dd'}, {'dl'}),
@@ -1433,17 +1481,65 @@ class HtmlFlowParser(Html5CommentMixin, HTMLParser):
         'rt': ({'rt', 'rp'}, {'ruby'}),
         'rp': ({'rt', 'rp'}, {'ruby'}),
     }
+    # Any part of a ruby ends the part before it, or its reading would take in
+    # the next base. Malformed XHTML keeps the two rows above.
+    _HTML_RULES = {
+        **_RULES,
+        'rb': (RUBY_PARTS, {'ruby'}),
+        'rtc': (RUBY_PARTS, {'ruby'}),
+        'rt': (RUBY_PARTS - {'rtc'}, {'ruby'}),
+        'rp': (RUBY_PARTS - {'rtc'}, {'ruby'}),
+    }
+    # HTML lets an author leave out the end tags of these.
+    _OPTIONAL_ENDS = _TABLE | set(_HTML_RULES) | {'html', 'head', 'body', 'p'}
     _P_END = HTML_BLOCKS | HTML_CONTAINERS | {'hr', 'details', 'summary', 'form'}
+    # A start tag that ends a paragraph, or a list item, leaves one outside
+    # these elements open. '#html' is an HTML part of a graphic or a formula.
+    # A wrong end can lose text only where something is hidden. So malformed
+    # XHTML and aria-hidden content keep the first pair, and other chapters
+    # get only the graphic.
+    _BASE_SCOPES = {'button', 'table', 'td', 'th', 'template'}, set()
+    _SCOPES = _BASE_SCOPES[0] | {'#html'}, {'#html'}
+    _HIDDEN_SCOPES = ({'#html', 'applet', 'button', 'marquee', 'object',
+                       'select', 'table', 'template'},) * 2
+    # HTML5 ends an open element of the second name at each of these start tags,
+    # or at the matching end tag. _P_END and _RULES close the other pairs. The
+    # standard's tree construction rules fix this table. Only older versions
+    # end a select at a textarea.
+    _ENDS_HIDDEN = {
+        **{tag: 'p' for tag in ('center', 'dialog', 'dir', 'listing', 'menu',
+                                'plaintext', 'search', 'xmp')},
+        **{tag: 'select' for tag in ('input', 'select', 'textarea')},
+        **{tag: tag for tag in ('a', 'button', 'form', 'nobr')},
+        'hr': 'optgroup',
+    }
+    # Directly inside these, HTML5 moves everything else out of the table.
+    _TABLE_PARTS = {'table', 'thead', 'tbody', 'tfoot', 'tr', 'colgroup'}
+    _TABLE_CONTENT = _TABLE | {'col', 'script', 'style', 'template'}
+    # HTML5 closes these obsolete elements at once, or drops the tag.
+    _EMPTY = {'basefont', 'bgsound', 'frame', 'frameset', 'image', 'keygen'}
 
-    def __init__(self, *, html_rcdata):
+    def __init__(self, *, html_rcdata, omit_hidden=None):
         super().__init__()
         self._xhtml = not html_rcdata
+        self._omit_hidden = html_rcdata if omit_hidden is None else omit_hidden
         if html_rcdata:
             self.CDATA_CONTENT_ELEMENTS = HTMLParser.CDATA_CONTENT_ELEMENTS + tuple(HTML_RCDATA_TAGS)
         self.parts = []
         self._open = []
+        self._foreign = []
+        self._lacks_end = []
         self._positions = {}
-        self._aria_depth = None
+        self._missing_ends = {}
+        self._rules, self._scopes = (
+            (self._HTML_RULES, self._SCOPES) if self._omit_hidden else (self._RULES, self._BASE_SCOPES))
+        self._hidden_depth = None
+        self._hidden_by_aria = False
+        # Whether a tag has the ``hidden`` attribute, whether that took words
+        # from the chapter, and whether a start tag ended a part of a ruby.
+        self.has_hidden = self.hidden_text_removed = self.ruby_part_ended = False
+        # For the import report: the outermost hidden elements.
+        self.hidden_elements, self.first_hidden_location = 0, None
         self._labels = ForeignLabelSpacing(html=True)
 
     def _get_flow_tag(self, tag):
@@ -1454,65 +1550,188 @@ class HtmlFlowParser(Html5CommentMixin, HTMLParser):
     def _close_from(self, depth):
         while len(self._open) > depth:
             tag = self._open.pop()
+            self._foreign.pop()
+            self._lacks_end.pop()
             self._positions[tag].pop()
-            if self._aria_depth is None:
+            html_parts = self._positions.get('#html')
+            if html_parts and html_parts[-1] == len(self._open):
+                html_parts.pop()
+            if self._hidden_depth is None:
                 self._labels.end_element(len(self._open) + 1)
                 self.on_end(self._get_flow_tag(tag))
-            elif self._aria_depth == len(self._open):
-                self._aria_depth = None
+            elif self._hidden_depth == len(self._open):
+                self._hidden_depth = None
+
+    def _get_open_depth(self, tags):
+        return max((self._positions[t][-1] for t in tags if self._positions.get(t)), default=-1)
 
     def _close_implied(self, targets, scopes):
-        boundary = max((self._positions[t][-1] for t in scopes if self._positions.get(t)),
-                       default=-1)
+        boundary = self._get_open_depth(scopes)
         # A new row closes both the cell and the row. Close the outermost
         # applicable tag, without crossing a nested table.
         depth = min((self._positions[t][-1] for t in targets if self._positions.get(t)
                      and self._positions[t][-1] > boundary), default=len(self._open))
         self._close_from(depth)
 
+    def _is_in_table(self):
+        """Return whether the innermost table has no open cell, caption or template."""
+        return (self._get_open_depth({'table'})
+                > self._get_open_depth({'caption', 'td', 'th', 'template'}))
+
+    def _close_misnested_hidden(self, tag=None):
+        """Stop hiding where HTML5 puts a start tag, or text, outside the element.
+
+        A page shows those words. Losing them is worse than reading a hidden
+        one, so the rest of the element is read. aria-hidden keeps plain nesting.
+        """
+        if self._hidden_depth is None or self._hidden_by_aria:
+            return
+        ended = self._get_open_depth({self._ENDS_HIDDEN.get(tag)})
+        table = self._get_open_depth({'table'})
+        in_table = self._is_in_table()
+        if tag == 'table' and in_table:
+            # A table directly inside another one ends it.
+            self._close_from(table)
+        # HTML5 moves other content out of a table. The next part of that
+        # table then ends whatever it moved.
+        elif (0 <= ended <= self._hidden_depth
+                or in_table and table < self._hidden_depth and tag in self._TABLE
+                and self._open[self._hidden_depth] not in self._TABLE):
+            self._close_from(self._hidden_depth)
+        elif (0 <= table <= self._hidden_depth and self._open[-1] in self._TABLE_PARTS
+                and tag not in self._TABLE_CONTENT):
+            # The table itself stays open, so report the start of each open part.
+            shown, self._hidden_depth = self._open[self._hidden_depth:], None
+            for part in shown:
+                self.on_start(part, [])
+
+    def _is_left_empty(self, tag):
+        """Return whether HTML5 puts nothing inside this start tag's element.
+
+        It drops a table part outside a table, and a form or select inside
+        another one. It closes a form in a table at once, unless a cell holds
+        it. Their ``hidden`` hides nothing.
+        """
+        return (tag in self._EMPTY
+                or tag in self._TABLE and not self._positions.get('table')
+                or tag in ('form', 'select') and bool(self._positions.get(tag))
+                or tag == 'form' and self._is_in_table())
+
+    @staticmethod
+    def _get_end_name(tag):
+        # In HTML5 any heading's end tag ends the open heading.
+        return 'h1' if tag in HTML_HEADINGS else tag
+
+    def _may_lack_end(self, tag):
+        """Return whether the element that starts here may lack its end tag.
+
+        A paragraph or a list item needs none. It ends with its parent at the
+        latest, so it counts only when the parent may lack its own.
+        """
+        first = self._missing_ends.get(self._get_end_name(tag))
+        if first is None or self.getpos() < first:
+            return False
+        return tag not in self._OPTIONAL_ENDS or bool(self._lacks_end) and self._lacks_end[-1]
+
+    def feed(self, data):
+        # Callers feed a whole chapter at once. So the scan finds each start
+        # tag at the position where this parser finds it.
+        if self._omit_hidden and 'hidden' in data.lower():
+            scan = _MissingEndScan()
+            scan.feed(data)
+            if scan.has_hidden:
+                self.has_hidden = True
+                self._missing_ends = scan.get_missing_ends()
+                self._scopes = self._HIDDEN_SCOPES
+        super().feed(data)
+
+    def set_cdata_mode(self, elem, **options):
+        # Only an HTML title is raw text. HTML5 parses a graphic's title (#3300).
+        if self._get_flow_tag(elem) == elem:
+            super().set_cdata_mode(elem, **options)
+
     def handle_starttag(self, tag, attrs):
         if self._xhtml:
             self.on_start(tag, attrs)
             return
+        self._close_misnested_hidden(tag)
+        in_aria = self._hidden_depth is not None and self._hidden_by_aria
+        p_scopes, item_scopes = self._BASE_SCOPES if in_aria else self._scopes
         if self._positions.get('p') and tag in self._P_END:
-            self._close_implied({'p'}, {'button', 'table', 'td', 'th', 'template'})
+            self._close_implied({'p'}, p_scopes)
         if tag in HTML_HEADINGS and self._open and self._open[-1] in HTML_HEADINGS:
             self._close_from(len(self._open) - 1)
-        if tag in self._RULES:
-            self._close_implied(*self._RULES[tag])
+        if tag in self._rules:
+            ended, scopes = self._rules[tag]
+            depth = len(self._open)
+            self._close_implied(ended, scopes | item_scopes if tag in ('li', 'dt', 'dd') else scopes)
+            if tag in self.RUBY_PARTS and len(self._open) < depth:
+                self.ruby_part_ended = True
         elif tag in self._TABLE:
             self._close_implied(self._TABLE, {'table'})
-        hidden = is_aria_hidden(attrs)
+        parent = self._open[-1] if self._open else ''
+        foreign = is_html_foreign_element(
+            tag, parent, parent_is_foreign=bool(self._foreign) and self._foreign[-1])
+        lacks_end = self._may_lack_end(tag)
+        hidden = (is_html_hidden(tag, attrs, foreign=foreign or lacks_end or self._is_left_empty(tag))
+                  if self._omit_hidden else is_aria_hidden(attrs))
         if tag not in HTML_VOID_TAGS:
-            if hidden and self._aria_depth is None:
-                self._aria_depth = len(self._open)
+            if hidden and self._hidden_depth is None:
+                self._hidden_depth = len(self._open)
+                self._hidden_by_aria = is_aria_hidden(attrs)
+                self.hidden_elements += 1
+                self.first_hidden_location = self.first_hidden_location or f'line {self.getpos()[0]}, <{tag}>'
             self._positions.setdefault(tag, []).append(len(self._open))
+            if foreign and tag in _HTML_INTEGRATION_POINTS and (
+                    tag != 'annotation-xml' or (dict(attrs).get('encoding') or '').lower()
+                    in ('text/html', _XHTML_MEDIA_TYPE)):
+                self._positions.setdefault('#html', []).append(len(self._open))
             self._open.append(tag)
-        if self._aria_depth is None and not hidden:
+            self._foreign.append(foreign)
+            self._lacks_end.append(lacks_end)
+        if self._hidden_depth is None and not hidden:
             if self._positions.get('svg') and tag not in HTML_VOID_TAGS and not self._positions.get('ruby'):
                 self._labels.start_element(len(self._open), '', tag)
             self.on_start(self._get_flow_tag(tag), attrs)
+        else:
+            self.on_hidden_start(tag, attrs)
 
     def handle_endtag(self, tag):
         if self._xhtml:
             self.on_end(tag)
-        elif self._positions.get(tag):
-            self._close_from(self._positions[tag][-1])
+            return
+        # In HTML5 any heading's end tag ends the innermost open heading.
+        hides = self._hidden_depth is not None and not self._hidden_by_aria
+        depth = self._get_open_depth(HTML_HEADINGS if hides and tag in HTML_HEADINGS else {tag})
+        if depth >= 0:
+            self._close_from(depth)
+
+    def unknown_decl(self, data):
+        # HTMLParser reports CDATA as a declaration. In an HTML graphic or
+        # formula its payload is literal text, with the usual visibility and
+        # spacing. Anywhere else it is a comment.
+        if data.startswith('CDATA[') and any(
+                self._positions.get(root) for root in HTML_FOREIGN_ROOTS):
+            self.handle_data(data[6:])
 
     def handle_data(self, data):
-        if self._aria_depth is None:
-            if not self._xhtml:
-                if self.cdata_elem == 'title' and self._get_flow_tag('title') != 'title':
-                    data = unescape(data)
-                if (self.cdata_elem not in ('script', 'style') and not self._positions.get('ruby')
-                        and self._labels.consume_text(data)):
-                    self.on_text(' ')
+        if data.strip():
+            self._close_misnested_hidden()
+        if self._hidden_depth is None:
+            if (not self._xhtml and self.cdata_elem not in ('script', 'style')
+                    and not self._positions.get('ruby') and self._labels.consume_text(data)):
+                self.on_text(' ')
             self.on_text(data)
+        elif data.strip() and not self._hidden_by_aria and self.cdata_elem not in HTML_SKIPPED_TAGS:
+            self.hidden_text_removed = True
 
     # Alignment feeds the surviving markup to its usual BeautifulSoup reader.
     # The importer consumes the same events directly, retaining anchor offsets.
     def on_start(self, tag, attrs):
         self.parts.append('<aa2-foreign>' if tag == 'aa2-foreign' else self.get_starttag_text())
+
+    def on_hidden_start(self, tag, attrs):
+        """Ignore a start tag in a hidden element. The importer reports its anchors."""
 
     def on_end(self, tag):
         self.parts.append(f'</{tag}>')
@@ -1527,10 +1746,62 @@ class HtmlFlowParser(Html5CommentMixin, HTMLParser):
         return 'aria-hidden' in text.lower()
 
     @classmethod
-    def get_visible_markup(cls, markup):
-        parser = cls(html_rcdata=True)
+    def read_chapter(cls, markup, *, omit_hidden):
+        """Return a parser that holds what is visible of a whole chapter."""
+        parser = cls(html_rcdata=True, omit_hidden=omit_hidden)
         parser.feed(markup)
-        return ''.join(parser.parts)
+        if omit_hidden:
+            # The tokenizer still holds the text of an open text area, or the
+            # text around an entity that the end of the file cuts. Python
+            # 3.10.11 drops the first at close().
+            if parser.cdata_elem == 'textarea':
+                parser.feed('</textarea>')
+            parser.close()
+        return parser
+
+    @classmethod
+    def get_visible_markup(cls, markup):
+        """Return malformed XHTML without its aria-hidden content."""
+        return ''.join(cls.read_chapter(markup, omit_hidden=False).parts)
+
+
+class _MissingEndScan(HtmlFlowParser):
+    """Find the start tags of a text/html chapter that may lack their end tag.
+
+    An end tag goes with the last open start tag of its name. If one is
+    missing, any start tag of that name may be the one it is missing from,
+    beginning with the first that stays open. The tags do not say which.
+    """
+
+    def __init__(self):
+        super().__init__(html_rcdata=True, omit_hidden=False)
+        self._rules, self._scopes = self._HTML_RULES, self._HIDDEN_SCOPES
+        self._starts = {}
+
+    def get_missing_ends(self):
+        """Return the position of the first such start tag of each name."""
+        return {name: starts[0] for name, starts in self._starts.items() if starts}
+
+    def handle_starttag(self, tag, attrs):
+        super().handle_starttag(tag, attrs)
+        self.has_hidden = self.has_hidden or any(name == 'hidden' for name, _value in attrs)
+        if tag not in HTML_VOID_TAGS:
+            self._starts.setdefault(self._get_end_name(tag), []).append(self.getpos())
+
+    def handle_endtag(self, tag):
+        super().handle_endtag(tag)
+        starts = self._starts.get(self._get_end_name(tag))
+        if starts:
+            starts.pop()
+
+    def handle_data(self, data):
+        """Text ends no element here."""
+
+    def on_start(self, tag, attrs):
+        """Keep no markup."""
+
+    def on_end(self, tag):
+        """Keep no markup."""
 
 
 def _count_decode_marks(text):
@@ -1556,11 +1827,15 @@ class _ExtractionDamageScan(Html5CommentMixin, HTMLParser):
     def __init__(self, raw_text):
         super().__init__()
         self.CDATA_CONTENT_ELEMENTS = HTMLParser.CDATA_CONTENT_ELEMENTS + raw_text
+        self.html = bool(raw_text)
         self.skipped = self.fallback = 0
         self.ruby = self.reading = False
         self.narrated = 0  # decode marks in narrated text
 
     def handle_starttag(self, tag, attrs):
+        if self.html and tag in HtmlFlowParser.RUBY_PARTS:
+            # In text/html each part of a ruby ends the part before it.
+            self.reading, self.fallback = False, 0
         if tag == _RUBY_TAG and not self.ruby and not self.skipped:
             self.ruby = True
         elif tag == _RUBY_READING_TAG and self.ruby:
@@ -1622,11 +1897,12 @@ def _has_narrated_decode_damage(data, encoding, text, *, partial=False):
       inside that head holds it: read-aloud refuses a non-XHTML root,
       excludes only the XHTML head, and narrates a body inside it for older
       books. Nor is the text directly inside an ``rp`` or an ``rt`` reading
-      whose parent is a ``ruby`` narrated. A ``title`` elsewhere, a prefixed
-      ``h:head`` and another namespace's head under an XHTML root (bodyless
-      pages) are narrated by read-aloud. Other character data or CDATA
-      counts, and so do a reference from it to a damaged entity and a
-      referenced damaged parameter entity.
+      whose parent is a ``ruby`` narrated. A ``title`` elsewhere counts: a
+      graphic's is narrated, and this walk does not tell a body's apart
+      (#3300). A prefixed ``h:head`` and another namespace's head under an
+      XHTML root (bodyless pages) are narrated by read-aloud. Other character
+      data or CDATA counts, and so do a reference from it to a damaged entity
+      and a referenced damaged parameter entity.
 
     The walk must be over the readers' own ``text``: when the marked decode,
     its marks put back, is not that text (a literal mark in the document) or
@@ -2081,6 +2357,156 @@ _UTF8_CONTRADICTION_MIN_SEQUENCES = 8
 # One multi-byte UTF-8 sequence: a non-ASCII character of the UTF-8 reading.
 _UTF8_SEQUENCE_RE = re.compile(r'[^\x00-\x7f\udc80-\udcff]')
 _INVALID_UTF8_BYTE_RE = re.compile(r'[\udc80-\udcff]')
+# Match in the declared alphabet so Ё, ё and other Cyrillic letters
+# outside the contiguous А-я range count at word boundaries too.
+_CP1251_WORD_START = r'(?<![^\s(\[{«„“‘‚"\'—–-])'
+_CP1251_PUNCTUATION_COLLISION_RE = re.compile(
+    r'(?<=[\u0400-\u04ff])(?:[РС][…”–—›»](?![\u0400-\u04ff])|Р\xa0)'
+    rf'|{_CP1251_WORD_START}В\xa0(?=[0-9\u0400-\u04ff№])'
+)
+_CP1251_NUMERO_COLLISION_RE = re.compile(rf'{_CP1251_WORD_START}В\xa0(?=№)')
+# C2 A0 before opening punctuation can be either Windows-1251 В + NBSP
+# or a UTF-8 NBSP. Preserve the prose when it explains the pairs, and warn.
+_CP1251_AMBIGUOUS_NBSP_RE = re.compile(
+    rf'{_CP1251_WORD_START}В\xa0(?=[«‹„“‘(\[{{"])'
+)
+_CP1251_QUOTED_END_RE = re.compile(r'[\u0400-\u04ff][РС]’')
+# UTF-8 В (D0 92) and ђ (D1 92) coincide with Windows-1251 Р’ and С’.
+_CP1251_QUOTE_LOOKALIKE_RE = re.compile(r'[\u0412\u0452]')
+_XML_TEXT_ENTITY_RE = re.compile(r'&(?:#(?:x([0-9A-Fa-f]+)|([0-9]+))|([\w.:-]+));')
+_XML_NUMERIC_CHAR_REF_RE = re.compile(rb'&#(?:x([0-9A-Fa-f]+)|([0-9]+));')
+_XML_QUOTED_LITERAL_RE = re.compile(rb'"([^"]*)"|\'([^\']*)\'')
+_XML_NAMED_ENTITIES = {'apos': "'", 'quot': '"', 'lt': '<', 'gt': '>', 'amp': '&'}
+_XML_INLINE_PHRASING_TAGS = frozenset({
+    'a', 'abbr', 'acronym', 'b', 'bdi', 'bdo', 'big', 'cite', 'code', 'data',
+    'del', 'dfn', 'em', 'font', 'i', 'ins', 'kbd', 'mark', 'q', 'rb', 'rp',
+    'rt', 'rtc', 'ruby', 's', 'samp', 'small', 'span', 'strike', 'strong',
+    'sub', 'sup', 'time', 'tt', 'u', 'var', 'wbr',
+})
+_XML_GAP_COMMENT_OR_PI_RE = re.compile(rb'<!--.*?-->|<\?.*?\?>', re.S)
+_XML_GAP_TAG_RE = re.compile(
+    rb'</?([A-Za-z_][^\s<>/:!?="\']*:)?([A-Za-z_][^\s<>/]*)(?:"[^"]*"|\'[^\']*\'|[^>"\'])*>',
+    re.S,
+)
+
+
+def _is_inline_markup_gap(gap):
+    """Return True when markup between two runs adds no visible break or space."""
+    cleaned = _XML_GAP_COMMENT_OR_PI_RE.sub(b'', gap)
+    pos = 0
+    for match in _XML_GAP_TAG_RE.finditer(cleaned):
+        if match.start() != pos:
+            return False
+        if match[2].decode('ascii', 'ignore').lower() not in _XML_INLINE_PHRASING_TAGS:
+            return False
+        pos = match.end()
+    return pos == len(cleaned)
+
+
+def _decode_xml_visible_chars(legacy, entities):
+    """Map decoded XML text characters back to their source spans in ``legacy``."""
+    chars = []
+    spans = []
+    pos = 0
+    for match in _XML_TEXT_ENTITY_RE.finditer(legacy):
+        start, end = match.span()
+        for i in range(pos, start):
+            chars.append(legacy[i])
+            spans.append((i, i + 1))
+        hex_digits, dec_digits, named = match.groups()
+        ch = entities.get(named) if named else None
+        if ch is None and (hex_digits or dec_digits):
+            codepoint = int(hex_digits, 16) if hex_digits else int(dec_digits)
+            if 0 <= codepoint <= 0x10FFFF and not (0xD800 <= codepoint <= 0xDFFF):
+                ch = chr(codepoint)
+        if ch is not None:
+            chars.append(ch)
+            spans.append((start, end))
+        else:
+            for i in range(start, end):
+                chars.append(legacy[i])
+                spans.append((i, i + 1))
+        pos = end
+    for i in range(pos, len(legacy)):
+        chars.append(legacy[i])
+        spans.append((i, i + 1))
+    return ''.join(chars), spans
+
+
+def _decode_xml_runs_visible_chars(raw, runs, name, entities):
+    """Decode XML runs into visible text with spans into ``b' '.join(...)``."""
+    chars = []
+    spans = []
+    offset = 0
+    for index, (left, right) in enumerate(runs):
+        if index:
+            if not _is_inline_markup_gap(raw[runs[index - 1][1]:left]):
+                chars.append(' ')
+                spans.append(None)
+            offset += 1  # Skip the b' ' separator in body.
+        part_legacy = raw[left:right].decode(name, 'surrogateescape')
+        part_visible, part_spans = _decode_xml_visible_chars(part_legacy, entities)
+        chars.append(part_visible)
+        spans.extend((offset + start, offset + end) for start, end in part_spans)
+        offset += len(part_legacy)
+    return ''.join(chars), spans
+
+
+def _is_cp1251_midword_apostrophe(visible, index, quote):
+    """Return True when an apostrophe sits between two letters."""
+    if quote not in "’'" or index == 0 or not visible[index + 1:index + 2].isalpha():
+        return False
+    prev = index - 1
+    while prev > 0 and unicodedata.category(visible[prev]) == 'Mn':
+        prev -= 1
+    return visible[prev].isalpha()
+
+
+def _get_cp1251_quoted_ends(visible):
+    """Find literal Р’ or С’ candidates inside strictly balanced single quotes."""
+    stack = []
+    candidates = []
+    for match in re.finditer(r"[‘‚’']", visible):
+        i = match.start()
+        quote = match[0]
+        before = visible[i - 1] if i else ''
+        after = visible[i + 1:i + 2]
+        if _is_cp1251_midword_apostrophe(visible, i, quote):
+            continue  # Mid-word apostrophe.
+        if quote in '‘‚':
+            stack.append('curly')
+        elif (quote == "'"
+              and (before.isspace() or before in '([{«„“‘‚—–-:')
+              and (after.isalnum() or after in '([{«„“‘‚')):
+            stack.append('straight')
+        elif stack and stack[-1] == ('straight' if quote == "'" else 'curly'):
+            stack.pop()
+            if _CP1251_QUOTED_END_RE.fullmatch(visible, i - 2, i + 1):
+                candidates.append((i - 1, i + 1))
+        else:
+            # Any unmatched trailing apostrophe or closer makes a competing
+            # mixed UTF-8 reading possible, so fail closed.
+            return
+    if not stack:
+        yield from candidates
+
+
+def _mask_cp1251_visible_spans(legacy, spans, matches):
+    """Blank contiguous literal character collisions matched in decoded XML text."""
+    chars = list(legacy)
+    changed = False
+    for start, end in matches:
+        if end <= start:
+            continue
+        group = spans[start:end]
+        if any(span is None or span[1] - span[0] != 1 for span in group):
+            continue
+        if any(group[k][0] != group[k - 1][1] for k in range(1, len(group))):
+            continue
+        for span in group:
+            chars[span[0]] = ' '
+        changed = True
+    return ''.join(chars) if changed else legacy
 
 
 @functools.lru_cache(maxsize=None)
@@ -2257,7 +2683,14 @@ def _get_contradicted_declaration_refusal(data, resource=None, *, partial=False)
     # codec name (``cp1252``), so the user can find it (#2707 review 5 N2).
     # The declaration is present here: a member without one reads as UTF-8.
     label = get_epub_declared_encoding(data)[0] or name
-    if mixed:
+    return _get_encoding_contradiction(label, resource, mixed=mixed)
+
+
+def _get_encoding_contradiction(label, resource, *, mixed, legacy_run=False):
+    if legacy_run:
+        message = (f'EPUB resource declares {label} but contains a UTF-8 run. '
+                   'Repair the mixed encoding and save as UTF-8')
+    elif mixed:
         message = (f'EPUB resource looks mostly UTF-8 but declares {label}. '
                    'Repair the mixed encoding and save as UTF-8')
     else:
@@ -2270,7 +2703,7 @@ def _get_contradicted_declaration_refusal(data, resource=None, *, partial=False)
 
 
 def get_epub_mixed_navigation_labels(raw, resource, *, include_titles=False, exporting=False,
-                                     include_ambiguous=False):
+                                     include_ambiguous=False, on_ambiguous=None):
     """Locate mixed labels without decoding them as text for narration (#2959).
 
     Expat's Latin-1 view preserves byte offsets even for undefined Windows
@@ -2296,14 +2729,44 @@ def get_epub_mixed_navigation_labels(raw, resource, *, include_titles=False, exp
     region = None
     declared = (get_epub_declared_encoding(raw)[0] or name).encode('ascii')
     text_start = None
-    prose_refusal = None
+    mixed_prose = False
+    ambiguous_prose = False
+    scan_prose = exporting or on_ambiguous is not None
+    entities = _XML_NAMED_ENTITIES.copy()
+
+    def record_letter(key, parameter, value, *_):
+        # Only literal single letters or single numeric character references,
+        # never nested references or markup. Inspect raw declaration bytes so
+        # Expat's iso-8859-1 pass cannot turn a cp1251 byte (0xFF = Я) into ÿ.
+        if parameter or not value:
+            return
+        match = _XML_QUOTED_LITERAL_RE.match(raw, parser.CurrentByteIndex)
+        if not match:
+            return
+        literal = match[1] if match[1] is not None else match[2]
+        numeric = _XML_NUMERIC_CHAR_REF_RE.fullmatch(literal)
+        if numeric:
+            codepoint = int(numeric[1], 16) if numeric[1] else int(numeric[2])
+            if 0 <= codepoint <= 0x10FFFF and not (0xD800 <= codepoint <= 0xDFFF):
+                ch = chr(codepoint)
+                if ch.isalpha():
+                    entities[key] = ch
+        elif len(literal) == 1:
+            ch = literal.decode(name, 'surrogateescape')
+            if ch.isalpha():
+                entities[key] = ch
 
     def get_mixed_refusal(body):
         page = b'<?xml version="1.0" encoding="' + declared + b'"?><p>' + body + b'</p>'
         return _get_contradicted_declaration_refusal(page, resource)
 
+    def has_two_plausible(candidate):
+        plausible = (m for m in _UTF8_SEQUENCE_RE.finditer(candidate)
+                     if _is_epub_utf8_reading_plausible(m[0], name))
+        return next(plausible, None) is not None and next(plausible, None) is not None
+
     def record(runs, target, *, prose=False):
-        nonlocal prose_refusal
+        nonlocal mixed_prose, ambiguous_prose
         # Preserve markup boundaries so two legacy bytes across a tag
         # cannot form a UTF-8 sequence that was never in the file.
         body = b' '.join(raw[left:right] for left, right in runs)
@@ -2311,7 +2774,45 @@ def get_epub_mixed_navigation_labels(raw, resource, *, include_titles=False, exp
         if not _UTF8_SEQUENCE_RE.search(text):
             return
         begin, finish = runs[0]
-        if not refused or prose:
+        # One accidental pair (С… in cp1251 or Å followed by NBSP in
+        # cp1252) can spell a plausible character. Require two before
+        # overruling legacy evidence. Unrelated scripts like ß… never vote.
+        # In cp1251, word-ending Р or С before closing punctuation/NBSP and
+        # standalone В before NBSP can spell accidental UTF-8 pairs repeatedly.
+        # Match beside independent legacy letters or the numero sign so
+        # isolated UTF-8 letters such as А Б remain detected as evidence, and
+        # warn when C2 A0 before opening punctuation explains the collision.
+        ambiguous_nbsp = False
+        unmasked_quote_lookalike = False
+        unambiguous_body = body
+        if name == 'cp1251' and target is None:
+            has_legacy_cyrillic = bool(re.search(r'[\udcc0-\udcff]', text))
+            legacy = body.decode(name, 'surrogateescape')
+            visible, spans = _decode_xml_runs_visible_chars(raw, runs, name, entities)
+            unambiguous = []
+            if has_legacy_cyrillic:
+                unambiguous.extend(_get_cp1251_quoted_ends(visible))
+                unambiguous.extend(m.span() for m in _CP1251_PUNCTUATION_COLLISION_RE.finditer(visible))
+            else:
+                unambiguous.extend(m.span() for m in _CP1251_NUMERO_COLLISION_RE.finditer(visible))
+            if unambiguous:
+                filtered = _mask_cp1251_visible_spans(legacy, spans, unambiguous)
+                unambiguous_body = filtered.encode(name, 'surrogateescape')
+                text = unambiguous_body.decode('utf-8', 'surrogateescape')
+            else:
+                filtered = legacy
+            if has_legacy_cyrillic and has_two_plausible(text):
+                nbsp_spans = [m.span() for m in _CP1251_AMBIGUOUS_NBSP_RE.finditer(visible)]
+                if nbsp_spans:
+                    relaxed = _mask_cp1251_visible_spans(filtered, spans, nbsp_spans)
+                    text = relaxed.encode(name, 'surrogateescape').decode('utf-8', 'surrogateescape')
+                    ambiguous_nbsp = True
+            unmasked_quote_lookalike = bool(_CP1251_QUOTE_LOOKALIKE_RE.search(text))
+        suspect = target is None and (has_two_plausible(text) or unmasked_quote_lookalike)
+        if suspect and prose:
+            mixed_prose = True
+            return
+        if not suspect and (not refused or prose):
             if not _INVALID_UTF8_BYTE_RE.search(text):
                 if include_ambiguous and target is not None:
                     # Both readings are possible. Keep the declared label.
@@ -2319,21 +2820,26 @@ def get_epub_mixed_navigation_labels(raw, resource, *, include_titles=False, exp
                         'resource': resource, 'reason': 'ambiguous_mixed_encoding',
                         'label_position': position}))
                 return
-            problem = get_mixed_refusal(body)
+            problem = get_mixed_refusal(unambiguous_body)
             # A long legacy sibling must not hide a run that was already
             # mixed on its own. The repair still covers the whole element.
             if problem is None and len(runs) > 1:
+                offset = 0
                 for left, right in runs:
-                    part = raw[left:right]
+                    size = right - left
+                    part = unambiguous_body[offset:offset + size]
+                    offset += size + 1
                     reading = part.decode('utf-8', 'surrogateescape')
                     if _INVALID_UTF8_BYTE_RE.search(reading) and _UTF8_SEQUENCE_RE.search(reading):
                         problem = get_mixed_refusal(part)
                         if problem is not None:
                             break
             if problem is None:
+                if ambiguous_nbsp:
+                    ambiguous_prose = True
                 return
             if prose:
-                prose_refusal = problem
+                mixed_prose = True
                 return
         if target is None:
             warning = {'resource': resource, 'reason': 'mixed_navigation_title', 'label_position': None}
@@ -2358,7 +2864,7 @@ def get_epub_mixed_navigation_labels(raw, resource, *, include_titles=False, exp
                 # Keep NCX indentation outside the text element.
                 if raw[text_start:parser.CurrentByteIndex].strip():
                     region[2].append(run)
-            elif exporting:
+            elif scan_prose:
                 record([run], None, prose=True)
             text_start = None
 
@@ -2366,6 +2872,12 @@ def get_epub_mixed_navigation_labels(raw, resource, *, include_titles=False, exp
         finish_text()
         begin = parser.CurrentByteIndex + 4  # after <!--
         record([(begin, raw.index(b'-->', begin))], None)
+
+    def instruction(target, data):
+        finish_text()
+        if scan_prose:
+            begin = parser.CurrentByteIndex + 2  # after <?
+            record([(begin, raw.index(b'?>', begin))], None, prose=True)
 
     def start(tag, attrs):
         nonlocal position, active, region
@@ -2376,17 +2888,19 @@ def get_epub_mixed_navigation_labels(raw, resource, *, include_titles=False, exp
             points.append({})
         elif local == 'content' and points:
             points[-1]['href'] = attrs.get('src', '')
-        if include_titles and ('title' in attrs or 'aria-label' in attrs
-                               or 'alt' in attrs or (local == 'meta' and 'content' in attrs)):
+        if include_titles and attrs:
             # Consume whole quoted values so text resembling another
             # attribute cannot move the cut into an href.
             first = parser.CurrentByteIndex
             last, _ = _xml_start_tag_end(raw, first)
             for match in re.finditer(
                     rb"""(\s(title|aria-label|alt|content)\s*=\s*)?(?:"([^"]*)"|'([^']*)')""", raw[first:last]):
-                if match[1] and (match[2] != b'content' or local == 'meta'):
+                title = match[1] and (match[2] != b'content' or local == 'meta')
+                if title or scan_prose:
                     left, right = match.span(3 if match[3] is not None else 4)
-                    record([(first + left, first + right)], None)
+                    # Other attributes may be identifiers or links. Refuse
+                    # mixed bytes rather than replacing their values.
+                    record([(first + left, first + right)], None, prose=not title)
         if active is None and (local == 'a' or (
                 local == 'span' and parent == 'li') or (
                 local == 'text' and parent == 'navLabel')):
@@ -2398,7 +2912,7 @@ def get_epub_mixed_navigation_labels(raw, resource, *, include_titles=False, exp
         elif include_titles and region is None and active is None:
             if local in ('title', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'docTitle', 'docAuthor'):
                 region = (len(stack), False, [])
-            elif exporting and local in ('p', 'navInfo'):
+            elif scan_prose and local in ('p', 'navInfo'):
                 region = (len(stack), True, [])
         stack.append(local)
 
@@ -2420,9 +2934,10 @@ def get_epub_mixed_navigation_labels(raw, resource, *, include_titles=False, exp
     parser.StartElementHandler = start
     parser.EndElementHandler = end
     if include_titles:
+        parser.EntityDeclHandler = record_letter
         parser.CharacterDataHandler = characters
         parser.CommentHandler = comment
-        parser.ProcessingInstructionHandler = finish_text
+        parser.ProcessingInstructionHandler = instruction
         parser.StartCdataSectionHandler = finish_text
         parser.EndCdataSectionHandler = finish_text
     parser.DefaultHandler = lambda data: None  # Do not expand internal entities into markup.
@@ -2432,8 +2947,10 @@ def get_epub_mixed_navigation_labels(raw, resource, *, include_titles=False, exp
         return []  # Leave malformed documents to the existing XML refusal.
     # A whole-member refusal already protects unchanged prose. A repair
     # can change that vote, and a legacy majority can mask a single node.
-    if prose_refusal is not None and (not refused or labels):
-        raise prose_refusal
+    if exporting and mixed_prose and (not refused or labels):
+        raise _get_encoding_contradiction(declared.decode('ascii'), resource, mixed=True, legacy_run=not refused)
+    if ambiguous_prose and not mixed_prose and on_ambiguous is not None:
+        on_ambiguous({'resource': resource, 'reason': 'ambiguous_navigation_encoding'})
     return labels
 
 
@@ -2489,42 +3006,483 @@ def get_chinese_navigation_encoding(utf8, declared):
     return 'tie'
 
 
-def _get_navigation_labels(text):
-    """Pair each visible navigation label with its own target, in document order."""
-    visible = cut_xml_subtrees(text, skip_tags=('script', 'style')).visible
+_NAVIGATION_SKIP_TAGS = ('script', 'style', 'template')
+_CSS_ASCII_LOWER = str.maketrans('ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
+_CSS_WHITESPACE = ' \t\n\r\f'
+_CSS_DISPLAY_SINGLE = frozenset({
+    'none', 'contents', 'block', 'inline', 'inline-block', 'flow', 'flow-root',
+    'table', 'inline-table', 'flex', 'inline-flex', 'grid', 'inline-grid',
+    'ruby', 'ruby-text', 'list-item', 'table-row-group', 'table-header-group',
+    'table-footer-group', 'table-row', 'table-cell', 'table-column-group',
+    'table-column', 'table-caption', 'math', 'initial', 'inherit', 'unset',
+    'revert', 'revert-layer', '-webkit-box', '-webkit-inline-box',
+    '-webkit-flex', '-webkit-inline-flex',
+})
+_CSS_DISPLAY_OUTSIDE = frozenset({'block', 'inline'})
+_CSS_DISPLAY_INSIDE = frozenset({'flow', 'flow-root', 'table', 'flex', 'grid', 'ruby'})
+
+
+def _is_valid_css_display_value(keywords):
+    """Validate CSS Display Level 3 single- and multi-keyword display values."""
+    if len(keywords) == 1:
+        return keywords[0] in _CSS_DISPLAY_SINGLE
+    outside = inside = None
+    list_item = False
+    for kw in keywords:
+        if kw in _CSS_DISPLAY_OUTSIDE and outside is None:
+            outside = kw
+        elif kw in _CSS_DISPLAY_INSIDE and inside is None:
+            inside = kw
+        elif kw == 'list-item' and not list_item:
+            list_item = True
+        else:
+            return False
+    return not (list_item and inside not in (None, 'flow', 'flow-root'))
+
+
+def _read_css_escape(style, i):
+    """Decode a CSS backslash escape starting after ``\\`` at index ``i``."""
+    n = len(style)
+    hex_end = i
+    while hex_end < n and hex_end - i < 6 and style[hex_end] in '0123456789abcdefABCDEF':
+        hex_end += 1
+    if hex_end > i:
+        codepoint = int(style[i:hex_end], 16)
+        if hex_end < n and style[hex_end] in _CSS_WHITESPACE:
+            hex_end += 2 if style[hex_end:hex_end + 2] == '\r\n' else 1
+        if codepoint == 0 or codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
+            return '\ufffd', hex_end
+        return chr(codepoint), hex_end
+    return style[i], i + 1
+
+
+def _skip_css_string(style, i):
+    """Advance past a CSS quoted string starting at quote index ``i``."""
+    quote = style[i]
+    i += 1
+    n = len(style)
+    while i < n:
+        ch = style[i]
+        if ch == '\\':
+            i += 3 if style[i + 1:i + 3] == '\r\n' else 2
+            continue
+        if ch == quote:
+            return i + 1
+        if ch in '\n\r\f':
+            return i
+        i += 1
+    return n
+
+
+def _is_css_ident_start(style, i):
+    n = len(style)
+    ch = style[i]
+    if ch == '\\':
+        return i + 1 < n and style[i + 1] not in '\n\r\f'
+    if ch == '-':
+        nxt = style[i + 1:i + 2]
+        if nxt == '\\':
+            return i + 2 < n and style[i + 2] not in '\n\r\f'
+        return bool(nxt) and (nxt in '-_' or (nxt.isascii() and nxt.isalpha()) or ord(nxt) >= 0x80)
+    return ch == '_' or (ch.isascii() and ch.isalpha()) or ord(ch) >= 0x80
+
+
+def _read_css_ident(style, i):
+    n = len(style)
+    out = []
+    while i < n:
+        ch = style[i]
+        if ch == '\\' and i + 1 < n and style[i + 1] not in '\n\r\f':
+            decoded, i = _read_css_escape(style, i + 1)
+            out.append(decoded)
+        elif ch in '_-' or (ch.isascii() and ch.isalnum()) or ord(ch) >= 0x80:
+            out.append(ch)
+            i += 1
+        else:
+            break
+    return ''.join(out).translate(_CSS_ASCII_LOWER), i
+
+
+def _skip_css_unquoted_url(style, i):
+    """Advance past an unquoted CSS ``url(...)`` payload starting after ``(``."""
+    n = len(style)
+    while i < n:
+        if style[i] == ')':
+            return i + 1
+        i += 2 if style[i] == '\\' else 1
+    return n
+
+
+def _iter_css_inline_declarations(style):
+    """Yield top-level inline CSS declarations as ``(kind, value)`` token lists."""
+    n = len(style)
+    i = 0
+    stack = []
+    tokens = []
+    closers = {'(': ')', '[': ']', '{': '}'}
+    while i < n:
+        ch = style[i]
+        if ch in _CSS_WHITESPACE:
+            i += 1
+        elif ch == '/' and style[i + 1:i + 2] == '*':
+            end = style.find('*/', i + 2)
+            i = n if end == -1 else end + 2
+        elif ch in ('"', "'"):
+            i = _skip_css_string(style, i)
+            if not stack:
+                tokens.append(('other', ch))
+        elif ch == '@' and i + 1 < n and _is_css_ident_start(style, i + 1):
+            _, i = _read_css_ident(style, i + 1)
+            if not stack:
+                tokens.append(('other', '@'))
+        elif ch == '#' and i + 1 < n and _is_css_ident_start(style, i + 1):
+            _, i = _read_css_ident(style, i + 1)
+            if not stack:
+                tokens.append(('other', '#'))
+        elif '0' <= ch <= '9':
+            while i < n and '0' <= style[i] <= '9':
+                i += 1
+            if i < n and _is_css_ident_start(style, i):
+                _, i = _read_css_ident(style, i)
+            if not stack:
+                tokens.append(('other', '0'))
+        elif _is_css_ident_start(style, i):
+            ident, i = _read_css_ident(style, i)
+            if i < n and style[i] == '(':
+                if ident == 'url':
+                    j = i + 1
+                    while j < n and style[j] in _CSS_WHITESPACE:
+                        j += 1
+                    if j >= n or style[j] not in ('"', "'"):
+                        i = _skip_css_unquoted_url(style, j)
+                        if not stack:
+                            tokens.append(('other', 'url'))
+                        continue
+                if not stack:
+                    tokens.append(('other', '('))
+                stack.append(')')
+                i += 1
+            elif not stack:
+                tokens.append(('ident', ident))
+        elif ch in closers:
+            if not stack:
+                tokens.append(('other', ch))
+            stack.append(closers[ch])
+            i += 1
+        elif stack and ch == stack[-1]:
+            stack.pop()
+            i += 1
+            if not stack and ch == '}' and tokens and tokens[0] == ('other', '@'):
+                tokens = []
+        elif stack:
+            i += 1
+        elif ch == ';':
+            if tokens:
+                yield tokens
+                tokens = []
+            i += 1
+        elif ch == ':':
+            tokens.append(('colon', ':'))
+            i += 1
+        elif ch == '!':
+            tokens.append(('bang', '!'))
+            i += 1
+        else:
+            tokens.append(('other', ch))
+            i += 1
+    if tokens:
+        yield tokens
+
+
+def _is_navigation_display_none(node):
+    """Resolve inline CSS ``display`` using CSS Syntax Level 3 tokenization."""
+    style = node.get('style', '')
+    if not style:
+        return False
+    normal = None
+    important_val = None
+    for tokens in _iter_css_inline_declarations(style):
+        if len(tokens) < 3 or tokens[0] != ('ident', 'display') or tokens[1][0] != 'colon':
+            continue
+        value_tokens = tokens[2:]
+        important = (len(value_tokens) >= 2 and value_tokens[-2][0] == 'bang'
+                     and value_tokens[-1] == ('ident', 'important'))
+        if important:
+            value_tokens = value_tokens[:-2]
+        if not value_tokens:
+            continue
+        keywords = tuple(val for _, val in value_tokens)
+        if not _is_valid_css_display_value(keywords):
+            continue
+        if important:
+            important_val = keywords[0]
+        else:
+            normal = keywords[0]
+    winner = important_val if important_val is not None else normal
+    return winner == 'none'
+
+
+def _iter_visible_navigation_elements(node):
+    """Yield elements in document order, skipping inline ``display: none`` subtrees."""
+    if _is_navigation_display_none(node):
+        return
+    yield node
+    for child in node:
+        yield from _iter_visible_navigation_elements(child)
+
+
+def _get_visible_navigation_text(node):
+    """Return text under ``node``, skipping inline ``display: none`` subtrees."""
+    if _is_navigation_display_none(node):
+        return ''
+    parts = [node.text or '']
+    for child in node:
+        parts.append(_get_visible_navigation_text(child))
+        if child.tail:
+            parts.append(child.tail)
+    return ''.join(parts)
+
+
+def _get_navigation_headings_and_labels(text):
+    """Return visible headings and label/target pairs in document order."""
+    visible = cut_xml_subtrees(text, skip_tags=_NAVIGATION_SKIP_TAGS, omit_xhtml_head=True).visible
     # The caller bounds the member. Parse Unicode so Expat need not stream GBK.
     root = ET.fromstring(visible)  # nosec B314
     nav = get_toc_navigation(root)
     if nav is not None:
-        return [(''.join(link.itertext()), link.get('href'), True)
-                for link in nav.findall('.//{*}a') if link.get('href')]
-    return [(*get_ncx_point_target(point), False) for point in root.findall('.//{*}navPoint')]
+        headings = [_get_visible_navigation_text(node) for node in _iter_visible_navigation_elements(root)
+                    if node.tag.rsplit('}', 1)[-1] in ('h1', 'h2', 'h3', 'h4', 'h5', 'h6')]
+        labels = [(''.join(link.itertext()), link.get('href'), True)
+                  for link in nav.findall('.//{*}a') if link.get('href')]
+        return headings, labels
+    headings = [''.join(node.itertext()) for tag in ('docTitle', 'docAuthor')
+                for node in root.findall(f'.//{{*}}{tag}')]
+    labels = [(*get_ncx_point_target(point), False) for point in root.findall('.//{*}navPoint')]
+    return headings, labels
 
 
-def _get_short_navigation_reading(raw, resource, evidence, *, exporting):
-    """Resolve #2957 without changing the chapter or long-document policy."""
-    name = _get_epub_legacy_encoding(raw)
-    if name not in ('gbk', 'gb18030') or raw.isascii():
-        return raw, []
+def _get_japanese_common_profile(text):
+    """Return ``(common_share, common_count)`` over non-ASCII Japanese characters."""
+    common = total = 0
+    for char in text:
+        if char.isascii() or '\u3000' <= char <= '\u303f':
+            continue
+        total += 1
+        if '\u3040' <= char <= '\u30ff':
+            common += 1
+        elif '\u4e00' <= char <= '\u9fff':
+            encoded = char.encode('cp932', 'ignore')
+            if len(encoded) == 2 and 0x889F <= ((encoded[0] << 8) | encoded[1]) <= 0x9872:
+                common += 1
+    return (common / total if total else 0.0), common
+
+
+def _is_short_cp1251_cyrillic_tie(utf8, declared):
+    """Preserve short cp1251 Cyrillic ties (С…, Её) without hiding Latin UTF-8 (À la porte)."""
+    if re.search(r'[^\x00-\x7f]{2}', utf8):
+        return False
+    def parse_visible(text):
+        # The caller bounds the navigation member before parsing its visible XML.
+        return ET.fromstring(cut_xml_subtrees(text, skip_tags=_NAVIGATION_SKIP_TAGS).visible)  # nosec B314
+
     try:
-        utf8 = raw.decode('utf-8')
-        declared = raw.decode(name)
-        _check_retained_epub_xml_declaration(raw)
-        if _get_contradicted_declaration_refusal(raw, resource) is not None:
-            return raw, []
-        pairs = [(u, g) for u, g in zip(_get_navigation_labels(utf8),
-                                        _get_navigation_labels(declared), strict=True)
-                 if u[0] != g[0]]
+        u_root = parse_visible(utf8)
+        d_root = parse_visible(declared)
     except (ValueError, ET.ParseError, expat.ExpatError):
-        return raw, []  # Leave invalid markup and single readings to the existing readers.
-    if not pairs:
+        return False
+    tags = frozenset({'a', 'text', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'title', 'navInfo'})
+
+    def non_ascii_blocks(root):
+        blocks = []
+        for node in root.iter():
+            if node.tag.rsplit('}', 1)[-1] not in tags:
+                continue
+            if any(child is not node and child.tag.rsplit('}', 1)[-1] in tags for child in node.iter()):
+                continue
+            block = ''.join(node.itertext())
+            if not block.isascii():
+                blocks.append(block)
+        return blocks
+
+    u_blocks = non_ascii_blocks(u_root)
+    d_blocks = non_ascii_blocks(d_root)
+    if not u_blocks or len(u_blocks) != len(d_blocks):
+        return False
+    total_non_ascii = sum(1 for c in ''.join(d_root.itertext()) if not c.isascii())
+    if sum(1 for block in d_blocks for c in block if not c.isascii()) != total_non_ascii:
+        return False
+    if all(re.fullmatch(r'[\x00-\x7f]*[\u0400-\u04ff][\x00-\x7f]*', u) for u in u_blocks):
+        return len(set(_UTF8_SEQUENCE_RE.findall(utf8))) == 1
+    return all(
+        re.fullmatch(r'[\x00-\x7f]*[^\x00-\x7f][\x00-\x7f]*', u)
+        and not re.search(r'[\u0400-\u04ff]', u)
+        # A separated prefix such as "Part 1: " is shared by both
+        # readings. Adjacent Latin letters or a continuation like
+        # " la porte" give the UTF-8 reading independent support.
+        and re.fullmatch(r'[\x00-\x7f]*(?<![A-Za-z])[\u0400-\u04ff]{2}[\x00-\x7f]*', d)
+        and not re.search(r'[^\x00-\x7f].*[A-Za-z]', d, re.DOTALL)
+        for u, d in zip(u_blocks, d_blocks, strict=True)
+    )
+
+
+def _get_navigation_reading(raw, resource, evidence, *, exporting, retained_only=False):
+    """Choose one reading for narration, generated links and retained copies."""
+    name = _get_epub_legacy_encoding(raw)
+    bom = get_epub_xml_parser_encoding(raw)
+    if bom:
+        # Expat already honours the BOM at import. Normalize only the copy
+        # used to generate links, never an unchanged retained NCX.
+        if not exporting or retained_only or not get_epub_declared_encoding(raw)[0]:
+            return raw, []
+    elif not name:
+        # Recover a genuinely unknown EncName, never known Python transforms,
+        # mismatched UTF-16/32 or a declaration superseded by a BOM.
+        label = get_epub_declared_encoding(raw)[0]
+        if not label or not raw.startswith(b'<?xml'):
+            return raw, []
+        try:
+            codec = codecs.lookup(label)
+        except LookupError:
+            pass
+        except ValueError:
+            return raw, []
+        else:
+            # An ASCII XML prefix rules out both byte orders of UTF-16.
+            if codec.name.startswith('utf-16'):
+                if exporting:
+                    raise EpubMarkupRefusal(
+                        f'EPUB resource declares {label} but lacks UTF-16 markup bytes. '
+                        f'Correct the XML encoding declaration: {resource!r}')
+                return None, []
+            return raw, []
+    try:
+        _check_retained_epub_xml_declaration(raw)
+    except ValueError:
         return raw, []
-    labels = ''.join(u[0] for u, _ in pairs)
-    choice = evidence.get_heading_choice(resource, pairs) if evidence else None
-    if choice is None:
-        choice = get_chinese_navigation_encoding(labels, ''.join(g[0] for _, g in pairs))
-    if choice == 'tie':
-        choice = evidence.package_choice if evidence else None
+    refusal = _get_contradicted_declaration_refusal(raw, resource)
+    if name in _LATIN_EPUB_CODECS:
+        recovered = get_epub_utf8_recovery(raw, navigation_refusal=refusal if exporting else None)
+        if recovered is not None:
+            return recovered, []
+    multibyte = name and _get_utf8_contradiction_threshold(name) == _UTF8_CONTRADICTION_MIN_SEQUENCES
+    declared = None
+    if multibyte:
+        try:
+            # Use the guarded cp932 codec selected by the shared decoder.
+            declared = raw.decode(_decode_head_encoding(raw)[0])
+        except UnicodeDecodeError:
+            if retained_only:
+                return raw, []
+    try:
+        utf8 = raw.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        if exporting and refusal is not None:
+            raise refusal from None
+        if declared is None:
+            return raw, []
+        utf8 = None
+
+    # Check distinct visible Japanese label evidence consistently across
+    # the document cutoff so repeating a small set of ambiguous labels
+    # cannot silently replace valid declared titles.
+    if declared is not None and (utf8 is None or refusal is None or name in ('shift_jis', 'cp932')):
+        if utf8 is not None and name in ('gbk', 'gb18030', 'shift_jis', 'cp932'):
+            short = _get_short_navigation_reading(
+                raw, resource, evidence, utf8, declared, name, exporting=exporting,
+                above_threshold=refusal is not None)
+            if short is not None:
+                return short
+        elif utf8 is None or refusal is None:
+            # Expat cannot stream a multibyte NCX. Only its parser copy changes.
+            if exporting:
+                return raw, []
+            return encode_epub_markup_as_utf8(declared, preserve_declaration_limit=True), []
+    if name and not multibyte:
+        if refusal is None or retained_only:
+            return raw, []
+        # A single sequence may be a Cyrillic capital and punctuation (С…)
+        # or pure two-letter Cyrillic labels (Её, even repeated). Keep
+        # Я… vs U+07C5 and mixed Cyrillic+Latin labels like À la porte refused.
+        if name == 'cp1251':
+            try:
+                declared = raw.decode(name)
+            except UnicodeDecodeError:
+                pass  # Only UTF-8 decodes, for example И (D0 98).
+            else:
+                if _is_short_cp1251_cyrillic_tie(utf8, declared):
+                    warnings = [{'resource': resource, 'reason': 'ambiguous_navigation_encoding'}]
+                    if exporting:
+                        return raw, warnings
+                    return encode_epub_markup_as_utf8(declared, preserve_declaration_limit=True), warnings
+        # A single cross-script pair can still be a coincidence. Require
+        # independent Latin letters across distinct visible heading/label words
+        # before accepting a Latin UTF-8 title.
+        latin = False
+        if name == 'cp1251' and _is_epub_utf8_reading_plausible(utf8, 'cp1252'):
+            try:
+                headings, links = _get_navigation_headings_and_labels(utf8)
+                texts = headings + [link[0] for link in links]
+            except (ValueError, ET.ParseError, expat.ExpatError):
+                texts = []
+            words = {word.casefold() for text in texts for word in re.findall(r'[^\W\d_]+', text)
+                     if any(not c.isascii() and c.isalpha() for c in word)}
+            latin = sum(1 for word in words for c in word if not c.isascii() and c.isalpha()) >= 2
+        if not latin and not _is_epub_utf8_reading_plausible(utf8, name):
+            if exporting:
+                raise refusal
+            return raw, []
+    warnings = [] if exporting or raw.isascii() else [{'resource': resource, 'reason': 'recovered_utf8'}]
+    return encode_epub_markup_as_utf8(utf8, preserve_declaration_limit=True), warnings
+
+
+def _get_short_navigation_reading(raw, resource, evidence, utf8, declared, name, *, exporting,
+                                  above_threshold=False):
+    """Resolve short navigation labels when both readings are strict."""
+    try:
+        headings, links = _get_navigation_headings_and_labels(utf8)
+        declared_headings, declared_links = _get_navigation_headings_and_labels(declared)
+        pairs = [(u, g) for u, g in zip(links, declared_links, strict=True) if u[0] != g[0]]
+        differing_headings = [u for u, g in zip(headings, declared_headings, strict=True) if u != g]
+    except (ValueError, ET.ParseError, expat.ExpatError):
+        return None if above_threshold else (raw, [])
+    if not pairs:
+        if above_threshold:
+            return None
+        if exporting:
+            return raw, []
+        return encode_epub_markup_as_utf8(declared, preserve_declaration_limit=True), []
+    if name in ('shift_jis', 'cp932'):
+        # Different targets or chapter numbers do not make the same
+        # byte collision independent evidence for UTF-8.
+        readings = {(''.join(_UTF8_SEQUENCE_RE.findall(u[0])), ''.join(_UTF8_SEQUENCE_RE.findall(g[0])))
+                    for u, g in pairs}
+        # Refuse clear UTF-8 Japanese labels (common kana or JIS Level 1
+        # kanji outscoring the declared reading) unless at least eight
+        # distinct non-ASCII characters justify recovery. Preserve
+        # ambiguous dual-decoding ties such as Shift_JIS 讀･ vs UTF-8 椥
+        # with a warning across all TOC lengths.
+        u_text = ''.join(u for u, _ in readings)
+        u_share, u_common = _get_japanese_common_profile(u_text)
+        d_share, _ = _get_japanese_common_profile(''.join(g for _, g in readings))
+        if u_common >= 2 and u_share >= 0.5 and u_share - d_share >= 0.25:
+            # Only a heading that differs between readings can corroborate
+            # the labels. Repeated characters and chapter numbers add nothing.
+            distinct = set(u_text)
+            for heading in differing_headings:
+                distinct.update(re.findall(r'[\u3040-\u30ff\u4e00-\u9fff]', heading))
+            if len(distinct) >= _UTF8_CONTRADICTION_MIN_SEQUENCES:
+                return None
+            if exporting:
+                raise _get_encoding_contradiction(get_epub_declared_encoding(raw)[0], resource, mixed=False)
+            return None, []
+        choice = None
+    else:
+        choice = evidence.get_heading_choice(resource, pairs) if evidence else None
+        if choice is None:
+            labels = ''.join(u[0] for u, _ in pairs)
+            choice = get_chinese_navigation_encoding(labels, ''.join(g[0] for _, g in pairs))
+        if choice == 'tie':
+            choice = evidence.package_choice if evidence else None
     warnings = []
     if choice in (None, 'declared_by_tier', 'utf-8_by_tier'):
         warnings.append({'resource': resource, 'reason': 'ambiguous_navigation_encoding'})
@@ -2539,16 +3497,23 @@ def _get_short_navigation_reading(raw, resource, evidence, *, exporting):
 
 def get_epub_navigation_import_bytes(raw, resource, *, evidence=None):
     """Keep links around mixed titles, but never narrate a mixed label."""
-    reading, warnings = _get_short_navigation_reading(raw, resource, evidence, exporting=False)
-    if warnings or reading != raw:
-        return reading, warnings
+    ambiguous = []
     labels = get_epub_mixed_navigation_labels(
-        raw, resource, include_titles=True, include_ambiguous=True)
+        raw, resource, include_titles=True, include_ambiguous=True,
+        on_ambiguous=ambiguous.append)
     warnings = [warning for *_, warning in labels if warning is not None]
     if any(warning['reason'] == 'mixed_navigation_label' for warning in warnings):
         return None, warnings
     titles = [row for row in labels if row[3] is None or row[3]['label_position'] is None]
-    return _replace_navigation_text(raw, titles, None), warnings
+    # As on export, decide the encoding after replacing damaged headings.
+    # The removed title may have held the last non-UTF-8 byte.
+    repaired = _replace_navigation_text(raw, titles, None)
+    reading, notices = _get_navigation_reading(repaired, resource, evidence, exporting=False)
+    if notices:
+        warnings = [w for w in warnings if w['reason'] != 'ambiguous_mixed_encoding']
+    elif reading is not None and ambiguous:
+        notices = ambiguous
+    return reading, warnings + notices
 
 
 def _replace_navigation_text(raw, labels, replacement_title):
@@ -2578,44 +3543,22 @@ def get_epub_navigation_export_bytes(raw, resource=None, *, replacement_title=No
                                      retained_only=False, evidence=None, on_warning=None):
     """Prepare navigation text for the retained book and any generated nav.
 
-    Resolve short Chinese labels with the same evidence used for narration.
-    Replace a mixed majority with a safe title, never a guessed decoding.
+    Use the same navigation readings as narration. Replace mixed titles
+    with a safe placeholder and refuse damaged prose or structural values.
     """
-    raw, warnings = _get_short_navigation_reading(raw, resource, evidence, exporting=True)
+    # A repaired link does not establish the encoding of the rest of the file.
+    ambiguous = []
+    labels = get_epub_mixed_navigation_labels(
+        raw, resource, include_titles=True, exporting=True, on_ambiguous=ambiguous.append)
+    raw = _replace_navigation_text(raw, labels, replacement_title)
+    raw, warnings = _get_navigation_reading(
+        raw, resource, evidence, exporting=True, retained_only=retained_only)
+    if not warnings and ambiguous:
+        warnings = ambiguous
     if on_warning:
         for warning in warnings:
             on_warning(warning)
-    labels = get_epub_mixed_navigation_labels(raw, resource, include_titles=True, exporting=True)
-    raw = _replace_navigation_text(raw, labels, replacement_title)
-    # A repaired link does not establish the encoding of the rest of the file.
-    refusal = _get_contradicted_declaration_refusal(raw, resource)
-    recovered = get_epub_utf8_recovery(raw, navigation_refusal=refusal)
-    if recovered is not None:
-        return recovered
-    if retained_only:
-        if refusal is not None and _INVALID_UTF8_BYTE_RE.search(raw.decode('utf-8', 'surrogateescape')):
-            raise refusal
-        return raw
-    if get_epub_xml_parser_encoding(raw):
-        if get_epub_declared_encoding(raw)[0] is None:
-            return raw
-    elif refusal is None:
-        encoding = _get_epub_legacy_encoding(raw)
-        if not encoding:
-            return raw
-        if get_epub_markup_refusal(raw, resource, package=True) is None:
-            return raw
-    try:
-        _check_retained_epub_xml_declaration(raw)
-    except ValueError:
-        return raw
-    try:
-        text = raw.decode('utf-8-sig')
-    except UnicodeDecodeError:
-        if refusal is not None:
-            raise refusal from None
-        return raw
-    return encode_epub_markup_as_utf8(text, preserve_declaration_limit=True)
+    return raw
 
 
 def _decode_epub_markup_checked(raw, resource=None, *, partial=False,
@@ -2871,10 +3814,19 @@ class XmlSubtreeCut(NamedTuple):
 
 
 _NONSPOKEN_TAGS = frozenset({'script', 'style'})
+_HTML_CDATA_KEPT = HTML_FOREIGN_ROOTS | HTML_SKIPPED_TAGS | HTML_RCDATA_TAGS
+_FOREIGN_NAMESPACES = (_SVG_NS, 'http://www.w3.org/1998/Math/MathML')
+# Read-aloud has a rule of its own for each of these names.
+_HTML_RULED_NAMES = (HTML_FOREIGN_ROOTS | HTML_SKIPPED_TAGS
+                     | {_RUBY_TAG, _RUBY_READING_TAG, _RUBY_FALLBACK_TAG})
+# What an XML parser reads differently from a text/html one: a CDATA section,
+# and such a name with a prefix. No two matches overlap.
+HTML_PROJECTION_RE = re.compile(
+    r'<!\[CDATA\[|<[^\s<>/:!?="\']+:(?:%s)[\s/>]' % '|'.join(sorted(_HTML_RULED_NAMES)), re.I)
 
 
 def cut_xml_subtrees(content, *, skip_tags=(), omit_hidden=True,
-                     omit_processing_instructions=False, empty_cdata=False,
+                     omit_processing_instructions=False, empty_cdata=False, plain_prefixes=False,
                      literal_entities=False, project_foreign=False,
                      doctype_hazard=None, on_element=None, omit_xhtml_head=False,
                      keep_subtree_at=None, relocate_element=None):
@@ -2886,8 +3838,8 @@ def cut_xml_subtrees(content, *, skip_tags=(), omit_hidden=True,
     self-closing start-tag detection and the subtree cut; each caller keeps
     only its own extra work::
 
-    * ``project_foreign`` - alignment needs neutral foreign names even
-      on its ordinary hidden-only walk. Keep its original prolog and head.
+    * ``project_foreign`` - prepare for EbookLib alignment. Keep leading body
+      text and neutralize foreign names even on the hidden-only walk.
     * ``skip_tags`` - extraction applies :func:`is_xhtml_skipped_tag`.
       It reads CDATA as literal text.
     * ``literal_entities`` - keep internal entity references literal in
@@ -2895,8 +3847,13 @@ def cut_xml_subtrees(content, *, skip_tags=(), omit_hidden=True,
     * ``omit_hidden`` - omit subtrees whose element matches
       :func:`is_hidden_xml_element`.
     * ``omit_processing_instructions`` - extraction drops non-spoken PIs.
-    * ``empty_cdata`` - empty actual CDATA sections when projecting retained
-      XHTML into the character coordinates used by the HTML text extractor.
+    * ``empty_cdata`` - read CDATA as text/html does (#3299). It is text in a
+      graphic or formula, and raw text in :data:`_HTML_CDATA_KEPT`'s other
+      elements. Anywhere else it is a comment, so omit it.
+    * ``plain_prefixes`` - text/html has no namespaces, so ``h:title`` is an
+      unknown element there, and its text is prose. Rename it when its local
+      name is one of :data:`_HTML_RULED_NAMES`. An SVG or MathML prefix stays:
+      the published chapter is XML and shows that graphic.
     * ``doctype_hazard(name, system_id, public_id, has_internal_subset)`` -
       when it returns True, extraction discards the whole non-spoken prolog
       at the root element, because Expat does not report the DOCTYPE's
@@ -2984,6 +3941,8 @@ def cut_xml_subtrees(content, *, skip_tags=(), omit_hidden=True,
     ruby = None
     ruby_offset = 0
     body_depth = 0
+    html_cdata_depth = 0
+    body_lead = None
     non_spoken = set()
     seen_root = False
     xhtml_root = False
@@ -3057,7 +4016,7 @@ def cut_xml_subtrees(content, *, skip_tags=(), omit_hidden=True,
         if skip_set and not ignored_depth:
             candidate.extend(view[cursor:parser.CurrentByteIndex])
             cursor = parser.CurrentByteIndex + len(b'<![CDATA[')
-        elif not ignored_depth:
+        elif not ignored_depth and not html_cdata_depth:
             # Keep the delimiters: joining the surrounding character data
             # could manufacture a forbidden literal "]]>" in valid XML.
             candidate.extend(view[cursor:parser.CurrentByteIndex + len(b'<![CDATA[')])
@@ -3070,18 +4029,18 @@ def cut_xml_subtrees(content, *, skip_tags=(), omit_hidden=True,
             candidate.extend(escape(data[cursor:end].decode('utf-8'), quote=False).encode('utf-8'))
             cursor = end + len(b']]>')
             omitted = True
-        elif not ignored_depth:
+        elif not ignored_depth and not html_cdata_depth:
             cursor = parser.CurrentByteIndex
             parser.CharacterDataHandler = character_data
             omitted = True
 
     def start_element(name, attrs):
         nonlocal cursor, ignored_depth, ignored_self_closing, in_hidden
-        nonlocal head_depth, head_title_depth, body_depth
+        nonlocal head_depth, head_title_depth, body_depth, html_cdata_depth
         nonlocal omitted, saw_hidden, seen_root, xhtml_root, pending_ignored
         nonlocal saw_visible_element, ignored_head, head_invisible_depth
         nonlocal saw_body, head_body_start, keep_depth, head_hidden
-        nonlocal keep_self_closing, ruby, ruby_offset
+        nonlocal keep_self_closing, ruby, ruby_offset, body_lead
         start = parser.CurrentByteIndex
         if start < 0:
             raise ValueError('invalid XML: element position unavailable')
@@ -3108,11 +4067,15 @@ def cut_xml_subtrees(content, *, skip_tags=(), omit_hidden=True,
                 candidate.clear()
                 cursor = start
                 omitted = True
+        # XML names are case-sensitive. Fold only the names that every reader
+        # skips in any case, never a head, a ruby or a block (#3298).
         local = exact_local.lower()
-        if local == 'head':
+        if exact_local == 'head':
             head_depth += 1
         elif local == 'title' and head_depth:
             head_title_depth += 1
+        if empty_cdata and name.lower() in _HTML_CDATA_KEPT:
+            html_cdata_depth += 1
         if exact_local == 'body':
             body_depth += 1
         skipped_name = is_xhtml_skipped_tag(
@@ -3171,8 +4134,8 @@ def cut_xml_subtrees(content, *, skip_tags=(), omit_hidden=True,
         if not (is_skip or is_hidden or is_head):
             if (skip_set or project_foreign) and xhtml_root and body_depth:
                 if ruby is not None:
-                    ruby.start_tag(local)
-                elif local == _RUBY_TAG:
+                    ruby.start_tag(exact_local)
+                elif exact_local == _RUBY_TAG:
                     ruby = _get_ruby_collector()
                     # Remember the projected offset before any prefix
                     # rewrite or hidden cut changes the length of the tag.
@@ -3184,14 +4147,21 @@ def cut_xml_subtrees(content, *, skip_tags=(), omit_hidden=True,
             # HTMLParser has no namespace stack. Give XHTML blocks their
             # local names so adjacent prefixed paragraphs stay separate.
             replacement = None
-            if (prefix and namespace == _XHTML_NS
-                    and (skip_set or (project_foreign and local not in HTML_SKIPPED_TAGS))):
+            if ((skip_set or project_foreign) and xhtml_root and exact_local != local
+                    and not skipped_name and not is_xhtml_break(name, namespace)):
+                # HTMLParser would fold <RUBY> into a ruby element.
+                replacement = b'aa2-foreign'
+            elif prefix and namespace == _XHTML_NS and (skip_set or project_foreign):
                 replacement = exact_local.encode('utf-8')
             elif ((skip_set or project_foreign) and xhtml_root
                   and local in HTML_SKIPPED_TAGS and not skipped_name):
                 # A bare foreign script/style would switch HTMLParser to raw
                 # text. Keep the attributes and give both tokenizers a neutral name.
                 replacement = b'aa2-foreign'
+            elif (plain_prefixes and prefix and local in _HTML_RULED_NAMES
+                    and namespace and namespace not in _FOREIGN_NAMESPACES):
+                # The HTML standard's way to write a colon in an XML name.
+                replacement = name.replace(':', 'U00003A').encode('utf-8')
             if replacement is not None:
                 if not _xml_start_tag_end(data, start)[1]:
                     renamed_ends[len(ns_stack)] = replacement
@@ -3199,6 +4169,13 @@ def cut_xml_subtrees(content, *, skip_tags=(), omit_hidden=True,
                 candidate.extend(replacement)
                 cursor = start + 1 + len(name.encode('utf-8'))
                 omitted = True
+            body_lead = None
+            if project_foreign and exact_local == 'body' and namespace in ('', _XHTML_NS):
+                end, empty = _xml_start_tag_end(data, start)
+                if not empty:
+                    candidate.extend(view[cursor:end])
+                    cursor = end
+                    body_lead = len(candidate)
             saw_visible_element = True
             if exact_local == 'body':
                 saw_body = True
@@ -3220,12 +4197,12 @@ def cut_xml_subtrees(content, *, skip_tags=(), omit_hidden=True,
 
     def end_element(name):
         nonlocal cursor, ignored_depth, ignored_self_closing, in_hidden
-        nonlocal head_depth, head_title_depth, body_depth
+        nonlocal head_depth, head_title_depth, body_depth, html_cdata_depth
         nonlocal pending_ignored, ignored_head, head_invisible_depth, keep_depth
-        nonlocal kept_output, ruby, omitted
-        local = name.rpartition(':')[2].lower()
+        nonlocal kept_output, ruby, omitted, body_lead
+        exact_local = name.rpartition(':')[2]
         if ruby is not None and not ignored_depth:
-            if ruby.end_tag(local):
+            if ruby.end_tag(exact_local):
                 space, _ = labels.consume_ruby(ruby)
                 if space:
                     candidate[ruby_offset:ruby_offset] = b' '
@@ -3240,13 +4217,16 @@ def cut_xml_subtrees(content, *, skip_tags=(), omit_hidden=True,
             cursor = end + 2 + len(name.encode('utf-8'))
         if len(ns_stack) in non_spoken:
             non_spoken.remove(len(ns_stack))
-        if name.rpartition(':')[2] == 'body':
+        if empty_cdata and name.lower() in _HTML_CDATA_KEPT:
+            html_cdata_depth -= 1
+        if exact_local == 'body':
             body_depth -= 1
+            body_lead = None
         if len(ns_stack) > 1:
             ns_stack.pop()
-        if local == 'title' and head_title_depth:
+        if exact_local.lower() == 'title' and head_title_depth:
             head_title_depth -= 1
-        elif local == 'head' and head_depth:
+        elif exact_local == 'head' and head_depth:
             head_depth -= 1
         if head_invisible_depth:
             head_invisible_depth -= 1
@@ -3297,7 +4277,7 @@ def cut_xml_subtrees(content, *, skip_tags=(), omit_hidden=True,
             relocated.clear()
 
     def character_data(text):
-        nonlocal hidden_text_removed, visible_text_remains, dropped_text_line
+        nonlocal hidden_text_removed, visible_text_remains, dropped_text_line, body_lead
         nonlocal cursor, omitted
         if not ignored_depth and ruby is not None:
             ruby.add(text)
@@ -3309,6 +4289,12 @@ def cut_xml_subtrees(content, *, skip_tags=(), omit_hidden=True,
             omitted = True
         if not text.strip():
             return
+        if body_lead is not None and not ignored_depth:
+            # EbookLib copies body children and tails but discards body.text.
+            # Give leading prose an inline predecessor in the alignment copy.
+            candidate[body_lead:body_lead] = b'<span></span>'
+            body_lead = None
+            omitted = True
         dropped = False
         if ignored_depth:
             if in_hidden and not non_spoken and not head_title_depth:
@@ -3379,9 +4365,10 @@ def cut_xml_subtrees(content, *, skip_tags=(), omit_hidden=True,
 
 
 def get_xhtml_text_cut(content, *, omit_hidden=True, omit_head=True,
-                       keep_subtree_at=None, on_element=None, relocate_element=None):
+                       keep_subtree_at=None, on_element=None, relocate_element=None,
+                       project_foreign=False):
     """Project a whole chapter or its head body for the HTML tokenizers."""
-    return cut_xml_subtrees(content, skip_tags=HTML_SKIPPED_TAGS,
+    return cut_xml_subtrees(content, skip_tags=HTML_SKIPPED_TAGS, project_foreign=project_foreign,
                             omit_processing_instructions=True,
                             doctype_hazard=is_extraction_doctype_hazard,
                             omit_hidden=omit_hidden, omit_xhtml_head=omit_head,
@@ -3434,11 +4421,11 @@ def strip_hidden_xml(content):
         if _needs_xhtml_text_projection(content):
             # Project literal text before ebooklib's HTML tokenizer can
             # discard CDATA or expose part of the internal subset.
-            cut = get_xhtml_text_cut(content)
+            cut = get_xhtml_text_cut(content, project_foreign=True)
             if cut.head_body_start is not None:
                 # Decoration outside the head need not carry any spoken words.
                 if _ensure_head_body_decision(content, cut.visible):
-                    return get_xhtml_text_cut(content, keep_subtree_at=cut.head_body_start)
+                    return get_xhtml_text_cut(content, keep_subtree_at=cut.head_body_start, project_foreign=True)
             return cut
         return cut_xml_subtrees(content, project_foreign=True)
     except (UnicodeEncodeError, UnicodeDecodeError, ValueError, TypeError,
@@ -3463,12 +4450,12 @@ def _extract_bs4_visible_text(soup) -> str:
     while stack:
         node, closing = stack.pop()
         if isinstance(node, NavigableString):
-            if type(node) in string_types and type(node) is not CData:
-                text = str(node)
-            elif ruby is not None and isinstance(node, RubyTextString):
-                text = str(node)
-            else:
+            # The collector decides what a ruby speaks. An rt or rp outside
+            # one is ordinary text, as the other readers read it (#3298).
+            if not (type(node) in string_types and type(node) is not CData
+                    or isinstance(node, (RubyTextString, RubyParenthesisString))):
                 continue
+            text = str(node)
             if ruby is not None:
                 ruby.add(text)
                 continue
@@ -3927,7 +4914,7 @@ def load_epub(path: str | BinaryIO) -> str:
         # application/xhtml+xml AND well-formed XML. The well-formedness answer
         # comes from the same XML walk that finds hidden regions, using the
         # extraction pass's own Expat configuration. Tolerant input still
-        # honors aria-hidden, independently of the XML-only hidden rule.
+        # honors aria-hidden, and text/html has its own hidden rule (#3304).
         hidden_scan = None
         if _normalized_media_type(media_type) == _XHTML_MEDIA_TYPE:
             # Decide hidden regions from the raw XML, never from ebooklib's
@@ -3942,13 +4929,25 @@ def load_epub(path: str | BinaryIO) -> str:
             hidden_scan = strip_hidden_xml(decoded_text)
         hidden_applies = html_hidden_handling_applies(
             media_type, xml_well_formed=hidden_scan is not None)
-        if not hidden_applies and (HtmlFlowParser.needs_aria_projection(decoded_text)
-                                   or '<svg' in decoded_text.lower()):
-            decoded_text = HtmlFlowParser.get_visible_markup(decoded_text)
-        item.content = _utf8_markup(decoded_text)
         item_hidden = False
         hidden_text_removed = False
         visible_text_remains = False
+        if not hidden_applies:
+            # Give the HTML tokenizer's reading of a text/html chapter to
+            # EbookLib. Malformed XHTML keeps its own CDATA and hidden rules.
+            html = _normalized_media_type(media_type) != _XHTML_MEDIA_TYPE
+            folded = decoded_text.lower()
+            projected = (HtmlFlowParser.needs_aria_projection(decoded_text) or '<svg' in folded
+                         or html and '<![CDATA[' in decoded_text)
+            if projected or html and ('hidden' in folded or '<ruby' in folded):
+                chapter = HtmlFlowParser.read_chapter(decoded_text, omit_hidden=html)
+                # A chapter that only mentions the word keeps EbookLib's own
+                # reading. EbookLib's parser would nest the next part of a ruby
+                # in the one before it, and drop it with a reading.
+                if projected or chapter.has_hidden or chapter.ruby_part_ended:
+                    decoded_text = ''.join(chapter.parts)
+                item_hidden = hidden_text_removed = chapter.hidden_text_removed
+        item.content = _utf8_markup(decoded_text)
         if hidden_applies and hidden_scan.omitted:
             item_hidden = hidden_scan.saw_hidden
             hidden_text_removed = hidden_scan.hidden_text_removed
@@ -4008,6 +5007,7 @@ def load_epub(path: str | BinaryIO) -> str:
                 text = ''
         else:
             text = _get_epub_item_text(item)
+            visible_text_remains = bool(text.strip())
         if not (item_hidden and hidden_text_removed
                 and not visible_text_remains):
             # A document is entirely hidden only when hidden omission actually
