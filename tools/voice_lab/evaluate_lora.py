@@ -3,10 +3,15 @@
 
 import argparse
 import contextlib
+import errno
+import gc
 import json
+import math
 import os
 from pathlib import Path
+import re
 import shutil
+import stat
 import sys
 import time
 import uuid
@@ -29,17 +34,195 @@ from lora_evidence import (EVALUATION_EVIDENCE_VERSION, get_evidence_error,
                            get_evaluation_spec_sha256, get_file_sha256, get_tts_model_settings,
                            validate_serving_identity, get_engine_lora_serving_identity)
 from device_utils import normalize_device, resolve_device
+from link_check import is_link_or_junction
 from review_startup import get_path_free_text, get_safe_error, get_safe_file_name
 from tts import TTSEngine
 from utils import atomic_json_write, is_path_inside
+from voicelab_language import (
+    PROBES_BY_LANGUAGE,
+    get_score_comparability,
+    get_voice_speech_plan,
+    normalize_language_code,
+    resolve_adapter_language,
+)
 
 
 EVALUATION_VERSION = EVALUATION_EVIDENCE_VERSION
-PROBES = (
-    ("narration", "The ancient library stood quietly beneath a sky filled with stars."),
-    ("dialogue", "I understand the danger, but we cannot abandon them now."),
-)
+PROBES = PROBES_BY_LANGUAGE["english"]
 EVALUATION_SEED = 20260717
+MAX_JSON_DEPTH = 100
+MAX_JSON_BYTES = 16 * 1024 * 1024
+_JSON_TOKEN_RE = re.compile(r'\\.|["{}\[\]]', re.DOTALL)
+_LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _reject_nonfinite_json_constant(token: str):
+    raise ValueError(f"Non-finite JSON constant is not allowed: {token}")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("Non-finite JSON float is not allowed")
+    return value
+
+
+def _reject_duplicate_json_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("JSON object contains duplicate keys")
+        result[key] = value
+    return result
+
+
+def _json_text_nesting_exceeds(raw_text: str, limit: int = MAX_JSON_DEPTH) -> bool:
+    """Return whether raw JSON text nests containers deeper than limit."""
+    depth = 0
+    in_string = False
+    for match in _JSON_TOKEN_RE.finditer(raw_text):
+        token = match.group(0)
+        if in_string:
+            if token == '"':
+                in_string = False
+        elif token == '"':
+            in_string = True
+        elif token in ("{", "["):
+            depth += 1
+            if depth > limit:
+                return True
+        elif token in ("}", "]"):
+            depth -= 1
+            if depth < 0:
+                return False
+    return False
+
+
+def _json_nesting_exceeds(value, limit: int = MAX_JSON_DEPTH) -> bool:
+    """Return whether container nesting in value exceeds limit."""
+    if not isinstance(value, (dict, list, tuple)):
+        return False
+    if limit < 1:
+        return True
+    stack = [(value, 1)]
+    while stack:
+        current, depth = stack.pop()
+        children = current.values() if isinstance(current, dict) else current
+        for item in children:
+            if isinstance(item, (dict, list, tuple)):
+                next_depth = depth + 1
+                if next_depth > limit:
+                    return True
+                stack.append((item, next_depth))
+    return False
+
+
+def _has_lone_surrogate(value) -> bool:
+    """Return whether any string key or value contains an unpaired UTF-16 surrogate."""
+    if isinstance(value, str):
+        return bool(_LONE_SURROGATE_RE.search(value))
+    if not isinstance(value, (dict, list, tuple)):
+        return False
+    stack = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            for key, item in current.items():
+                if isinstance(key, str) and _LONE_SURROGATE_RE.search(key):
+                    return True
+                if isinstance(item, str):
+                    if _LONE_SURROGATE_RE.search(item):
+                        return True
+                elif isinstance(item, (dict, list, tuple)):
+                    stack.append(item)
+        else:
+            for item in current:
+                if isinstance(item, str):
+                    if _LONE_SURROGATE_RE.search(item):
+                        return True
+                elif isinstance(item, (dict, list, tuple)):
+                    stack.append(item)
+    return False
+
+
+def _read_regular_json_bytes(path: str, max_bytes: int = MAX_JSON_BYTES) -> bytes:
+    """Read bounded bytes from a regular file without following links or blocking on FIFOs."""
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1:
+        raise ValueError("JSON byte limit must be a positive integer")
+    if is_link_or_junction(path):
+        raise OSError(errno.ELOOP, "JSON file must not be a symlink or junction", path)
+    info = os.lstat(path)
+    if stat.S_ISLNK(info.st_mode):
+        raise OSError(errno.ELOOP, "JSON file must not be a symlink", path)
+    if stat.S_ISDIR(info.st_mode):
+        raise OSError(errno.EISDIR, "JSON path is a directory", path)
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(errno.EINVAL, "JSON file must be a regular file", path)
+    if info.st_size > max_bytes:
+        raise ValueError("JSON file exceeds size limit")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    fd = os.open(path, flags)
+    try:
+        handle = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with handle:
+        opened = os.fstat(handle.fileno())
+        if not stat.S_ISREG(opened.st_mode):
+            raise OSError(errno.EINVAL, "JSON file must be a regular file", path)
+        if opened.st_size > max_bytes:
+            raise ValueError("JSON file exceeds size limit")
+        chunks = []
+        remaining = max_bytes + 1
+        while remaining > 0:
+            chunk = handle.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    raw_bytes = b"".join(chunks)
+    if len(raw_bytes) > max_bytes:
+        raise ValueError("JSON file exceeds size limit")
+    return raw_bytes
+
+
+def _load_json_file(
+    path: str,
+    *,
+    expected_type=None,
+    max_depth: int = MAX_JSON_DEPTH,
+    max_bytes: int = MAX_JSON_BYTES,
+):
+    """Load one bounded regular UTF-8 JSON file with depth, finite float, and shape checks."""
+    raw_bytes = _read_regular_json_bytes(path, max_bytes=max_bytes)
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError("JSON file is not valid UTF-8") from error
+    if _json_text_nesting_exceeds(raw_text, max_depth):
+        raise ValueError("JSON nesting depth exceeds limit")
+    try:
+        data = json.loads(
+            raw_text,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_nonfinite_json_constant,
+            parse_float=_parse_finite_json_float,
+        )
+    except RecursionError as error:
+        raise ValueError("JSON nesting depth exceeds limit") from error
+    if _json_nesting_exceeds(data, max_depth):
+        raise ValueError("JSON nesting depth exceeds limit")
+    if _has_lone_surrogate(data):
+        raise ValueError("JSON string contains a lone surrogate")
+    if expected_type is not None and not isinstance(data, expected_type):
+        raise ValueError(f"Expected JSON {expected_type.__name__}, got {type(data).__name__}")
+    return data
 
 
 def apply_evaluation_seed(seed: int) -> None:
@@ -166,22 +349,74 @@ def get_speaker_similarity(model, reference_path: str, probe_path: str,
         return float(torch.nn.functional.cosine_similarity(reference, probe, dim=0).cpu())
 
 
+def get_adapter_evaluation_plan(entry: dict, adapter_dir: str, config: dict) -> dict:
+    """Return the sentences, engine settings and language one voice is tested with."""
+    voice = resolve_adapter_language(adapter_dir, entry)
+    return {**get_voice_speech_plan(config, voice), "language": voice.dataset_language or "unknown"}
+
+
+def build_not_tested_evaluation(adapter_dir: str, language: str, reason: str,
+                                synthesis_settings: dict) -> dict:
+    """Record a clean not_tested evaluation when no probes exist for a language."""
+    with ensure_adapter_generation_snapshot(adapter_dir, validate=True) as (snapshot, generation):
+        reference_path = os.path.join(snapshot, "ref_sample.wav")
+        return {
+            "version": EVALUATION_VERSION,
+            "evidence": {
+                "checkpoint_sha256": get_checkpoint_sha256(snapshot),
+                "reference_audio_sha256": get_file_sha256(reference_path),
+                "adapter_generation_sha256": generation,
+                "evaluator": "evaluate_lora.py",
+            },
+            "status": "not_tested",
+            "reason": reason,
+            "language": language,
+            "warning_only": True,
+            "warnings": [],
+            "thresholds": THRESHOLDS,
+            "synthesis_settings": synthesis_settings,
+            "score_comparability": get_score_comparability(language, tested=False),
+            "evaluated_at": time.time(),
+            "probes": [],
+        }
+
+
 def is_complete_evaluation(result: dict, adapter_dir: str, synthesis_settings=None,
-                           expected_serving_identity=None) -> bool:
-    if not isinstance(result, dict):
+                           expected_serving_identity=None, *,
+                           probes=PROBES, expected_language: str | None = None) -> bool:
+    if not isinstance(result, dict) or _json_nesting_exceeds(result):
         return False
-    probes = result.get("probes")
-    if not isinstance(probes, list):
+    if type(result.get("version")) is not int or result.get("version") != EVALUATION_VERSION:
         return False
-    for probe in probes:
+    if probes is None:
+        if result.get("status") != "not_tested":
+            return False
+        evidence = result.get("evidence")
+        if not isinstance(evidence, dict):
+            return False
+        try:
+            current_gen = get_adapter_generation_sha256(adapter_dir)
+        except OSError:
+            return False
+        return (
+            result.get("version") == EVALUATION_VERSION
+            and evidence.get("adapter_generation_sha256") == current_gen
+            and (expected_language is None or result.get("language") == expected_language)
+        )
+    result_probes = result.get("probes")
+    if not isinstance(result_probes, list):
+        return False
+    for probe in result_probes:
         if not isinstance(probe, dict):
             return False
         if "metrics" in probe:
             if not isinstance(probe["metrics"], dict):
                 return False
+            if any(isinstance(value, (bool, np.bool_)) for value in probe["metrics"].values()):
+                return False
             try:
                 validate_finite_audio_values(list(probe["metrics"].values()), "cached evaluation metrics")
-            except ValueError:
+            except (ValueError, OverflowError):
                 return False
     if "candidate_recommendation" in result:
         recommendation = result["candidate_recommendation"]
@@ -199,22 +434,26 @@ def is_complete_evaluation(result: dict, adapter_dir: str, synthesis_settings=No
                 return False
             if recommended != "production":
                 candidate_dir = get_evaluation_directory(os.path.join(adapter_dir, "candidates"), recommended)
-                with open(os.path.join(candidate_dir, "evaluation.json"), encoding="utf-8") as handle:
-                    candidate_result = json.load(handle)
-                if not is_complete_evaluation(candidate_result, candidate_dir, settings, expected_serving_identity):
+                candidate_result = _load_json_file(
+                    os.path.join(candidate_dir, "evaluation.json"),
+                    expected_type=dict,
+                )
+                if not is_complete_evaluation(
+                        candidate_result, candidate_dir, settings, expected_serving_identity,
+                        probes=probes, expected_language=expected_language):
                     return False
         return (
             get_evidence_error(
                 result, adapter_dir,
-                get_evaluation_spec_sha256(PROBES, EVALUATION_SEED, THRESHOLDS, settings,
+                get_evaluation_spec_sha256(probes, EVALUATION_SEED, THRESHOLDS, settings,
                                            serving_identity=expected_serving_identity),
                 expected_synthesis_settings=settings,
                 expected_serving_identity=expected_serving_identity,
                 require_current_serving=True) is None
             and [item.get("id") for item in result.get("probes", [])]
-            == [probe_id for probe_id, _text in PROBES]
+            == [probe_id for probe_id, _text in probes]
         )
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return False
 
 
@@ -239,12 +478,27 @@ class HistoricalEvaluationPreserved(ValueError):
 
 def remove_unpublished_probe_audio(result, adapter_dir):
     try:
-        with open(os.path.join(adapter_dir, "evaluation.json"), encoding="utf-8") as handle:
-            published = json.load(handle)
-        retained = {probe["audio_file"] for probe in published["probes"]}
+        published = _load_json_file(
+            os.path.join(adapter_dir, "evaluation.json"),
+            expected_type=dict,
+        )
+        probes = published.get("probes")
+        if not isinstance(probes, list):
+            retained = set()
+        else:
+            retained = set()
+            for probe in probes:
+                if not isinstance(probe, dict):
+                    retained = set()
+                    break
+                audio_file = probe.get("audio_file")
+                if not isinstance(audio_file, str):
+                    retained = set()
+                    break
+                retained.add(audio_file)
     except FileNotFoundError:
         retained = set()
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, RecursionError):
         retained = set()
     for probe in result["probes"]:
         if probe["audio_file"] not in retained:
@@ -254,7 +508,8 @@ def remove_unpublished_probe_audio(result, adapter_dir):
 def evaluate_adapter(entry: dict, models_dir: str, engine: TTSEngine,
                      embedding_model, device: str, adapter_dir_override: str | None = None,
                      *, synthesis_settings=None, expected_generation=None,
-                     allow_historical_replacement=False) -> dict:
+                     allow_historical_replacement=False, probes=None,
+                     evaluation_language: str | None = None) -> dict:
     adapter_id = entry["id"]
     production_dir = get_evaluation_directory(models_dir, adapter_id)
     adapter_dir = os.path.realpath(adapter_dir_override) if adapter_dir_override else production_dir
@@ -268,6 +523,12 @@ def evaluate_adapter(entry: dict, models_dir: str, engine: TTSEngine,
             raise ValueError("Evaluation requires declared synthesis settings")
         synthesis_settings = settings_reader()
     settings = get_tts_model_settings({"tts": synthesis_settings})
+    active_probes = PROBES if probes is None else tuple(probes)
+    active_language = (
+        normalize_language_code(evaluation_language)
+        or normalize_language_code(settings.get("language"))
+        or "english"
+    )
     with ensure_adapter_generation_snapshot(adapter_dir, validate=True) as (snapshot, generation), \
             contextlib.ExitStack() as probe_cleanup:
         if expected_generation is not None and generation != expected_generation:
@@ -275,7 +536,7 @@ def evaluate_adapter(entry: dict, models_dir: str, engine: TTSEngine,
         reference_path = os.path.join(snapshot, "ref_sample.wav")
         serving_identity = None
         probe_results = []
-        for probe_index, (probe_id, text) in enumerate(PROBES):
+        for probe_index, (probe_id, text) in enumerate(active_probes):
             if get_adapter_generation_sha256(snapshot) != generation:
                 raise ValueError("Captured evaluation inputs changed during generation")
             if callable(settings_reader) and settings_reader() != settings:
@@ -299,9 +560,16 @@ def evaluate_adapter(entry: dict, models_dir: str, engine: TTSEngine,
             if probe_index == 0:
                 serving_identity = observed_identity
                 if (serving_identity is None and not allow_historical_replacement
-                        and os.path.exists(os.path.join(adapter_dir, "evaluation.json"))):
-                    with open(os.path.join(adapter_dir, "evaluation.json"), encoding="utf-8") as handle:
-                        existing = json.load(handle)
+                        and os.path.lexists(os.path.join(adapter_dir, "evaluation.json"))):
+                    try:
+                        existing = _load_json_file(
+                            os.path.join(adapter_dir, "evaluation.json"),
+                            expected_type=dict,
+                        )
+                    except (ValueError, RecursionError) as error:
+                        raise ValueError(
+                            "Unobserved evaluation cannot replace an existing report without --overwrite"
+                        ) from error
                     if get_evidence_error(existing, adapter_dir) is None:
                         raise HistoricalEvaluationPreserved(
                             "Serving mode unobserved; existing report retained as historical. "
@@ -331,11 +599,13 @@ def evaluate_adapter(entry: dict, models_dir: str, engine: TTSEngine,
                 "reference_audio_sha256": get_file_sha256(reference_path),
                 "adapter_generation_sha256": generation,
                 "evaluation_spec_sha256": get_evaluation_spec_sha256(
-                    PROBES, EVALUATION_SEED, THRESHOLDS, settings,
+                    active_probes, EVALUATION_SEED, THRESHOLDS, settings,
                     serving_identity=serving_identity),
                 "evaluator": "evaluate_lora.py",
             },
             "status": "warning" if warnings else "pass",
+            "language": active_language,
+            "score_comparability": get_score_comparability(active_language, tested=True),
             "warning_only": True,
             "warnings": warnings,
             "thresholds": THRESHOLDS,
@@ -384,8 +654,8 @@ def cleanup_candidates(adapter_dir: str, keep_candidate: str | None,
     candidates_root = get_evaluation_directory(adapter_dir, "candidates")
     paths = [(name, get_evaluation_directory(candidates_root, name))
              for name in sorted(admitted_candidates)]
-    if any(os.path.islink(os.path.join(candidates_root, name)) for name, _path in paths):
-        raise ValueError("evaluation cleanup candidate must not be a symlink")
+    if any(is_link_or_junction(os.path.join(candidates_root, name)) for name, _path in paths):
+        raise ValueError("evaluation cleanup candidate must not be a symlink or junction")
     removed = []
     if not os.path.isdir(candidates_root):
         return removed
@@ -398,10 +668,16 @@ def cleanup_candidates(adapter_dir: str, keep_candidate: str | None,
 
 def get_retained_candidate_records(records: list[dict], recommended: str,
                                    skipped_candidates: list[dict] = ()) -> list[dict]:
-    retained = {item["id"] for item in skipped_candidates}
-    if recommended != "production":
+    retained = {
+        item["id"]
+        for item in (skipped_candidates if isinstance(skipped_candidates, (list, tuple)) else ())
+        if isinstance(item, dict) and isinstance(item.get("id"), str)
+    }
+    if isinstance(recommended, str) and recommended and recommended != "production":
         retained.add(recommended)
-    return [record for record in records if record.get("id") in retained]
+    if not isinstance(records, (list, tuple)):
+        return []
+    return [record for record in records if isinstance(record, dict) and record.get("id") in retained]
 
 
 def main() -> int:
@@ -415,26 +691,51 @@ def main() -> int:
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
 
-    with open(args.manifest, encoding="utf-8") as handle:
-        manifest = json.load(handle)
+    manifest = _load_json_file(args.manifest, expected_type=list)
     for entry in manifest:
+        if not isinstance(entry, dict):
+            raise ValueError("manifest entries must be JSON objects")
         if entry.get("id") != "":
             get_evaluation_directory(args.models_dir, entry.get("id"))
     device = resolve_device(args.device)
     from speechbrain.inference.speaker import EncoderClassifier
+    from speechbrain.utils.fetching import FetchConfig
+    from model_revisions import get_model_revision
     embedding_model = EncoderClassifier.from_hparams(
         source="speechbrain/spkrec-ecapa-voxceleb",
         savedir=os.path.join(args.models_dir, ".evaluation_ecapa"),
+        fetch_config=FetchConfig(revision=get_model_revision("speechbrain/spkrec-ecapa-voxceleb")),
         run_opts={"device": device},
     )
     embedding_model.eval()
     config = load_app_config(args.config)
-    synthesis_settings = get_tts_model_settings(config)
+    default_synthesis_settings = get_tts_model_settings(config)
     engine = TTSEngine(config)
+    current_engine_language = default_synthesis_settings["language"]
+
+    def _ensure_engine_for_language(target_language: str):
+        nonlocal engine, current_engine_language
+        if target_language == current_engine_language and engine is not None:
+            return engine
+        engine = None
+        gc.collect()
+        lang_config = dict(config)
+        lang_config["tts"] = {**dict(config.get("tts") or {}), "language": target_language}
+        engine = TTSEngine(lang_config)
+        current_engine_language = target_language
+        return engine
+
+    def _get_other_engine_language(entry):
+        # Voices in one language follow each other: every change of language loads the model again.
+        if not entry.get("id"):
+            return ""
+        plan = get_adapter_evaluation_plan(entry, get_evaluation_directory(args.models_dir, entry["id"]), config)
+        language = plan["synthesis_settings"]["language"]
+        return "" if language == default_synthesis_settings["language"] else language
 
     failures = 0
     manifest_needs_save = not manifest
-    for entry in manifest:
+    for entry in sorted(manifest, key=_get_other_engine_language):
         adapter_id = entry.get("id", "")
         if not adapter_id:
             continue
@@ -442,35 +743,74 @@ def main() -> int:
         result_path = os.path.join(adapter_dir, "evaluation.json")
         if not os.path.isdir(adapter_dir):
             continue
+        plan = get_adapter_evaluation_plan(entry, adapter_dir, config)
+        adapter_probes = plan["probes"]
+        synthesis_settings = plan["synthesis_settings"]
+        adapter_language = plan["language"]
         existing = {}
         try:
-            with open(result_path, encoding="utf-8") as handle:
-                existing = json.load(handle)
-        except (OSError, json.JSONDecodeError):
+            existing = _load_json_file(result_path, expected_type=dict)
+        except (OSError, ValueError, RecursionError):
             pass
+        expected_identity = get_engine_lora_serving_identity(engine) if adapter_probes is not None else None
         if not args.overwrite and is_complete_evaluation(
                 existing, adapter_dir, synthesis_settings,
-                expected_serving_identity=get_engine_lora_serving_identity(engine)):
+                expected_serving_identity=expected_identity,
+                probes=adapter_probes, expected_language=adapter_language):
             print(f"SKIP {adapter_id} — evaluation complete", flush=True)
             entry["evaluation"] = {key: existing.get(key) for key in
                                    ("version", "status", "warnings", "evaluated_at")}
-            recommendation = existing.get("candidate_recommendation") or {}
-            if recommendation.get("recommended"):
+            if existing.get("language"):
+                entry["evaluation"]["language"] = existing["language"]
+            if existing.get("reason"):
+                entry["evaluation"]["reason"] = existing["reason"]
+            recommendation = existing.get("candidate_recommendation")
+            if (isinstance(recommendation, dict)
+                    and isinstance(recommendation.get("recommended"), str)
+                    and recommendation["recommended"]):
                 entry["evaluation"]["recommended_candidate"] = recommendation["recommended"]
                 entry["evaluation_candidates"] = get_retained_candidate_records(
                     entry.get("evaluation_candidates", []), recommendation["recommended"],
                     recommendation.get("skipped_candidates", []))
             manifest_needs_save = True
             continue
-        print(f"EVALUATE {adapter_id}", flush=True)
+        if adapter_probes is None:
+            reason = f"No evaluation test sentences exist for language '{adapter_language}'; not scored on English."
+            print(f"NOT TESTED {adapter_id} — {reason}", flush=True)
+            try:
+                result = build_not_tested_evaluation(
+                    adapter_dir, adapter_language, reason, synthesis_settings
+                )
+                atomic_json_write(result, result_path, allow_nonatomic_fallback=False)
+                entry["evaluation"] = {
+                    "version": result["version"],
+                    "status": "not_tested",
+                    "language": adapter_language,
+                    "reason": reason,
+                    "warnings": [],
+                    "evaluated_at": result["evaluated_at"],
+                }
+            except (AdapterValidationError, OSError, ValueError, GeneratedAudioError) as error:
+                failures += 1
+                print(f"  EVALUATION FAILED — {get_safe_file_name(adapter_id)}: {get_safe_error(error)}", flush=True)
+                entry["evaluation"] = {"version": EVALUATION_VERSION, "status": "failed",
+                                       "warnings": [str(error)], "evaluated_at": time.time()}
+            atomic_json_write(manifest, args.manifest, allow_nonatomic_fallback=False)
+            manifest_needs_save = False
+            continue
+        active_engine = None  # the last reference: the old model has to go before the next one loads
+        active_engine = _ensure_engine_for_language(synthesis_settings["language"])
+        print(f"EVALUATE {adapter_id} ({adapter_language})", flush=True)
         probe_attempts = []
         candidate_id = "production"
         publication_started = False
         try:
             checkpoint_identity = get_adapter_generation_file_identity(adapter_dir)
-            result = evaluate_adapter(entry, args.models_dir, engine, embedding_model, device,
+            result = evaluate_adapter(entry, args.models_dir, active_engine, embedding_model, device,
                                       synthesis_settings=synthesis_settings,
-                                      allow_historical_replacement=args.overwrite)
+                                      allow_historical_replacement=args.overwrite,
+                                      probes=adapter_probes,
+                                      evaluation_language=adapter_language)
             probe_attempts.append((result, adapter_dir, candidate_id))
             serving_identity = (result.get("evidence") or {}).get("serving_identity")
             evaluations = {"production": result}
@@ -497,10 +837,12 @@ def main() -> int:
                 admitted_generations[candidate_id] = candidate_generation
                 try:
                     candidate_result = evaluate_adapter(
-                        entry, args.models_dir, engine, embedding_model, device,
+                        entry, args.models_dir, active_engine, embedding_model, device,
                         adapter_dir_override=candidate_dir, synthesis_settings=synthesis_settings,
                         expected_generation=candidate_generation,
-                        allow_historical_replacement=args.overwrite)
+                        allow_historical_replacement=args.overwrite,
+                        probes=adapter_probes,
+                        evaluation_language=adapter_language)
                 except HistoricalEvaluationPreserved as preserved:
                     if serving_identity is not None:
                         raise
@@ -514,20 +856,21 @@ def main() -> int:
                     raise ValueError("Evaluation serving identity changed across candidates")
                 with ensure_evaluation_source(
                         candidate_result, candidate_dir, synthesis_settings,
-                        expected_serving_identity=get_engine_lora_serving_identity(engine),
+                        expected_serving_identity=get_engine_lora_serving_identity(active_engine),
                         require_current_serving=serving_identity is not None) as current:
                     publication_started = True
                     atomic_json_write(candidate_result, os.path.join(current, "evaluation.json"), allow_nonatomic_fallback=False)
                 evaluations[candidate_id] = candidate_result
             candidate_id = "production"
             if serving_identity is None:
-                if get_engine_lora_serving_identity(engine) is not None:
+                if get_engine_lora_serving_identity(active_engine) is not None:
                     raise ValueError("LoRA serving identity changed before historical publication")
                 with ensure_evaluation_source(result, adapter_dir, synthesis_settings) as current:
                     publication_started = True
                     atomic_json_write(result, os.path.join(current, "evaluation.json"), allow_nonatomic_fallback=False)
                 entry["evaluation"] = {key: result[key] for key in
                                        ("version", "status", "warnings", "evaluated_at")}
+                entry["evaluation"]["language"] = adapter_language
                 print("  HISTORICAL — serving mode unobserved; ranking, promotion and cleanup unavailable",
                       flush=True)
                 atomic_json_write(manifest, args.manifest, allow_nonatomic_fallback=False)
@@ -542,7 +885,7 @@ def main() -> int:
                 observed_identities.add(json.dumps(identity, sort_keys=True))
             if len(observed_identities) != 1:
                 raise ValueError("Evaluation serving identity changed across candidates")
-            if get_engine_lora_serving_identity(engine) != result["evidence"]["serving_identity"]:
+            if get_engine_lora_serving_identity(active_engine) != result["evidence"]["serving_identity"]:
                 raise ValueError("LoRA serving identity changed before candidate selection")
             recommendation = get_candidate_recommendation(evaluations)
             keep = (recommendation["recommended"]
@@ -573,7 +916,7 @@ def main() -> int:
             # resumed without silently losing the selection evidence.
             with ensure_evaluation_source(
                     result, adapter_dir, synthesis_settings,
-                    expected_serving_identity=get_engine_lora_serving_identity(engine),
+                    expected_serving_identity=get_engine_lora_serving_identity(active_engine),
                     require_current_serving=True) as current:
                 for candidate_id, generation in admitted_generations.items():
                     candidate_dir = get_evaluation_directory(os.path.join(current, "candidates"), candidate_id)
@@ -590,6 +933,7 @@ def main() -> int:
                 atomic_json_write(result, current_result_path, allow_nonatomic_fallback=False)
             entry["evaluation"] = {key: result[key] for key in
                                    ("version", "status", "warnings", "evaluated_at")}
+            entry["evaluation"]["language"] = adapter_language
             entry["evaluation"]["recommended_candidate"] = recommendation["recommended"]
             entry["evaluation_candidates"] = get_retained_candidate_records(
                 entry.get("evaluation_candidates", []), recommendation["recommended"],

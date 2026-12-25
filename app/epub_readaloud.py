@@ -37,37 +37,52 @@ chunks may form one segment. In chunk mode, several segments can
 share one highlight only when a single target covers the group.
 """
 from bisect import bisect_right
+import codecs
+from contextvars import ContextVar
 import copy
 import datetime
 from functools import cache, partial
 import hashlib
 from html import unescape
 import io
-from itertools import zip_longest
+from itertools import pairwise, zip_longest
 import json
+import logging
+import math
+import os
 import posixpath
 import re
+import stat
+import sys
 import zipfile
 from pathlib import PurePosixPath
 from urllib.parse import quote, unquote
 import unicodedata
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
 
 import utils  # inserts the repo root on sys.path for alexandria_alignment users
 from alexandria_alignment import (
+    EPUB_MAX_EXPANDED_BYTES,
+    EPUB_MAX_EXPANSION_RATIO,
+    EPUB_MAX_MEMBERS,
     EPUB_XML_DECL_MAX_BYTES,
+    _decode_epub_markup_text,
+    EpubCorruptStreamError,
     EpubMarkupRefusal,
     ForeignLabelSpacing, get_epub_word_text, get_foreign_tag_name,
     cut_xml_subtrees,
     decode_epub_markup,
     encode_epub_markup_as_utf8,
     HTML_PROJECTION_RE, HTML_SKIPPED_TAGS, HTML_BLOCKS, HTML_CONTAINERS,
+    get_epub_declared_encoding,
     get_epub_markup_refusal,
     get_epub_navigation_export_bytes,
     get_epub_xml_parser_encoding,
     get_toc_navigation,
     is_toc_navigation,
     is_safe_epub_member_name,
+    is_unusable_epub_codec,
     html_hidden_handling_applies,
     is_aria_hidden,
     is_html_foreign_element,
@@ -75,9 +90,14 @@ from alexandria_alignment import (
     is_html_hidden_attrs,
     is_xhtml_break,
     is_xhtml_skipped_tag,
+    read_epub_member_chunk,
+    repair_sigil_opf_identifier,
     split_xml_tokens,
 )
-from epub_package import (EpubAmbiguousResourceError, UnsafeEpubMember, EpubNavigationEvidence,
+from epub_html5 import Html5Reader
+from epub_html5_helper import get_xhtml_stylesheet
+from epub_package import (EpubAmbiguousResourceError, EpubResourceError,
+                          UnsafeEpubMember, EpubNavigationEvidence,
                           get_epub_manifest, get_epub_navigation_omissions, get_package_without_nav,
                           preflight_retained_members as _preflight_retained_members,
                           validate_retained_member_name as _validate_retained_member_name,
@@ -95,6 +115,7 @@ from epub_package import (EpubAmbiguousResourceError, UnsafeEpubMember, EpubNavi
                           parse_epub_xhtml_chapter, parse_epub_xml,
                           split_epub_href, split_epub_navigation_href)
 from ruby_text import RUBY_READING_TAG, RUBY_TAG, RubyCollector
+from scene_breaks import is_scene_break_ornament
 from silent_word_characters import remove_silent_word_characters
 from source_normalization import map_recorded_source_normalizations
 from qwen_align import (get_normalized_stream, get_stream_chars,
@@ -105,9 +126,44 @@ from qwen_align import (get_normalized_stream, get_stream_chars,
 MAX_PUBLICATION_XML_BYTES = 2 * 1024**2
 
 MAX_EPUB_READALOUD_XML_BYTES = 8 * 1024 * 1024
+MAX_EPUB_READALOUD_CSS_BYTES = 2 * 1024 * 1024
+MAX_EPUB_READALOUD_SVG_BYTES = 16 * 1024 * 1024
 MAX_INLINE_STACK_CELLS = 1024 * 1024
 MAX_SENTENCE_CLONE_BYTES = MAX_EPUB_READALOUD_XML_BYTES
 MAX_SENTENCE_SOURCE_CHARS = 200000
+# HTML 4 names 252 entities, and a chapter may list them all in its DOCTYPE.
+_MAX_XML_ENTITY_DECLARATIONS = 256
+_MAX_XML_ATTRIBUTE_DECLARATIONS = 4096
+_MAX_XML_ENTITY_TOTAL_VALUE_BYTES = 4096
+_MAX_XML_ENTITY_EXPANSION_BYTES = 64 * 1024
+_MAX_XML_ENTITY_AMPLIFICATION_FACTOR = 4
+_PREDEFINED_XML_ENTITIES = frozenset({'amp', 'lt', 'gt', 'quot', 'apos'})
+_ASCII_PRESERVING_CODECS = frozenset({'utf-8', 'utf-8-sig', 'ascii', 'iso8859-1', 'cp1252'})
+_UTF16_32_CODECS = frozenset({
+    'utf-16', 'utf-16-le', 'utf-16-be',
+    'utf-32', 'utf-32-le', 'utf-32-be',
+})
+_EXPAT_AMPLIFICATION_ERROR = getattr(expat.errors, 'codes', {}).get(
+    'limit on input amplification factor (from DTD and entities) breached', 43)
+_XML_ATTLIST_FREE_NAME_BYTES = 16
+# One name letter for each byte above 7F: Cyrillic, then phonetic letters.
+_XML_BYTE_VIEW = ''.join(map(chr, (*range(0x80), *range(0x410, 0x450), *range(0x250, 0x290))))
+_XML_BYTE_VIEW_HIGH = frozenset(_XML_BYTE_VIEW[0x80:])
+_DEFAULT_MAX_RETAINED_EPUB_BYTES = 2 * 1024**3
+_XML_GENERAL_ENTITY_REF_RE = re.compile(r'&([^#\s&;<>][^\s&;<>]*);')
+_XML_GENERAL_ENTITY_REF_BYTES_RE = re.compile(rb'&([^#\s&;<>][^\s&;<>]*);')
+_XML_DTD_TOKEN_BYTES_RE = re.compile(rb'<!--|<\?|<!ATTLIST\b|["\'>\]]')
+_XML_DTD_CLOSERS = {b'<!--': b'-->', b'<?': b'?>', b'"': b'"', b"'": b"'"}
+_XML_ATTLIST_LITERAL_MIN_BYTES = 64
+_PREDEFINED_XML_ENTITY_BYTES = frozenset(name.encode('ascii') for name in _PREDEFINED_XML_ENTITIES)
+_zstd_error = getattr(getattr(zipfile, 'zstd', None), 'ZstdError', None)
+_EXTRA_CORRUPT_ZIP_ERRORS = (
+    (_zstd_error,)
+    if isinstance(_zstd_error, type) and issubclass(_zstd_error, BaseException)
+    else ()
+)
+_HTML_OR_ENTITY_PROJECTION_RE = re.compile(
+    rf'<!ENTITY|{HTML_PROJECTION_RE.pattern}', HTML_PROJECTION_RE.flags)
 XHTML_NS = "http://www.w3.org/1999/xhtml"
 OPS_NS = "http://www.idpf.org/2007/ops"
 SMIL_NS = "http://www.w3.org/ns/SMIL"
@@ -151,7 +207,14 @@ _HTML_FOREIGN_NAMES = {name.translate(_ASCII_LOWER): name for name in """
 _BLOCK = HTML_BLOCKS
 _CONTAINER = HTML_CONTAINERS | {"body"}
 _FLOW_BLOCKS = _BLOCK | _CONTAINER
-_EXCLUDE = {"script", "style"}
+# Elements whose boundaries #3702 and #3951 newly separate; kept only as a
+# fallback when exporting a script saved by an older version of the app.
+_LEGACY_JOINED_BLOCKS = frozenset({'summary', 'legend', 'listing', 'xmp'})
+_LEGACY_JOINED_CONTAINERS = frozenset({'center', 'details', 'dir', 'form', 'menu', 'search', 'dialog', 'optgroup'})
+_LEGACY_JOINED_TAGS = _LEGACY_JOINED_BLOCKS | _LEGACY_JOINED_CONTAINERS | {'option', 'hr'}
+_LEGACY_BLOCK = _BLOCK - _LEGACY_JOINED_BLOCKS
+_LEGACY_FLOW_BLOCKS = _FLOW_BLOCKS - (_LEGACY_JOINED_BLOCKS | _LEGACY_JOINED_CONTAINERS)
+_EXCLUDE = HTML_SKIPPED_TAGS - {"title"}
 _XHTML_HEAD = f"{{{XHTML_NS}}}head"
 _EXCLUDE_METADATA = _EXCLUDE | {_XHTML_HEAD}
 _XHTML_EXCLUDE = HTML_SKIPPED_TAGS | {_XHTML_HEAD}
@@ -344,6 +407,9 @@ def _get_retained_package(archive):
     """Check all limits and types, then account for every unsafe name."""
     infos = archive.infolist()
     unsafe = _preflight_retained_members(infos, defer_unsafe_names=True)
+    _preflight_readaloud_archive(infos)
+    member_index = _get_archive_member_index(infos)
+    _validate_archive_package_entities(archive, member_index)
     opf_path, package = get_epub_package(
         archive, max_xml_bytes=MAX_PUBLICATION_XML_BYTES, require_unique=True)
     if not unsafe:
@@ -357,8 +423,8 @@ def _get_retained_package(archive):
         archive.namelist(), get_declared_manifest_paths(manifest), package_path=opf_path)
     omitted = get_epub_navigation_omissions(
         archive, package, namespace, manifest, resolver,
-        read_member=partial(_read_archive_member_bounded, archive,
-                            max_bytes=_get_retained_xml_limit(), member_index=_get_archive_member_index(infos)))
+        read_member=partial(_read_archive_xml_bounded, archive,
+                            max_bytes=_get_retained_xml_limit(), member_index=member_index))
     omitted_names = frozenset(omitted.values())
     for name in unsafe:
         if name not in omitted_names:
@@ -469,7 +535,7 @@ def get_spine_documents(archive_bytes, *, max_xml_bytes=MAX_EPUB_READALOUD_XML_B
             author = "".join(creators[0].itertext()).strip() if creators else None
             language = _get_validated_epub_language(metadata)
         def read_member(path):
-            return _read_archive_member_bounded(
+            return _read_archive_xml_bounded(
                 archive, path, _get_retained_xml_limit(), member_index=member_index)
 
         def validate_link(path, href):
@@ -492,16 +558,20 @@ def get_spine_documents(archive_bytes, *, max_xml_bytes=MAX_EPUB_READALOUD_XML_B
                  "source_version": major, "omitted_navigation": omitted_navigation})
 
 
-def _is_xhtml_break(tag, excluded_tags):
+def _is_xhtml_break(tag, excluded_tags, *, legacy_joined=False):
+    if not legacy_joined and _namespace(tag) == XHTML_NS and _flow_name(tag, excluded_tags) == 'hr':
+        return True
     if excluded_tags is _EXCLUDE_METADATA:
         return _flow_name(tag, excluded_tags) == 'br'
     return (excluded_tags in (_XHTML_EXCLUDE, _XHTML_BODY_EXCLUDE)
             and is_xhtml_break(_local(tag), _namespace(tag)))
 
 
-def _visible_pieces(node, excluded_tags=_EXCLUDE, *, skip_titles=False, in_svg=False):
+def _visible_pieces(node, excluded_tags=_EXCLUDE, *, skip_titles=False, in_svg=False,
+                    legacy_joined=False, older_ruby=False):
     """Yield visible text-node strings of a subtree in order."""
     labels = ForeignLabelSpacing(html=excluded_tags is _EXCLUDE_METADATA)
+    flow_blocks = _LEGACY_FLOW_BLOCKS if legacy_joined else _FLOW_BLOCKS
 
     def pieces(text):
         if text:
@@ -520,20 +590,22 @@ def _visible_pieces(node, excluded_tags=_EXCLUDE, *, skip_titles=False, in_svg=F
                     or _is_excluded_tag(child.tag, excluded)
                     or _is_hidden_element(child, excluded)):
                 tag = _flow_name(child.tag, excluded)
-                block = tag in _FLOW_BLOCKS
-                if block or _is_xhtml_break(child.tag, excluded):
+                block = tag in flow_blocks
+                option_sep = not legacy_joined and tag == 'option'
+                if block or option_sep or _is_xhtml_break(child.tag, excluded, legacy_joined=legacy_joined):
                     yield " "
                 if tag == RUBY_TAG:
                     space, spoken = labels.consume_ruby(
                         _collect_ruby_element(
-                            child, excluded, skip_titles=skip_titles, in_svg=in_svg))
+                            child, excluded, skip_titles=skip_titles, in_svg=in_svg,
+                            older_ruby=older_ruby))
                     if space:
                         yield " "
                     if spoken:
                         yield spoken
                 else:
                     yield from walk(child, excluded, depth + 1, in_svg)
-                if block:
+                if block or option_sep:
                     yield " "
             yield from pieces(child.tail)
         labels.end_element(depth)
@@ -606,7 +678,8 @@ def _get_extraction_toc_targets(toc):
     return targets
 
 
-def _get_inserted_title_prefixes(archive_bytes, path, media_type, root, segments, get_targets):
+def _get_inserted_title_prefixes(archive_bytes, path, media_type, root, segments, get_targets, *,
+                                 legacy_joined=False, older_ruby=False):
     """Map real insertion offsets to segment starts in the unlabelled chapter."""
     excluded = _get_excluded_tags(media_type)
     if not _first_visible_body(root, excluded)[0] and (
@@ -620,10 +693,11 @@ def _get_inserted_title_prefixes(archive_bytes, path, media_type, root, segments
     from speech_policy import SCENE_BREAK_MARKER
 
     with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
-        raw = _read_archive_member_bounded(archive, path, MAX_EPUB_READALOUD_XML_BYTES)
+        raw = _read_archive_member_bounded(archive, path, _get_retained_xml_limit())
     text, anchors, _, _ = get_epub_resource_text_with_anchors(
         raw, path, media_type.split(';', 1)[0].strip().lower(),
-        {fragment for fragment, _ in targets if fragment})
+        {fragment for fragment, _ in targets if fragment},
+        joined_tags=_LEGACY_JOINED_TAGS if legacy_joined else frozenset(), older_ruby=older_ruby)
     decisions = _get_epub_toc_title_decisions(text, anchors, targets)
     insertions = sorted((row for row in decisions if row['reason'] == 'insert_navigation_label'),
                         key=lambda row: row['position'])
@@ -659,8 +733,8 @@ def _get_inserted_title_prefixes(archive_bytes, path, media_type, root, segments
     return titles
 
 
-def _collect_ruby_element(ruby, excluded_tags, *, skip_titles=False, in_svg=False):
-    collector = RubyCollector()
+def _collect_ruby_element(ruby, excluded_tags, *, skip_titles=False, in_svg=False, older_ruby=False):
+    collector = RubyCollector(older_rule=older_ruby)
 
     def _walk(node, in_svg):
         tag = _flow_name(node.tag, excluded_tags)
@@ -683,10 +757,12 @@ def _collect_ruby_element(ruby, excluded_tags, *, skip_titles=False, in_svg=Fals
     return collector
 
 
-def _visible_text(node, excluded_tags=_EXCLUDE, *, skip_titles=False, in_svg=False):
+def _visible_text(node, excluded_tags=_EXCLUDE, *, skip_titles=False, in_svg=False,
+                  legacy_joined=False, older_ruby=False):
     return " ".join(get_epub_word_text(
         "".join(_visible_pieces(
-            node, excluded_tags, skip_titles=skip_titles, in_svg=in_svg))).split())
+            node, excluded_tags, skip_titles=skip_titles, in_svg=in_svg,
+            legacy_joined=legacy_joined, older_ruby=older_ruby))).split())
 
 
 def _get_visible_label_text(segment, media_type):
@@ -705,6 +781,26 @@ def _get_visible_label_text(segment, media_type):
         clone, excluded,
         skip_titles=bool(segment.get("skip_titles")),
         in_svg=bool(segment.get("in_svg")))
+
+
+def _get_older_ruby_segments(segments, media_type, *, legacy_joined=False):
+    """Return the segments as versions before #4019 read them."""
+    older = []
+    for segment in segments:
+        text = _visible_text(
+            segment["element"],
+            _XHTML_BODY_EXCLUDE if segment.get("in_body") else _get_excluded_tags(media_type),
+            skip_titles=bool(segment.get("skip_titles")), in_svg=bool(segment.get("in_svg")),
+            legacy_joined=legacy_joined, older_ruby=True)
+        if text:
+            older.append({**segment, "text": text})
+    return older
+
+
+def _has_decomposed_reading(root, excluded):
+    return any(_flow_name(element.tag, excluded) == RUBY_READING_TAG
+               and not unicodedata.is_normalized("NFC", "".join(element.itertext()))
+               for element in root.iter())
 
 
 def _truncate_fallback_label(text, limit=80):
@@ -738,11 +834,12 @@ def _get_fallback_chapter_label(segments, media_type, chapter_title):
 
 
 def _direct_pieces(node, is_root=True, excluded_tags=_EXCLUDE, *, skip_titles=False,
-                   in_svg=False):
+                   in_svg=False, legacy_joined=False):
     """Text outside BLOCK/CONTAINER descendants (tails of blocks included)."""
     excluded_tags = _get_flow_exclusions(node, excluded_tags)
+    flow_blocks = _LEGACY_FLOW_BLOCKS if legacy_joined else _FLOW_BLOCKS
     tag = _flow_name(node.tag, excluded_tags)
-    if not is_root and tag in _FLOW_BLOCKS:
+    if not is_root and tag in flow_blocks:
         return ""
     in_svg = in_svg or tag == 'svg'
     out = []
@@ -755,32 +852,38 @@ def _direct_pieces(node, is_root=True, excluded_tags=_EXCLUDE, *, skip_titles=Fa
             if child.tail:
                 out.append(child.tail)
             continue
-        if _flow_name(child.tag, excluded_tags) in _FLOW_BLOCKS:
+        if _flow_name(child.tag, excluded_tags) in flow_blocks:
             if child.tail:
                 out.append(child.tail)
             continue
         out.append(_direct_pieces(child, is_root=False, excluded_tags=excluded_tags,
-                                  skip_titles=skip_titles, in_svg=in_svg))
+                                  skip_titles=skip_titles, in_svg=in_svg,
+                                  legacy_joined=legacy_joined))
         if child.tail:
             out.append(child.tail)
     return "".join(out)
 
 
-def _has_direct_text(node, excluded_tags=_EXCLUDE, *, skip_titles=False, in_svg=False):
+def _has_direct_text(node, excluded_tags=_EXCLUDE, *, skip_titles=False, in_svg=False,
+                     legacy_joined=False):
     return bool(" ".join(_direct_pieces(
-        node, excluded_tags=excluded_tags, skip_titles=skip_titles, in_svg=in_svg).split()))
+        node, excluded_tags=excluded_tags, skip_titles=skip_titles, in_svg=in_svg,
+        legacy_joined=legacy_joined).split()))
 
 
-def _has_block_descendant(node, excluded=_XHTML_EXCLUDE):
+def _has_block_descendant(node, excluded=_XHTML_EXCLUDE, *, legacy_joined=False):
     # origin/main counted any block descendant, including one inside
     # script/style (those subtrees are only skipped when narrating, not when
-    # deciding whether a block is a segment root). Metadata and hidden
-    # subtrees are outside the visible flow.
+    # deciding whether a block is a segment root). Metadata, hidden, and
+    # skipped <template> subtrees are outside the visible flow.
+    if _flow_name(node.tag, excluded) == 'template' and _is_excluded_tag(node.tag, excluded):
+        return False
+    blocks = _LEGACY_BLOCK if legacy_joined else _BLOCK
     for child in node:
         tag = _flow_name(child.tag, excluded)
         if _is_head_element(child.tag, excluded) or _is_hidden_element(child, excluded):
             continue
-        if tag in _BLOCK or _has_block_descendant(child, excluded):
+        if tag in blocks or _has_block_descendant(child, excluded, legacy_joined=legacy_joined):
             return True
     return False
 
@@ -864,12 +967,16 @@ def _first_visible_body(root, excluded=_XHTML_EXCLUDE):
     return saw_body, None, False
 
 
-def _get_flow_segments(start, root, saw_body, legacy_bodyless_root, excluded, *, skip_titles=False):
+def _get_flow_segments(start, root, saw_body, legacy_bodyless_root, excluded, *, skip_titles=False,
+                       legacy_joined=False):
     """Segments read-aloud maps for ``start``'s subtree (see get_xhtml_segments)."""
     segments = []
+    blocks = _LEGACY_BLOCK if legacy_joined else _BLOCK
+    flow_blocks = _LEGACY_FLOW_BLOCKS if legacy_joined else _FLOW_BLOCKS
 
     def _emit(el, policy, *, el_skip_titles=False, el_in_svg=False):
-        text = _visible_text(el, policy, skip_titles=el_skip_titles, in_svg=el_in_svg)
+        text = _visible_text(el, policy, skip_titles=el_skip_titles, in_svg=el_in_svg,
+                             legacy_joined=legacy_joined)
         if not text:
             return
         segment = {"fragment": el.get('id') or None, "text": text, "element": el}
@@ -908,7 +1015,8 @@ def _get_flow_segments(start, root, saw_body, legacy_bodyless_root, excluded, *,
             # Chunk timing can use the legacy root fragment when head text
             # alone selected it. Keep metadata out of the fragment text.
             direct = _EXCLUDE if legacy_bodyless_root else policy
-            if el is root and not saw_body and _has_direct_text(el, direct, skip_titles=el_skip_titles):
+            if el is root and not saw_body and _has_direct_text(
+                    el, direct, skip_titles=el_skip_titles, legacy_joined=legacy_joined):
                 _emit(el, policy, el_skip_titles=el_skip_titles)
                 # A malformed chapter can hold its title in a later head (#3313).
                 title = next((
@@ -918,16 +1026,19 @@ def _get_flow_segments(start, root, saw_body, legacy_bodyless_root, excluded, *,
                     and _flow_name(child.tag, policy) == 'title'
                     and not _is_hidden_element(child, policy)), None)
                 if segments and title is not None:
-                    segments[-1]["bodyless_title"] = _visible_text(title, policy)
+                    segments[-1]["bodyless_title"] = _visible_text(
+                        title, policy, legacy_joined=legacy_joined)
                 return
             for child in el:
                 _process(child, policy, el_skip_titles=el_skip_titles, in_svg=in_svg)
             return
-        if tag in _FLOW_BLOCKS:
-            if _has_direct_text(el, policy, skip_titles=el_skip_titles, in_svg=in_svg):
+        if tag in flow_blocks:
+            if _has_direct_text(el, policy, skip_titles=el_skip_titles, in_svg=in_svg,
+                                legacy_joined=legacy_joined):
                 _emit(el, policy, el_skip_titles=el_skip_titles, el_in_svg=in_svg)
                 return
-            if tag in _BLOCK and not _has_block_descendant(el, policy):
+            if tag in blocks and not _has_block_descendant(
+                    el, policy, legacy_joined=legacy_joined):
                 _emit(el, policy, el_skip_titles=el_skip_titles, el_in_svg=in_svg)
                 return
             for child in el:
@@ -940,18 +1051,24 @@ def _get_flow_segments(start, root, saw_body, legacy_bodyless_root, excluded, *,
     return segments
 
 
-def _has_mixed_flow(element, excluded, *, skip_titles=False, in_svg=False):
+def _has_mixed_flow(element, excluded, *, skip_titles=False, in_svg=False, legacy_joined=False):
     """Only split direct runs beside blocks in containers that accept prose."""
+    wrap_parents = ((_SPAN_WRAP_PARENT_TAGS - _LEGACY_JOINED_CONTAINERS)
+                    if legacy_joined else _SPAN_WRAP_PARENT_TAGS)
+    flow_blocks = _LEGACY_FLOW_BLOCKS if legacy_joined else _FLOW_BLOCKS
     if (_namespace(element.tag) != XHTML_NS
-            or _flow_name(element.tag, excluded) not in _SPAN_WRAP_PARENT_TAGS):
+            or _flow_name(element.tag, excluded) not in wrap_parents):
         return False
-    return (any(_flow_name(child.tag, excluded) in _FLOW_BLOCKS
+    return (any(_flow_name(child.tag, excluded) in flow_blocks
                 for child in element)
-            and _has_direct_text(element, excluded, skip_titles=skip_titles, in_svg=in_svg))
+            and _has_direct_text(element, excluded, skip_titles=skip_titles, in_svg=in_svg,
+                                 legacy_joined=legacy_joined))
 
 
-def _get_loose_flow_root(root, excluded=_XHTML_EXCLUDE, *, skip_titles=False, in_svg=False):
+def _get_loose_flow_root(root, excluded=_XHTML_EXCLUDE, *, skip_titles=False, in_svg=False,
+                         legacy_joined=False):
     """Give each inline run beside a body one target, even for bare text."""
+    flow_blocks = _LEGACY_FLOW_BLOCKS if legacy_joined else _FLOW_BLOCKS
     projected = ET.Element(root.tag, root.attrib)
     projected.tail = root.tail
     run = None
@@ -963,7 +1080,7 @@ def _get_loose_flow_root(root, excluded=_XHTML_EXCLUDE, *, skip_titles=False, in
     root_tag = _flow_name(root.tag, excluded)
     for child in root:
         tag = _flow_name(child.tag, excluded)
-        if (tag in _FLOW_BLOCKS or _has_block_descendant(child, excluded)
+        if (tag in flow_blocks or _has_block_descendant(child, excluded, legacy_joined=legacy_joined)
                 or _is_skipped_title(child.tag, excluded, skip_titles=skip_titles, in_svg=in_svg)
                 or (root_tag == 'html' and
                     (_is_excluded_tag(child.tag, excluded) or _is_hidden_element(child, excluded)))):
@@ -983,7 +1100,8 @@ def _get_loose_flow_root(root, excluded=_XHTML_EXCLUDE, *, skip_titles=False, in
     return projected
 
 
-def _get_chapter_segments(root, legacy_bodyless_root=False, excluded=_XHTML_EXCLUDE):
+def _get_chapter_segments(root, legacy_bodyless_root=False, excluded=_XHTML_EXCLUDE, *,
+                          legacy_joined=False):
     """Return read-aloud's segments for ``root`` and whether a head body supplied them.
 
     This is the one head-body decision (Rule 15): text extraction asks
@@ -991,16 +1109,319 @@ def _get_chapter_segments(root, legacy_bodyless_root=False, excluded=_XHTML_EXCL
     same chapter text (#2561).
     """
     saw_body, body, body_in_head = _first_visible_body(root, excluded)
-    segments = _get_flow_segments(root, root, saw_body, legacy_bodyless_root, excluded)
+    segments = _get_flow_segments(root, root, saw_body, legacy_bodyless_root, excluded,
+                                  legacy_joined=legacy_joined)
     if (excluded is not _EXCLUDE_METADATA and body_in_head
             and not any(get_spoken_words(segment["text"]) for segment in segments)):
         # Older books can place their only body inside a head element.
         # Ornaments outside it carry no timing and do not replace it.
-        return _get_flow_segments(body, root, saw_body, legacy_bodyless_root, excluded), True
+        return _get_flow_segments(body, root, saw_body, legacy_bodyless_root, excluded,
+                                  legacy_joined=legacy_joined), True
     return segments, False
 
 
 _ENTITY_DECLARATION_RE = re.compile('<!ENTITY')
+
+
+class UnsafeXmlEntityError(ValueError):
+    """An XML DTD or entity declaration that risks amplification or external access."""
+
+
+class _DoctypeChecked(Exception):
+    """Sentinel raised to stop the entity scan of a document that declares nothing."""
+
+
+def _has_non_ascii_preserving_declaration(raw):
+    """Return True when ``raw`` declares a usable codec that may shift or remap ASCII."""
+    if get_epub_xml_parser_encoding(raw):
+        return False
+    declared, present, unterminated = get_epub_declared_encoding(raw)
+    if unterminated or not present or declared is None:
+        return False
+    if is_unusable_epub_codec(declared):
+        return False
+    return codecs.lookup(declared).name not in _ASCII_PRESERVING_CODECS
+
+
+def _check_xml_entity_decl(entities, state, name, is_parameter_entity, value,
+                           system_id, public_id, notation_name, resource):
+    """Enforce one DTD entity-declaration policy across XML and streaming SVG parsers."""
+    label = f": {resource}" if resource else ""
+    if system_id is not None or public_id is not None or notation_name is not None or value is None:
+        raise UnsafeXmlEntityError(
+            f"External or unparsed XML entity declarations are disallowed{label}.")
+    state["decls"] += 1
+    if state["decls"] > _MAX_XML_ENTITY_DECLARATIONS:
+        raise UnsafeXmlEntityError(f"XML document declares too many entities{label}.")
+    val_bytes = value.encode("utf-8")
+    state["value_bytes"] += len(val_bytes)
+    if state["value_bytes"] > _MAX_XML_ENTITY_TOTAL_VALUE_BYTES:
+        raise UnsafeXmlEntityError(f"XML entity declarations exceed the size limit{label}.")
+    if is_parameter_entity:
+        # XHTML with MathML declares them (MathML 2.0, appendix A). Expat never expands
+        # one, because no parser here changes SetParamEntityParsing from NEVER.
+        return
+    for match in _XML_GENERAL_ENTITY_REF_RE.finditer(value):
+        if match.group(1) not in _PREDEFINED_XML_ENTITIES:
+            raise UnsafeXmlEntityError(f"Nested XML entity references are disallowed{label}.")
+    name_bytes = name.encode("utf-8")
+    net_growth = max(0, len(val_bytes) - (len(name_bytes) + 2))
+    entities.setdefault(name_bytes, net_growth)
+    state["str_entities"].setdefault(name, net_growth)
+
+
+def _tighten_expat_amplification(parser):
+    """Apply tighter native Expat amplification caps when available (Python 3.14+)."""
+    if hasattr(parser, "SetBillionLaughsAttackProtectionActivationThreshold"):
+        parser.SetBillionLaughsAttackProtectionActivationThreshold(
+            _MAX_XML_ENTITY_EXPANSION_BYTES)
+    if hasattr(parser, "SetBillionLaughsAttackProtectionMaximumAmplification"):
+        parser.SetBillionLaughsAttackProtectionMaximumAmplification(
+            float(_MAX_XML_ENTITY_AMPLIFICATION_FACTOR))
+
+
+def _get_attlist_entity_refs(data, pos):
+    """Return the entities that the internal subset's ATTLIST declarations reference.
+
+    Expat expands them before it reports the default. Every step moves forward
+    and an unclosed token ends the scan, so the time stays linear.
+    """
+    refs, in_attlist = set(), False
+    while (token := _XML_DTD_TOKEN_BYTES_RE.search(data, pos)) is not None:
+        kind, pos = token.group(), token.end()
+        closer = _XML_DTD_CLOSERS.get(kind)
+        if closer is not None:
+            end = data.find(closer, pos)
+            if end < 0:
+                break  # Malformed: Expat stops at the same token.
+            if in_attlist and len(kind) == 1:
+                refs.update(
+                    ref.group(1)
+                    for ref in _XML_GENERAL_ENTITY_REF_BYTES_RE.finditer(data, pos, end)
+                )
+            pos = end + len(closer)
+        elif kind == b']':
+            break
+        else:
+            in_attlist = kind != b'>'
+    return refs - _PREDEFINED_XML_ENTITY_BYTES
+
+
+def _get_attribute_limit(source_bytes):
+    """Return how many attributes a parser may emit for ``source_bytes`` of XML.
+
+    A written attribute takes at least five bytes (` a=""`), so only defaults can pass this.
+    """
+    return max(16 * 1024, source_bytes // 5)
+
+
+def _validate_xml_entities(markup, resource=None, *, _byte_view=False):
+    """Reject billion-laughs, nested, external, or quadratic entity bombs."""
+    if '<!ENTITY' not in markup and '<!ATTLIST' not in markup:
+        return
+    data = encode_epub_markup_as_utf8(markup.lstrip('\ufeff'), preserve_declaration_limit=True)
+    label = f": {resource}" if resource else ""
+    attlist_entity_refs = set()
+    parser = expat.ParserCreate(encoding='utf-8')
+    _tighten_expat_amplification(parser)
+    entities = {}
+    state = {"decls": 0, "value_bytes": 0, "str_entities": {}}
+    attlist_defaults, seen_defaults = {}, set()
+    attlist_decls = emitted = attributes = 0
+    # Growth over the source: at most 4x and 64 KiB for a short document, 2x for a long one.
+    limit = len(data) + max(2 * len(data), min(
+        _MAX_XML_ENTITY_EXPANSION_BYTES, max(4096, len(data) * _MAX_XML_ENTITY_AMPLIFICATION_FACTOR)))
+
+    def start_doctype(_name, _system_id, _public_id, has_internal_subset):
+        if has_internal_subset:
+            attlist_entity_refs.update(_get_attlist_entity_refs(data, parser.CurrentByteIndex + 1))
+
+    def entity_decl(name, is_parameter_entity, value, _base, system_id, public_id, notation_name):
+        if _byte_view and value:
+            # Byte-view letters take two UTF-8 bytes here for one source byte;
+            # numeric character references (&#...;) keep their real UTF-8 byte count.
+            quote_at = parser.CurrentByteIndex
+            quote = data[quote_at:quote_at + 1]
+            close_at = data.find(quote, quote_at + 1) if quote in (b'"', b"'") else -1
+            if close_at > quote_at:
+                raw_literal = data[quote_at + 1:close_at]
+                state["value_bytes"] -= len(raw_literal) - len(raw_literal.decode("utf-8"))
+            else:
+                state["value_bytes"] -= sum(1 for ch in value if ch in _XML_BYTE_VIEW_HIGH)
+        _check_xml_entity_decl(
+            entities, state, name, is_parameter_entity, value,
+            system_id, public_id, notation_name, resource)
+        if is_parameter_entity:
+            return
+        name_bytes = name.encode("utf-8")
+        if name_bytes in attlist_entity_refs and entities.get(name_bytes, 0) > 0:
+            raise UnsafeXmlEntityError(
+                f"XML ATTLIST default entity expansion is disallowed{label}.")
+
+    def attlist_decl(elname, attname, _typ, default, _required):
+        nonlocal attlist_decls
+        # Expat visits every declared attribute again at each start tag.
+        attlist_decls += 1
+        if attlist_decls > _MAX_XML_ATTRIBUTE_DECLARATIONS:
+            raise UnsafeXmlEntityError(f"XML document declares too many attributes{label}.")
+        if default is None:
+            return
+        if (elname, attname) not in seen_defaults:
+            seen_defaults.add((elname, attname))
+            att_cost = len(default.encode('utf-8')) + max(
+                0, len(attname.encode('utf-8')) - _XML_ATTLIST_FREE_NAME_BYTES)
+            attlist_defaults[elname] = attlist_defaults.get(elname, 0) + att_cost
+            if attlist_defaults[elname] > _MAX_XML_ENTITY_EXPANSION_BYTES:
+                raise UnsafeXmlEntityError(
+                    f"XML ATTLIST default expansion exceeds the safety limit{label}.")
+
+    def end_doctype():
+        # Pre-check raw body references before Expat materializes a huge single attribute.
+        if not any(entities.values()):
+            return
+        body_bytes = data[parser.CurrentByteIndex:]
+        growth = 0
+        for match in _XML_GENERAL_ENTITY_REF_BYTES_RE.finditer(body_bytes):
+            add = entities.get(match.group(1), 0)
+            if add:
+                growth += add
+                if len(data) + growth > limit:
+                    raise UnsafeXmlEntityError(
+                        f"XML entity expansion exceeds the safety limit{label}.")
+
+    # Count what the parser really emits. That covers an entity in text or in an
+    # attribute, a default on any element, long attribute names, and elements inside entities.
+    def count_output(size):
+        nonlocal emitted
+        emitted += size
+        if emitted > limit:
+            raise UnsafeXmlEntityError(f"XML entity expansion exceeds the safety limit{label}.")
+
+    def start_element(name, attrs):
+        if not entities and not attlist_defaults:
+            # XML 1.0 forbids DOCTYPE after the root start tag; stop scanning here.
+            raise _DoctypeChecked
+        nonlocal attributes
+        attributes += len(attrs)
+        if attributes > _get_attribute_limit(len(data)):
+            raise UnsafeXmlEntityError(
+                f"XML ATTLIST default expansion exceeds the safety limit{label}.")
+        count_output(
+            len(name.encode('utf-8')) + 3 + sum(
+                max(0, len(k.encode('utf-8')) - _XML_ATTLIST_FREE_NAME_BYTES)
+                + len(v.encode('utf-8'))
+                for k, v in attrs.items()
+            )
+        )
+
+    parser.StartDoctypeDeclHandler = start_doctype
+    parser.EntityDeclHandler = entity_decl
+    parser.AttlistDeclHandler = attlist_decl
+    parser.EndDoctypeDeclHandler = end_doctype
+    parser.StartElementHandler = start_element
+    parser.CharacterDataHandler = lambda text: count_output(len(text.encode('utf-8')))
+    try:
+        parser.Parse(data, True)
+    except _DoctypeChecked:
+        return
+    except expat.ExpatError as error:
+        if error.code == _EXPAT_AMPLIFICATION_ERROR or 'amplification' in str(error).lower():
+            raise UnsafeXmlEntityError(
+                f"XML entity expansion exceeds the safety limit{label}.") from error
+        # Malformed XML syntax keeps the caller's normal ParseError path.
+        return
+
+
+def _validate_raw_xml_entities(raw, resource=None):
+    """Reject unsafe entity DTDs in every text that a reader can take from ``raw``.
+
+    The shared readers follow the declared codec, UTF-8 or Latin-1, and Expat has
+    name letters for Latin-1 and UTF-16 that its UTF-8 tables refuse. A name that
+    is malformed only for this check would hide the whole DTD from it. So check a
+    view in which each non-ASCII byte is a different name letter: of the source,
+    and of the decoded text for UTF-16 and codecs that shift ASCII. A name that
+    any of those readers accepts is well formed in a view.
+    """
+    if not raw:
+        return
+    if (b'\0' not in raw and not _has_non_ascii_preserving_declaration(raw)
+            and b'<!ENTITY' not in raw and b'<!ATTLIST' not in raw):
+        return
+    # Check a member that the parser would refuse as well: navigation repair can
+    # rewrite its declaration and parse it. Take the plain decode: the checked
+    # one parses a member with a damaged byte, before any limit here applies.
+    try:
+        markup = _decode_epub_markup_text(raw, resource=resource)[0]
+    except ValueError:
+        if raw.startswith(codecs.BOM_UTF16_LE):
+            codec = 'utf-16-le'
+        elif raw.startswith(codecs.BOM_UTF16_BE):
+            codec = 'utf-16-be'
+        elif b'\x00' in raw[:64] and len(raw) >= 2:
+            codec = 'utf-16-le' if raw[1] == 0 else 'utf-16-be'
+        else:
+            declared, present, _unterminated = get_epub_declared_encoding(raw)
+            codec = (declared if present and declared is not None
+                     and not is_unusable_epub_codec(declared)
+                     and codecs.lookup(declared).name not in _UTF16_32_CODECS
+                     else 'utf-8')
+        try:
+            markup = raw.decode(codec, errors='replace')
+        except (LookupError, UnicodeError, ValueError):
+            markup = raw.decode('utf-8', errors='replace')
+    # Strip all leading BOMs in linear time: multi-pass chapter recovery
+    # (utf-8-sig, declaration normalizer, Expat) can strip up to three leading BOMs.
+    decoded = markup.lstrip('\ufeff').encode('utf-8', 'surrogatepass')
+    bom_end = 0
+    while raw.startswith(codecs.BOM_UTF8, bom_end):
+        bom_end += len(codecs.BOM_UTF8)
+    raw_view = raw[bom_end:] if bom_end else raw
+    for data in dict.fromkeys((decoded, raw_view)):
+        _validate_xml_entities(
+            codecs.charmap_decode(data, 'strict', _XML_BYTE_VIEW)[0],
+            resource,
+            _byte_view=True,
+        )
+
+
+def _parse_safe_epub_xml(raw, resource=None, *, package=False):
+    """Validate XML entities before delegating to :func:`parse_epub_xml`."""
+    _validate_raw_xml_entities(raw, resource)
+    return parse_epub_xml(raw, resource, package=package)
+
+
+def _parse_safe_epub_xhtml_chapter(raw, resource=None, *, errors='replace', package=False):
+    """Validate XML entities before delegating to :func:`parse_epub_xhtml_chapter`."""
+    _validate_raw_xml_entities(raw, resource)
+    return parse_epub_xhtml_chapter(raw, resource, errors=errors, package=package)
+
+
+def _validate_archive_package_entities(archive, member_index):
+    """Validate container.xml and its rootfile OPF for unsafe XML entities."""
+    container_info = member_index.get('META-INF/container.xml')
+    if container_info is None:
+        return
+    container_raw = _read_archive_member_bounded(
+        archive, 'META-INF/container.xml', MAX_PUBLICATION_XML_BYTES,
+        member_index=member_index)
+    _validate_raw_xml_entities(container_raw, 'META-INF/container.xml')
+    try:
+        container = parse_epub_xml(container_raw, 'META-INF/container.xml', package=True)
+    except (ET.ParseError, EpubXmlEncodingError, EpubMarkupRefusal):
+        return
+    # Select it exactly as get_epub_package does, or the check reads another file.
+    for rootfile in container.findall('.//{%s}rootfile' % CONTAINER_NS)[:1]:
+        full_path = rootfile.get('full-path')
+        if not full_path or not is_safe_epub_member_name(full_path):
+            continue
+        if member_index.get(full_path) is None:
+            continue
+        opf_raw = _read_archive_member_bounded(
+            archive, full_path, MAX_PUBLICATION_XML_BYTES, member_index=member_index)
+        _validate_raw_xml_entities(opf_raw, full_path)
+        repaired_opf = repair_sigil_opf_identifier(opf_raw)
+        if repaired_opf != opf_raw:
+            _validate_raw_xml_entities(repaired_opf, full_path)
 
 
 def _get_projected_markup(markup, **rules):
@@ -1013,6 +1434,8 @@ def _get_projected_markup(markup, **rules):
 
 def get_literal_xhtml_markup(markup):
     """Quote internal references before ElementTree can expand them."""
+    if '<!ENTITY' in markup or '<!ATTLIST' in markup:
+        _validate_xml_entities(markup)
     if '<!ENTITY' not in markup:
         return markup
     return _get_projected_markup(markup, literal_entities=True)
@@ -1030,7 +1453,7 @@ def is_head_body_chapter(root):
 def get_head_body_chapter_decision(content, href=None, *, get_fallback_text):
     """Use the overlay decision or, if mapping fails, the words outside the head."""
     try:
-        root = parse_epub_xml(
+        root = _parse_safe_epub_xml(
             encode_epub_markup_as_utf8(get_literal_xhtml_markup(content), preserve_declaration_limit=True), href)
         return is_head_body_chapter(root)
     except (ET.ParseError, EpubXmlEncodingError, RecursionError):
@@ -1039,7 +1462,7 @@ def get_head_body_chapter_decision(content, href=None, *, get_fallback_text):
 
 def get_xhtml_segments(archive_bytes, path, max_xml_bytes=MAX_EPUB_READALOUD_XML_BYTES,
                        *, media_type=None, declared_paths=None, package_path=None,
-                       legacy_bodyless_root=False):
+                       legacy_bodyless_root=False, legacy_joined=False):
     """Return (root_element, segments[{fragment, text}]) for one spine file.
 
     The walk starts at the parsed document root, so every visible ``<body>``
@@ -1114,16 +1537,33 @@ def get_xhtml_segments(archive_bytes, path, max_xml_bytes=MAX_EPUB_READALOUD_XML
         # comment, and give a meaning to h:title, which has none there.
         construct, rules = (
             (_ENTITY_DECLARATION_RE, {'literal_entities': True}) if apply_hidden
-            else (HTML_PROJECTION_RE, {'empty_cdata': True, 'plain_prefixes': True}))
-        if b'\0' in raw or construct.search(raw.decode('latin-1')):
-            markup = decode_epub_markup(raw, resource=path)
-            if construct.search(markup):
-                refusal = get_epub_declaration_refusal(raw)
-                if refusal is not None:
-                    raise refusal
-                raw = encode_epub_markup_as_utf8(
-                    _get_projected_markup(markup, **rules), preserve_declaration_limit=True)
-        root = parse_epub_xhtml_chapter(raw, path)
+            else (_HTML_OR_ENTITY_PROJECTION_RE,
+                  {'empty_cdata': True, 'plain_prefixes': True, 'literal_entities': True}))
+        if (b'\0' in raw or _has_non_ascii_preserving_declaration(raw)
+                or construct.search(raw.decode('latin-1'))):
+            # First, because the refusal below can parse the member.
+            _validate_raw_xml_entities(raw, path)
+            refusal = get_epub_markup_refusal(raw, path)
+            if refusal is not None:
+                raise refusal
+            try:
+                markup = decode_epub_markup(raw, resource=path)
+            except EpubMarkupRefusal:
+                raise
+            except (LookupError, UnicodeError, ValueError):
+                if b'\0' in raw or construct.search(raw.decode('latin-1')):
+                    raise
+                markup = None
+            if markup is not None:
+                if '<!ENTITY' in markup or '<!ATTLIST' in markup:
+                    _validate_xml_entities(markup, path)
+                if construct.search(markup):
+                    refusal = get_epub_declaration_refusal(raw)
+                    if refusal is not None:
+                        raise refusal
+                    raw = encode_epub_markup_as_utf8(
+                        _get_projected_markup(markup, **rules), preserve_declaration_limit=True)
+        root = _parse_safe_epub_xhtml_chapter(raw, path)
     except (ET.ParseError, EpubXmlEncodingError) as error:
         # An unprocessable encoding declaration is malformed input here, not
         # an unhandled ValueError (#2370).
@@ -1176,7 +1616,8 @@ def get_xhtml_segments(archive_bytes, path, max_xml_bytes=MAX_EPUB_READALOUD_XML
     if _is_hidden_element(root, excluded):
         return root, [], ""
     try:
-        if _flow_name(root.tag, excluded) == 'html' and _has_direct_text(root, excluded):
+        if _flow_name(root.tag, excluded) == 'html' and _has_direct_text(
+                root, excluded, legacy_joined=legacy_joined):
             saw_body, _, in_head = _first_visible_body(root, excluded)
             if saw_body and (not in_head or excluded is _EXCLUDE_METADATA):
                 # A chunk can span loose text and the body. Their only
@@ -1185,10 +1626,10 @@ def get_xhtml_segments(archive_bytes, path, max_xml_bytes=MAX_EPUB_READALOUD_XML
                 # needs separate targets for each inline run.
                 if (legacy_bodyless_root and not in_head
                         and sum(_flow_name(el.tag, excluded) == 'body' for el in root.iter()) == 1):
-                    text = _visible_text(root, excluded)
+                    text = _visible_text(root, excluded, legacy_joined=legacy_joined)
                     return root, [{"fragment": root.get('id') or None,
                                    "text": text, "element": root}], text
-                root = _get_loose_flow_root(root, excluded)
+                root = _get_loose_flow_root(root, excluded, legacy_joined=legacy_joined)
         # Give loose prose beside blocks its own target before assigning ids.
         pending = [(root, excluded, False, False, False)]
         while pending:
@@ -1206,12 +1647,15 @@ def get_xhtml_segments(archive_bytes, path, max_xml_bytes=MAX_EPUB_READALOUD_XML
                 and in_head
                 and el_tag == 'body')
             if ((policy is _XHTML_BODY_EXCLUDE or policy is _EXCLUDE_METADATA)
-                    and _has_mixed_flow(el, policy, skip_titles=skip_titles, in_svg=in_svg)):
+                    and _has_mixed_flow(el, policy, skip_titles=skip_titles, in_svg=in_svg,
+                                        legacy_joined=legacy_joined)):
                 projected = _get_loose_flow_root(
-                    el, policy, skip_titles=skip_titles, in_svg=in_svg)
+                    el, policy, skip_titles=skip_titles, in_svg=in_svg,
+                    legacy_joined=legacy_joined)
                 el.text, el[:] = projected.text, projected[:]
             pending.extend((child, policy, in_head, skip_titles, in_svg) for child in el)
-        segments, _head_body = _get_chapter_segments(root, legacy_bodyless_root, excluded)
+        segments, _head_body = _get_chapter_segments(
+            root, legacy_bodyless_root, excluded, legacy_joined=legacy_joined)
     except RecursionError as error:
         raise ValueError(f"Spine document is too deeply nested to segment: {path}") from error
     full_text = "\n".join(segment["text"] for segment in segments)
@@ -1272,6 +1716,10 @@ def _get_script_words(text, *, stream=False):
     return words
 
 
+# For the book that is matched now: its sign rules (see get_inline_sign_text), and the spoken text of each text so far.
+_matched_book = ContextVar("matched_book", default=(True, None))
+
+
 def get_spoken_text(text):
     """The text as the TTS was asked to speak it.
 
@@ -1280,8 +1728,31 @@ def get_spoken_text(text):
     after the same preparation rather than raw. One function for both
     sides: the renderer and this mapper must never disagree about it.
     """
-    from speech_text import get_speech_preparation
-    return get_speech_preparation(text or "")["text"]
+    from speech_text import get_speech_normalization
+    contextual_breaks, texts = _matched_book.get()
+    text, texts = text or "", {} if texts is None else texts
+    if text not in texts:
+        texts[text] = get_speech_normalization(text, contextual_breaks)["text"]
+    return texts[text]
+
+
+def get_former_entries(script_entries):
+    """Return the takes with the words that their texts gave before #3831."""
+    from speech_policy import SIGNS_OF_3768
+    from speech_text import get_speech_normalization
+    return [{**entry, "prepared_text": get_speech_normalization(entry["text"], SIGNS_OF_3768)["text"]}
+            if "text" in entry else entry for entry in script_entries]
+
+
+def get_entries_to_align(*, script_entries, **inputs):
+    """Return the takes with the words that match the EPUB, because an aligner needs them before the build."""
+    former = get_former_entries(script_entries)
+    if former != script_entries:
+        try:
+            _build_from_either_html(script_entries=script_entries, **inputs)
+        except (ValueError, ET.ParseError):
+            return former
+    return script_entries
 
 
 def get_spoken_words(text):
@@ -1301,17 +1772,14 @@ def _describe_first_difference(source_words, chunk_words):
     return "the spoken script continues past the EPUB text"
 
 
+_HIDDEN_WORDS_NOTE = " The EPUB hides"
 # XML has no such character, so a chapter's own text cannot hold this mark.
 _HIDDEN_MARK_RE = re.compile('\x01(\\d+)\x01')
 
 
-def _get_hidden_runs(read_chapter, path, media_type):
-    """Place the words of each hidden element among a chapter's visible words.
-
-    Returns (visible words, each segment's offset in them, [(offset, hidden
-    words)]). It reads its own copy of the chapter, because it marks the tree.
-    """
-    root, segments, _full = read_chapter(path, media_type=media_type)
+def _scan_hidden_elements(read_chapter, path, media_type, legacy_joined, *, older_ruby=False):
+    """Collect hidden/<template> word runs for one chapter without scanning visible words yet."""
+    root, segments, _full = read_chapter(path, media_type=media_type, legacy_joined=legacy_joined)
     excluded = _get_excluded_tags(media_type)
     order = {id(segment["element"]): number for number, segment in enumerate(segments, 1)}
     hidden, after, started = [], {}, 0
@@ -1320,14 +1788,19 @@ def _get_hidden_runs(read_chapter, path, media_type):
         element, policy = pending.pop()
         policy = _get_flow_exclusions(element, policy)
         started = order.get(id(element), started)
-        if _is_hidden_element(element, policy):
+        is_template = (_flow_name(element.tag, policy) == 'template'
+                       and _is_excluded_tag(element.tag, policy))
+        if _is_hidden_element(element, policy) or is_template:
             for node in element.iter():
                 for key in [key for key in node.attrib if key.lower() in ('hidden', 'aria-hidden')]:
                     del node.attrib[key]
+                if is_template and _flow_name(node.tag, policy) == 'template':
+                    node.tag = f'{{{XHTML_NS}}}div'
             tail, element.tail = element.tail, None
             parent = ET.Element(f'{{{XHTML_NS}}}div')
             parent.append(element)
-            words = get_spoken_words(_visible_text(parent, policy))
+            words = get_spoken_words(_visible_text(
+                parent, policy, legacy_joined=legacy_joined, older_ruby=older_ruby))
             # Hide it again from the text around it, and mark its place there.
             element.set('aria-hidden', 'true')
             element.tail = f'\x01{len(hidden)}\x01{tail or ""}'
@@ -1335,25 +1808,38 @@ def _get_hidden_runs(read_chapter, path, media_type):
             hidden.append(words)
         elif _is_head_element(element.tag, policy) or not _is_excluded_tag(element.tag, policy):
             pending.extend((child, policy) for child in reversed(list(element)))
+    return segments, excluded, hidden, after
+
+
+def _place_hidden_runs(segments, excluded, hidden, after, legacy_joined, *, older_ruby=False):
+    """Place collected hidden runs among a chapter's visible words."""
     visible, starts = [], []
     runs = [(0, hidden[mark]) for mark in after.get(0, ())]
     for number, segment in enumerate(segments, 1):
         starts.append(len(visible))
-        pieces = _HIDDEN_MARK_RE.split(_visible_text(
-            segment["element"], _XHTML_BODY_EXCLUDE if segment.get("in_body") else excluded,
-            skip_titles=bool(segment.get("skip_titles")), in_svg=bool(segment.get("in_svg"))))
-        parts = [get_spoken_words(piece) for piece in pieces[::2]]
-        marks = [int(mark) for mark in pieces[1::2]]
-        words = get_spoken_words(segment["text"])
-        if [word for part in parts for word in part] != words:
-            # The element stands inside a word. Put its words after this segment.
-            parts, marks = [words], []
-        for part, mark in zip_longest(parts, marks):
-            visible.extend(part)
-            if mark is not None:
-                runs.append((len(visible), hidden[mark]))
-        inside = set(marks)
-        runs.extend((len(visible), hidden[mark]) for mark in after.get(number, ()) if mark not in inside)
+        if hidden:
+            marked = _visible_text(
+                segment["element"], _XHTML_BODY_EXCLUDE if segment.get("in_body") else excluded,
+                skip_titles=bool(segment.get("skip_titles")), in_svg=bool(segment.get("in_svg")),
+                legacy_joined=legacy_joined, older_ruby=older_ruby)
+            if '\x01' in marked:
+                pieces = _HIDDEN_MARK_RE.split(marked)
+                parts = [get_spoken_words(piece) for piece in pieces[::2]]
+                marks = [int(mark) for mark in pieces[1::2]]
+                words = get_spoken_words(segment["text"])
+                if [word for part in parts for word in part] != words:
+                    # The element stands inside a word. Put its words after this segment.
+                    parts, marks = [words], []
+                for part, mark in zip_longest(parts, marks):
+                    visible.extend(part)
+                    if mark is not None:
+                        runs.append((len(visible), hidden[mark]))
+                inside = set(marks)
+                runs.extend((len(visible), hidden[mark])
+                            for mark in after.get(number, ()) if mark not in inside)
+                continue
+        visible.extend(get_spoken_words(segment["text"]))
+        runs.extend((len(visible), hidden[mark]) for mark in after.get(number, ()))
     return visible, starts, runs
 
 
@@ -1401,21 +1887,26 @@ def _find_hidden_words(visible, runs, position, spoken, at, ends):
     return None
 
 
-def _describe_hidden_words(read_chapter, chapters, segment_index, script_entries, chunk, matched_words):
+def _describe_hidden_words(read_chapter, chapters, segment_index, script_entries, chunk, matched_words, *,
+                           older_ruby=False):
     """Say what helps when the script holds words that the EPUB hides.
 
-    ``chapters`` are the (path, media type) pairs of the last synchronized
-    chapter and of those read after it. The mismatch is at ``segment_index``
-    of the last pair, or at that chapter's end for None, ``matched_words``
+    ``chapters`` are the (path, media type, legacy_joined) rows of the last
+    synchronized chapter and of those read after it. The mismatch is at
+    ``segment_index`` of the last row, or at that chapter's end for None, ``matched_words``
     into ``chunk``. Returns '' when hidden text does not explain it.
     """
     visible, starts, runs, offset = [], [], [], 0
     try:
-        for path, media_type in chapters:
+        scanned = [(*_scan_hidden_elements(read_chapter, *chapter, older_ruby=older_ruby), chapter[2])
+                   for chapter in chapters]
+        if not any(words for _, _, hidden, _, _ in scanned for words in hidden):
+            return ""
+        for chapter in scanned:
             offset = len(visible)
-            words, starts, hidden = _get_hidden_runs(read_chapter, path, media_type)
+            words, starts, hidden_runs = _place_hidden_runs(*chapter, older_ruby=older_ruby)
             visible.extend(words)
-            for place, hidden_words in hidden:
+            for place, hidden_words in hidden_runs:
                 if runs and runs[-1][0] == offset + place:
                     runs[-1][1].extend(hidden_words)
                 elif hidden_words:
@@ -1449,16 +1940,83 @@ def _describe_hidden_words(read_chapter, chapters, segment_index, script_entries
             words = words[:6] + ['...'] + words[-6:]
         note = (f"{' '.join(words)!r} in audio {chunks}, so the export leaves it out. "
                 f"Take it out of {those} and generate {whose} audio again")
-    return (f" The EPUB hides {note}. If an older version of the app imported this book, "
+    return (f"{_HIDDEN_WORDS_NOTE} {note}. If an older version of the app imported this book, "
             "you can also import it again and generate a new script.")
 
 
+_ALIGNMENT_EXACT_MAX_WORDS = 25_000
+_ALIGNMENT_EXACT_MAX_PAIRS = 600_000
+_ALIGNMENT_EXACT_MAX_DENSITY = 48
+_ALIGNMENT_SAMPLE_BUDGET = 120
+
+
+def _sample_alignment_windows(words, limit, windows=4):
+    """Return evenly spaced contiguous windows summing to at most ``limit`` words."""
+    if len(words) <= limit:
+        return [words]
+    if limit <= windows:
+        return [words[:limit]]
+    result = []
+    span = len(words)
+    base, extra = divmod(limit, windows)
+    for idx in range(windows):
+        size = base + (1 if idx < extra else 0)
+        if not size:
+            continue
+        start = 0 if windows == 1 else (span - size) * idx // (windows - 1)
+        result.append(words[start:start + size])
+    return result
+
+
 def get_word_alignment_score(source_words, script_words):
-    """Simple ratio via difflib; high only when texts genuinely agree."""
+    """Simple ratio via difflib; high only when texts genuinely agree.
+
+    Uses exact ``SequenceMatcher(..., autojunk=False)`` for normal book
+    paragraphs. When heavy token repetition or huge inputs would trigger
+    ``difflib``'s cubic blowup (#3763), scores proportional contiguous windows
+    independently (avoiding artificial seam matches) so refusal hints finish
+    in milliseconds.
+    """
     import difflib
+    from collections import Counter
+
     if not source_words and not script_words:
         return 1.0
-    return difflib.SequenceMatcher(None, source_words, script_words, autojunk=False).ratio()
+    if not source_words or not script_words:
+        return 0.0
+    if source_words == script_words:
+        return 1.0
+    source_counts = Counter(source_words)
+    script_counts = Counter(script_words)
+    pairs = sum(count * script_counts[word]
+                for word, count in source_counts.items()
+                if word in script_counts)
+    if not pairs:
+        return 0.0
+    total = len(source_words) + len(script_words)
+    max_len = max(len(source_words), len(script_words))
+    if (total <= _ALIGNMENT_EXACT_MAX_WORDS
+            and pairs <= _ALIGNMENT_EXACT_MAX_PAIRS
+            and pairs <= _ALIGNMENT_EXACT_MAX_DENSITY * max_len):
+        return difflib.SequenceMatcher(
+            None, source_words, script_words, autojunk=False).ratio()
+    limit_a = min(
+        len(source_words),
+        max(1, round(_ALIGNMENT_SAMPLE_BUDGET * len(source_words) / total)),
+    )
+    limit_b = min(len(script_words), max(1, _ALIGNMENT_SAMPLE_BUDGET - limit_a))
+    windows_a = _sample_alignment_windows(source_words, limit_a)
+    windows_b = _sample_alignment_windows(script_words, limit_b, windows=len(windows_a))
+    if len(windows_a) != len(windows_b):
+        windows_a = [source_words[:limit_a]]
+        windows_b = [script_words[:limit_b]]
+    matched = 0
+    sampled_total = 0
+    for win_a, win_b in zip(windows_a, windows_b, strict=True):
+        sampled_total += len(win_a) + len(win_b)
+        matcher = difflib.SequenceMatcher(None, win_a, win_b, autojunk=False)
+        matched += sum(block.size for block in matcher.get_matching_blocks())
+    return (2.0 * matched / sampled_total) if sampled_total else 0.0
 
 
 def _get_span_group(segment_words, first, script_words, cursor, *, carried=None,
@@ -1588,9 +2146,34 @@ def _get_title_prefixed_groups(insertions, skipped_labels, segment_index, segmen
     return found
 
 
+_JOINED_WORDS_NOTE = (
+    " The script has the same letters with other word breaks. If an older version of the app "
+    "imported this book, import it again and generate a new script.")
+
+
+def _describe_joined_words(segment_words, segment_index, spoken):
+    """Say so when the script has the EPUB's letters but other word breaks (#3702)."""
+    book = ''.join(word for words in segment_words[segment_index:segment_index + 20]
+                   for word in words)
+    said = ''.join(spoken)
+    if not said or not (book.startswith(said) or said.startswith(book)):
+        return ''
+    return _JOINED_WORDS_NOTE
+
+
 _TABLE_PARTS = {'table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th', 'caption'}
 _LIST_PARTS = {'ul', 'ol', 'dl', 'li', 'dt', 'dd'}
-_GROUP_CONTAINER_TAGS = _TABLE_PARTS | _LIST_PARTS
+_GROUP_CONTAINER_TAGS = _TABLE_PARTS | _LIST_PARTS | {'details', 'fieldset'}
+
+
+def _get_labels_before_words(labels, segment_words):
+    """Move the navigation labels of a silent ornament to the next segment with words, or to the end."""
+    moved = {}
+    for index, names in sorted((labels or {}).items()):
+        while index < len(segment_words) and not segment_words[index]:
+            index += 1
+        moved.setdefault(index, []).extend(names)
+    return moved
 
 
 def _get_structure_hint(elements):
@@ -1602,6 +2185,43 @@ def _get_structure_hint(elements):
     if tags & _LIST_PARTS:
         hints.append("Split the chunk between list items.")
     return " " + " ".join(hints) if hints else ""
+
+
+class _LazyWords:
+    """Compute spoken or script words per item on demand and cache each index."""
+    __slots__ = ("_items", "_extract", "_cache")
+
+    def __init__(self, items, extract):
+        self._items = items
+        self._extract = extract
+        self._cache = {}
+
+    def __len__(self):
+        return len(self._items)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(len(self._items)))]
+        if index < 0:
+            index += len(self._items)
+        if not 0 <= index < len(self._items):
+            raise IndexError(index)
+        words = self._cache.get(index)
+        if words is None:
+            words = self._extract(self._items[index])
+            self._cache[index] = words
+        return words
+
+    def __iter__(self):
+        for i in range(len(self._items)):
+            yield self[i]
+
+
+def _get_mismatch(message, chunk, words=0):
+    """Return a refusal that records how many chunks, and words of the next one, fitted before it."""
+    error = ValueError(message)
+    error.fitted = (chunk, words)
+    return error
 
 
 def map_spine_to_chunks(spine_segments, script_entries, *, start=0, threshold=None, require_full_coverage=False,
@@ -1677,12 +2297,13 @@ def map_spine_to_chunks(spine_segments, script_entries, *, start=0, threshold=No
         raise ValueError("There are no script entries with audio to synchronize.")
     if not isinstance(start, int) or start < 0 or start > len(script_entries):
         raise ValueError("Spine mapping cursor is invalid.")
-    script_words = [_get_script_words(entry["prepared_text"]) for entry in script_entries]
+    script_words = _LazyWords(script_entries, lambda entry: _get_script_words(entry["prepared_text"]))
     # EPUB text is compared as it would be spoken (#1844), the way every
     # script chunk was: prepared_text is already speech-prepared.
-    segment_words = [get_spoken_words(segment["text"]) for segment in spine_segments]
+    segment_words = _LazyWords(spine_segments, lambda segment: get_spoken_words(segment["text"]))
     inserted_titles = None
     skipped_labels = {}
+    optional_titles = _get_labels_before_words(optional_titles, segment_words)
     mapping = []
     cursor = start
     segment_index = -1
@@ -1733,10 +2354,10 @@ def map_spine_to_chunks(spine_segments, script_entries, *, start=0, threshold=No
             initial_consumed=consumed)
         if not members:
             first_text = next((s["text"] for s, w in zip(spine_segments, segment_words) if w), "")
-            raise ValueError(
+            raise _get_mismatch(
                 f"A script chunk continues past the end of the previous EPUB file, but the "
                 f"next file does not start with its remaining words (next file starts "
-                f"{first_text[:80]!r}).{_get_note(0, group_start, matched)}")
+                f"{first_text[:80]!r}).{_get_note(0, group_start, matched)}", group_start, matched)
         consumed.update(used)
         _append_group(members, group_start, group_end, True, still_open,
                       spoken_overrides=carry_overrides)
@@ -1768,9 +2389,9 @@ def map_spine_to_chunks(spine_segments, script_entries, *, start=0, threshold=No
                 if used and not get_spoken_words(mapped_text):
                     consumed.update(used)
                     continue
-            raise ValueError(
+            raise _get_mismatch(
                 f"No unambiguous synchronization for spine text: {segment['text'][:80]!r} "
-                f"(script exhausted)")
+                f"(script exhausted)", cursor)
         end_candidate = _match_chunks(source_words)
         mapped_spoken = None
         if end_candidate is None and source_normalizations:
@@ -1788,7 +2409,7 @@ def map_spine_to_chunks(spine_segments, script_entries, *, start=0, threshold=No
                     mapped_spoken = candidate_spoken
         if end_candidate is None and allow_joined_title and (title := segment.get("bodyless_title")):
             title_words = get_spoken_words(title)
-            labels = (optional_titles or {}).get(segment_index, ())
+            labels = optional_titles.get(segment_index, ())
             first_chunk = script_words[cursor]
             if (title_words and len(first_chunk) > len(title_words)
                     and first_chunk[:len(title_words)] == title_words
@@ -1807,7 +2428,7 @@ def map_spine_to_chunks(spine_segments, script_entries, *, start=0, threshold=No
             if not members and inserted_titles is None and get_inserted_titles is not None:
                 # A span can reach a label several chunks past the cursor.
                 # Cache the document's insertions independently of that cursor.
-                inserted_titles = get_inserted_titles()
+                inserted_titles = _get_labels_before_words(get_inserted_titles(), segment_words)
             if not members and allow_span and inserted_titles:
                 # A single chunk can cover the preceding paragraph, an
                 # inserted title and its paragraph. Require exact book order
@@ -1825,7 +2446,7 @@ def map_spine_to_chunks(spine_segments, script_entries, *, start=0, threshold=No
                 if still_open:
                     break
                 continue
-            titles = (optional_titles or {}).get(segment_index, ())
+            titles = optional_titles.get(segment_index, ())
             actual_titles = (inserted_titles or {}).get(segment_index, ())
             skipped = skipped_labels.get(segment_index, ())
             if any(get_spoken_words(label) == script_words[cursor]
@@ -1842,10 +2463,10 @@ def map_spine_to_chunks(spine_segments, script_entries, *, start=0, threshold=No
                 spine_segments=spine_segments,
                 source_normalizations=source_normalizations, initial_consumed=consumed)
             if len(prefixed) > 1:
-                raise ValueError(
+                raise _get_mismatch(
                     f"More than one navigation label fits the start of audio chunk "
                     f"{script_entries[cursor]['index'] + 1} in book order before spine text "
-                    f"{segment['text'][:80]!r}; refusing to choose one.")
+                    f"{segment['text'][:80]!r}; refusing to choose one.", cursor)
             if prefixed:
                 (members, group_end, used, group_overrides), = prefixed
                 consumed.update(used)
@@ -1862,19 +2483,23 @@ def map_spine_to_chunks(spine_segments, script_entries, *, start=0, threshold=No
             structure = _get_structure_hint(element.iter()) if element is not None else ""
             probe = [w for words in script_words[cursor:cursor + 3] for w in words]
             if len(probe) > len(source_words) and probe[:len(source_words)] == source_words:
-                raise ValueError(
+                raise _get_mismatch(
                     f"One script chunk spans multiple spine segments "
                     f"(first spine text {segment['text'][:80]!r} continues beyond one segment); "
                     f"supported mapping is one segment per contiguous chunk range "
                     f"— re-split the chunk or re-align the script.{structure}"
-                    f"{_get_note(segment_index, cursor)}")
+                    f"{_get_note(segment_index, cursor)}", cursor, len(source_words))
             hint = get_word_alignment_score(source_words, probe) if probe else 0.0
-            raise ValueError(
+            fitted = next((position for position, (book, spoken) in enumerate(zip(source_words, probe, strict=False))
+                           if book != spoken), min(len(source_words), len(probe)))
+            raise _get_mismatch(
                 f"No unambiguous synchronization for spine text: {segment['text'][:80]!r} "
                 f"(no exact contiguous normalized coverage; partial hint {hint:.2f}; "
                 f"{_describe_first_difference(source_words, probe)}, "
                 f"at audio chunk {script_entries[cursor]['index'] + 1} in book order){structure}"
-                f"{_get_note(segment_index, cursor)}")
+                f"{_get_note(segment_index, cursor)}"
+                f"{_describe_joined_words(segment_words, segment_index, script_words[cursor])}",
+                cursor, fitted)
         chunk_indexes = list(range(cursor, end_candidate))
         row = {"fragment": segment["fragment"], "text": segment["text"],
                "segment_index": segment_index,
@@ -1885,7 +2510,11 @@ def map_spine_to_chunks(spine_segments, script_entries, *, start=0, threshold=No
             row["spoken_text"] = mapped_spoken
         mapping.append(row)
         cursor = end_candidate
-    if cursor == start and not mapping and len(consumed) == initial_consumed_count:
+    for label in optional_titles.get(len(segment_words), ()):
+        if script_words[cursor:cursor + 1] == [get_spoken_words(label)]:
+            cursor += 1  # Only a silent ornament follows this title in its file.
+    if (cursor == start and not mapping and len(consumed) == initial_consumed_count
+            and not any(is_scene_break_ornament(segment["text"]) for segment in spine_segments)):
         raise ValueError("No spine text could be synchronized.")
     if require_full_coverage:
         used = {index for row in mapping for index in row["chunk_indexes"]}
@@ -2273,11 +2902,109 @@ def _normalize_retained_xhtml(raw, path):
 
 
 def _get_retained_xml_limit():
-    # Auxiliary XHTML/nav/NCX had no independent per-member limit on main.
-    # Keep them bounded by the existing archive budget, without imposing
-    # the mapped-spine or package/container limit on untouched resources.
+    """Tight per-member XML cap for auxiliary XHTML, navigation, and NCX reads."""
     from archive_utils import MAX_ARCHIVE_BYTES
-    return MAX_ARCHIVE_BYTES
+    return min(MAX_EPUB_READALOUD_XML_BYTES, MAX_ARCHIVE_BYTES)
+
+
+def _get_retained_css_limit():
+    """Tight per-member stylesheet cap for retained CSS reads."""
+    from archive_utils import MAX_ARCHIVE_BYTES
+    return min(MAX_EPUB_READALOUD_CSS_BYTES, MAX_ARCHIVE_BYTES)
+
+
+def _get_retained_svg_limit():
+    """Tight per-member cap for streaming SVG spine probes."""
+    from archive_utils import MAX_ARCHIVE_BYTES
+    return min(MAX_EPUB_READALOUD_SVG_BYTES, MAX_ARCHIVE_BYTES)
+
+
+def _get_retained_archive_limit():
+    """Tight cumulative expanded-byte cap for retained EPUB archives."""
+    from archive_utils import MAX_ARCHIVE_BYTES
+    return min(EPUB_MAX_EXPANDED_BYTES, MAX_ARCHIVE_BYTES)
+
+
+def _get_retained_member_limit():
+    """Tight member-count cap for retained EPUB archives."""
+    from archive_utils import MAX_ARCHIVE_MEMBERS
+    return min(EPUB_MAX_MEMBERS, MAX_ARCHIVE_MEMBERS)
+
+
+def _read_member_chunk(source, member, size):
+    """Wrap read_epub_member_chunk and translate Python 3.14+ ZstdError."""
+    try:
+        return read_epub_member_chunk(source, member, size)
+    except _EXTRA_CORRUPT_ZIP_ERRORS as error:
+        raise EpubCorruptStreamError('Corrupt EPUB ZSTANDARD stream') from error
+
+
+def _validate_max_ratio(max_ratio):
+    """Require a finite positive int or float expansion-ratio limit."""
+    if (isinstance(max_ratio, bool) or not isinstance(max_ratio, (int, float))
+            or not math.isfinite(max_ratio) or max_ratio <= 0):
+        raise ValueError("Retained EPUB expansion ratio limit must be finite and positive.")
+
+
+def _exceeds_expansion_ratio(expanded_bytes, compress_size, max_ratio):
+    """Compare expanded_bytes / max(1, compress_size) > max_ratio using exact arithmetic."""
+    denom_size = max(1, compress_size)
+    if isinstance(max_ratio, int):
+        return expanded_bytes > max_ratio * denom_size
+    num, den = max_ratio.as_integer_ratio()
+    return expanded_bytes * den > num * denom_size
+
+
+def _validate_zip_member_entry(info, *, allow_directory=False,
+                               max_ratio=EPUB_MAX_EXPANSION_RATIO):
+    """Validate one ZipInfo for mode, encryption, sizes, and declared ratio."""
+    _validate_max_ratio(max_ratio)
+    name = getattr(info, 'filename', None)
+    if not isinstance(name, str) or not name:
+        raise ValueError("Invalid EPUB archive member.")
+    file_size = info.file_size
+    compress_size = info.compress_size
+    if (isinstance(file_size, bool) or not isinstance(file_size, int) or file_size < 0
+            or isinstance(compress_size, bool) or not isinstance(compress_size, int)
+            or compress_size < 0):
+        raise ValueError("EPUB archive member has invalid size metadata: %s" % name)
+    if info.flag_bits & 0x1:
+        raise ValueError("EPUB archive member is unsafe or encrypted: %s" % name)
+    unix_mode = (info.external_attr >> 16) & 0o170000
+    is_dir = info.is_dir()
+    if is_dir and not allow_directory:
+        raise ValueError("EPUB archive member is a directory: %s" % name)
+    if is_dir and file_size != 0:
+        raise ValueError("Retained EPUB directory member must not carry payload bytes: %s" % name)
+    if unix_mode == stat.S_IFLNK:
+        raise ValueError("Retained EPUB member is a symlink: %s" % name)
+    if unix_mode == stat.S_IFIFO:
+        raise ValueError("Retained EPUB member is a FIFO: %s" % name)
+    allowed_modes = (0, stat.S_IFREG, stat.S_IFDIR) if allow_directory else (0, stat.S_IFREG)
+    if unix_mode not in allowed_modes or (not is_dir and unix_mode == stat.S_IFDIR):
+        raise ValueError("Retained EPUB member is not a regular file or directory: %s" % name)
+    if not is_dir and _exceeds_expansion_ratio(file_size, compress_size, max_ratio):
+        raise ValueError("Retained EPUB member has an excessive expansion ratio: %s" % name)
+
+
+def _preflight_readaloud_archive(infos, *, allow_large_audio=False):
+    """Enforce tight EPUB member count, expanded byte budget, and expansion ratios."""
+    from archive_utils import MAX_ARCHIVE_BYTES
+    if len(infos) > _get_retained_member_limit():
+        raise ValueError("Retained EPUB has too many members.")
+    total_expanded = 0
+    non_audio_expanded = 0
+    for info in infos:
+        _validate_zip_member_entry(info, allow_directory=True)
+        total_expanded += info.file_size
+        if not allow_large_audio or not info.filename.lower().endswith(('.mp3', '.m4a', '.mp4', '.ogg', '.opus')):
+            non_audio_expanded += info.file_size
+    archive_limit = _get_retained_archive_limit()
+    if allow_large_audio:
+        if total_expanded > MAX_ARCHIVE_BYTES or non_audio_expanded > archive_limit:
+            raise ValueError("Retained EPUB expands beyond the archive limit.")
+    elif total_expanded > archive_limit:
+        raise ValueError("Retained EPUB expands beyond the archive limit.")
 
 
 def _get_archive_member_index(infos):
@@ -2291,13 +3018,14 @@ def _get_archive_member_index(infos):
 def _read_archive_member_bounded(archive, name, max_bytes, *, member_index=None):
     """Read one archive member bounded BEFORE materialization.
 
-    Strict EPub name/unique/encrypted checks wrap the shared
-    ``archive_utils.read_zip_member_bounded`` loop so XML and
-    retained-asset reads cannot drift apart. Oversize members are
-    refused without ever holding more than ``max_bytes + 1``
-    decompressed bytes.
+    Strict EPUB name, uniqueness, mode, encryption, byte-limit, and
+    expansion-ratio checks guard a chunked read through
+    :func:`alexandria_alignment.read_epub_member_chunk` so oversize members,
+    symlinks/FIFOs, high-ratio bombs, and corrupt BZIP2 streams fail closed
+    without holding more than ``max_bytes + 1`` decompressed bytes.
     """
-    from archive_utils import read_zip_member_bounded
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+        raise ValueError("EPUB archive member byte limit must be a nonnegative integer.")
     if not isinstance(name, str) or not name:
         raise ValueError("Invalid EPUB archive member.")
     members = member_index if member_index is not None else _get_archive_member_index(archive.infolist())
@@ -2308,11 +3036,34 @@ def _read_archive_member_bounded(archive, name, max_bytes, *, member_index=None)
         raise ValueError("EPUB archive member is ambiguous: %s" % name)
     if not is_safe_epub_member_name(name):
         raise ValueError("Unsafe EPUB archive member: %s" % name)
-    if info.is_dir() or (info.flag_bits & 0x1):
-        raise ValueError("EPUB archive member is unsafe or encrypted: %s" % name)
-    raw = read_zip_member_bounded(archive, name, max_bytes)
+    _validate_zip_member_entry(info, allow_directory=False)
+    if info.file_size > max_bytes:
+        raise ValueError(f"archive member {name!r} exceeds {max_bytes}-byte limit")
+    read_cap = min(max_bytes, info.file_size)
+    chunks = bytearray()
+    with archive.open(info) as source:
+        while True:
+            step = min(64 * 1024, read_cap - len(chunks) + 1)
+            block = _read_member_chunk(source, info, step)
+            if not block:
+                break
+            chunks.extend(block)
+            if len(chunks) > max_bytes:
+                raise ValueError(f"archive member {name!r} exceeds {max_bytes}-byte limit")
+            if len(chunks) > info.file_size:
+                raise ValueError("EPUB archive member disagrees with its declared size: %s" % name)
+            if _exceeds_expansion_ratio(len(chunks), info.compress_size, EPUB_MAX_EXPANSION_RATIO):
+                raise ValueError("Retained EPUB member has an excessive expansion ratio: %s" % name)
+    raw = bytes(chunks)
     if len(raw) != info.file_size:
         raise ValueError("EPUB archive member disagrees with its declared size: %s" % name)
+    return raw
+
+
+def _read_archive_xml_bounded(archive, name, max_bytes, *, member_index=None):
+    """Read one bounded XML archive member and reject unsafe entity declarations."""
+    raw = _read_archive_member_bounded(archive, name, max_bytes, member_index=member_index)
+    _validate_raw_xml_entities(raw, name)
     return raw
 
 
@@ -2326,6 +3077,39 @@ def _get_validated_epub_language(metadata):
     return language
 
 
+def _validate_open_epub_stream(stream):
+    """Reject non-regular file descriptors (FIFOs/devices) and oversized streams."""
+    readalong_export = sys.modules.get("readalong_export")
+    max_retained_bytes = getattr(
+        readalong_export, "MAX_RETAINED_EPUB_BYTES", _DEFAULT_MAX_RETAINED_EPUB_BYTES)
+    fileno = getattr(stream, "fileno", None)
+    if callable(fileno):
+        try:
+            fd = fileno()
+        except (OSError, ValueError, io.UnsupportedOperation):
+            fd = None
+        if fd is not None:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError("Retained EPUB stream is not a regular file.")
+            if st.st_size > max_retained_bytes:
+                raise ValueError("Retained EPUB exceeds the regular-file size bound.")
+            return
+    seekable = getattr(stream, "seekable", None)
+    if callable(seekable) and not seekable():
+        raise ValueError("Retained EPUB stream is not seekable.")
+    seek = getattr(stream, "seek", None)
+    tell = getattr(stream, "tell", None)
+    if callable(seek) and callable(tell):
+        pos = tell()
+        try:
+            size = seek(0, os.SEEK_END)
+        finally:
+            seek(pos)
+        if size > max_retained_bytes:
+            raise ValueError("Retained EPUB exceeds the size bound.")
+
+
 def get_epub_language_from_path(retained_path):
     """Read dc:language from a retained EPUB path, bounded.
 
@@ -2335,21 +3119,22 @@ def get_epub_language_from_path(retained_path):
     """
     import zipfile as _zf
     import zlib as _zlib
-    import os as _os
     from contextlib import nullcontext
     try:
         import lzma as _lzma
         _malformed = (_zf.BadZipFile, ET.ParseError, RecursionError, KeyError,
-                      _zlib.error, _lzma.LZMAError)
+                      _zlib.error, _lzma.LZMAError, *_EXTRA_CORRUPT_ZIP_ERRORS)
     except ImportError:
         # An absent stdlib codec is an unsupported-read error, not corruption.
         _malformed = (_zf.BadZipFile, ET.ParseError, RecursionError, KeyError,
-                      _zlib.error)
-    if isinstance(retained_path, (str, _os.PathLike)):
+                      _zlib.error, *_EXTRA_CORRUPT_ZIP_ERRORS)
+    if isinstance(retained_path, (str, bytes, os.PathLike)):
         # Lazy import keeps the in-memory builder API free of an import cycle.
         from readalong_export import _open_retained_epub
-        source_context = _open_retained_epub(retained_path)
+        path_str = os.fsdecode(retained_path)
+        source_context = _open_retained_epub(path_str)
     else:
+        _validate_open_epub_stream(retained_path)
         source_context = nullcontext(retained_path)
     try:
         with source_context as source, _zf.ZipFile(source) as archive:
@@ -2364,72 +3149,50 @@ def get_epub_language_from_path(retained_path):
                          % str(error)[:256]) from error
 
 
-def _svg_has_text(stream, cancel_check=None, resource=None):
-    """Streaming SVG text probe with a custom no-tree XML target.
+def _svg_has_text(stream, cancel_check=None, resource=None, *,
+                  max_bytes=None, compress_size=None, member=None):
+    """Streaming SVG text probe with a bounded no-tree Expat parser.
 
-    Uses stdlib ``XMLParser`` with a lightweight target (never a
-    DOM/tree): text and tail characters are inspected as events
-    arrive, elements are not retained, and the stream is consumed
-    in 64 KiB chunks under the caller's archive-wide budget. A
-    ``<text>`` element (including nested ``tspan``/CDATA, which
-    surface as text data) with non-whitespace content returns
-    True; CDATA and entity text are delivered as data by the
-    parser. Malformed XML raises ET.ParseError to the caller; a declaration
-    Expat cannot honour raises ``EpubXmlEncodingError`` (the shared refusal),
-    which the SVG spine probe skips like any other malformed SVG.
-    The target retains no tree or text. Expat may still buffer a
-    single large XML token; chunked input is not a constant-memory
-    guarantee for arbitrary attributes or markup. UTF-32 and a decoded
-    U+0000 are refused by the shared markup decision before the stream is
-    fed, so they are named rather than skipped as malformed (#2448). A
-    truncated BOM-less UTF-16 member is refused by the whole-member read,
-    which this probe never performs: its bounded slice may end mid code unit
-    (review 6 NIT-2). An SVG spine item is never narrated, so
-    ``build_epub_readaloud`` skips a member refused here like a malformed
-    one, names it in ``skipped_spine_items`` and keeps the export (review
-    gate 2b MEDIUM-1).
+    Uses ``xml.parsers.expat`` with lightweight callbacks (never a
+    DOM/tree): text characters are inspected as events arrive, elements
+    are not retained, and the stream is consumed in 64 KiB chunks under
+    a tight per-member SVG byte cap (default :func:`_get_retained_svg_limit`)
+    and expansion-ratio guard. Internal DTD entity declarations are
+    validated by the shared :func:`_check_xml_entity_decl` policy and
+    quadratic entity amplification is rejected before Expat expands
+    attributes or text; bounded internal entities expand normally so
+    markup inside entities matches ``ET.XMLParser``, while
+    ``SkippedEntityHandler`` raises ``ET.ParseError`` on undeclared
+    external-DTD entities. Malformed XML raises ``ET.ParseError``; a declaration
+    Expat cannot honour raises ``EpubXmlEncodingError``.
     """
-    class _Target:
-        def __init__(self):
-            self.found = False
-            self.text_depth = 0
+    limit = _get_retained_svg_limit() if max_bytes is None else max_bytes
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError("SVG byte limit must be a positive integer.")
+    if compress_size is not None and (
+            isinstance(compress_size, bool) or not isinstance(compress_size, int) or compress_size < 0):
+        raise ValueError("SVG compressed size must be a nonnegative integer.")
 
-        def start(self, tag, attrs):
-            if tag.rsplit("}", 1)[-1] == "text":
-                self.text_depth += 1
+    def _read_chunk(size):
+        if member is not None:
+            return _read_member_chunk(stream, member, size)
+        try:
+            return stream.read(size)
+        except _EXTRA_CORRUPT_ZIP_ERRORS as error:
+            raise EpubCorruptStreamError('Corrupt EPUB ZSTANDARD stream') from error
 
-        def end(self, tag):
-            if tag.rsplit("}", 1)[-1] == "text":
-                self.text_depth -= 1
-
-        def data(self, data):
-            if self.text_depth and data and data.strip():
-                self.found = True
-
-        def close(self):
-            return None
-
-        def comment(self, text):
-            pass
-
-        def pi(self, target, text):
-            pass
-
-        def start_ns(self, prefix, uri):
-            pass
-
-        def end_ns(self, uri):
-            pass
-
-    target = _Target()
-    # Classify the declaration from the first stream chunk with the same
-    # shared decision the tree parser uses: Expat would hand punycode/idna/
-    # undefined to Python's codec and raise raw UnicodeError text. Read the
-    # classifier's own bound plus a UTF-8 BOM, so the probe's declaration
-    # extent is exactly the tree parser's and not a few bytes tighter (review
-    # 3 N4). The extra bytes only shift the following chunks.
-    chunk = stream.read(EPUB_XML_DECL_MAX_BYTES + 3)
+    label = f": {resource}" if resource else ""
+    first_limit = min(EPUB_XML_DECL_MAX_BYTES + 3, limit + 1)
+    chunk = _read_chunk(first_limit)
+    total_read = len(chunk)
+    if total_read > limit:
+        raise ValueError(f"SVG document exceeds {limit}-byte limit{label}.")
+    if compress_size is not None and _exceeds_expansion_ratio(
+            total_read, compress_size, EPUB_MAX_EXPANSION_RATIO):
+        raise ValueError(f"SVG document has an excessive expansion ratio{label}.")
     if chunk:
+        # Validate DTD entities before the markup refusal below can parse a damaged prefix.
+        _validate_raw_xml_entities(chunk, resource)
         # ``partial``: this is a bounded slice, so a BOM-less UTF-16 document
         # cut mid code unit is not truncated input (review 6 NIT-2).
         refusal = get_epub_markup_refusal(chunk, resource, partial=True)
@@ -2438,20 +3201,200 @@ def _svg_has_text(stream, cancel_check=None, resource=None):
         refusal = get_epub_declaration_refusal(chunk)
         if refusal is not None:
             raise refusal
-    # Streaming target, no tree retained. Use the tree reader's BOM rule.
-    parser = ET.XMLParser(target=target, encoding=get_epub_xml_parser_encoding(chunk))  # nosec B314
-    # Feed the FULL document before close: an early-found text
-    # element must not turn close() into an incomplete-document
-    # ParseError (which callers treat as malformed/tolerated).
+
+    # Determine stream decoding mode matching Expat so non-ASCII entity names
+    # (UTF-8, UTF-16, or declared single-byte codecs) match.
+    if chunk.startswith(codecs.BOM_UTF16_LE):
+        scan_codec, scan_skip = 'utf-16-le', 2
+    elif chunk.startswith(codecs.BOM_UTF16_BE):
+        scan_codec, scan_skip = 'utf-16-be', 2
+    elif b'\x00' in chunk[:64] and len(chunk) >= 2:
+        scan_codec = 'utf-16-le' if chunk[1] == 0 else 'utf-16-be'
+        scan_skip = 0
+    elif chunk.startswith(codecs.BOM_UTF8):
+        scan_codec, scan_skip = 'utf-8', 3
+    else:
+        declared, present, unterminated = get_epub_declared_encoding(chunk)
+        if present and declared and not unterminated and not is_unusable_epub_codec(declared):
+            codec_name = codecs.lookup(declared).name
+            scan_codec = 'utf-8' if codec_name in _UTF16_32_CODECS else codec_name
+        else:
+            scan_codec = 'utf-8'
+        scan_skip = 0
+    try:
+        scan_decoder = codecs.getincrementaldecoder(scan_codec)('replace')
+    except LookupError:
+        scan_codec = 'utf-8'
+        scan_decoder = codecs.getincrementaldecoder('utf-8')('replace')
+
+    found = False
+    text_depth = 0
+    entities = {}
+    entity_state = {"decls": 0, "value_bytes": 0, "str_entities": {}}
+    seen_attlist_attrs = set()
+    attlist_defaults = {}
+    entity_growth = 0
+    attlist_total_growth = 0
+    attlist_decls = attributes = emitted_chars = 0
+    entity_tail = ""
+    current_chunk_text = ""
+    current_window_tail = ""
+    max_entity_token = 0
+    chunk_start_offset = 0
+
+    def _scan_entity_growth(raw_slice):
+        nonlocal entity_growth, entity_tail, current_chunk_text, current_window_tail
+        if not raw_slice:
+            current_chunk_text = ""
+            current_window_tail = entity_tail
+            return
+        piece = scan_decoder.decode(raw_slice, False)
+        current_chunk_text = piece
+        window = entity_tail + piece
+        current_window_tail = window
+        if not any(entities.values()):
+            return
+        str_entities = entity_state["str_entities"]
+        for match in _XML_GENERAL_ENTITY_REF_RE.finditer(window):
+            if match.end() <= len(entity_tail):
+                continue
+            add = str_entities.get(match.group(1), 0)
+            if add:
+                entity_growth += add
+                if entity_growth > _MAX_XML_ENTITY_EXPANSION_BYTES:
+                    raise UnsafeXmlEntityError(
+                        f"XML entity expansion exceeds the safety limit{label}.")
+        entity_tail = window[-max_entity_token:] if max_entity_token else ""
+
+    def start_element(tag, attrs):
+        nonlocal text_depth, entity_growth, attlist_total_growth, attributes
+        attributes += len(attrs)
+        if attributes > _get_attribute_limit(total_read):
+            raise UnsafeXmlEntityError(
+                f"XML ATTLIST default expansion exceeds the safety limit{label}.")
+        local = tag.rsplit("}", 1)[-1]
+        add = attlist_defaults.get(local, 0)
+        if add:
+            attlist_total_growth += add
+            if any(entities.values()) or add >= _XML_ATTLIST_LITERAL_MIN_BYTES:
+                entity_growth += add
+                if entity_growth > _MAX_XML_ENTITY_EXPANSION_BYTES:
+                    raise UnsafeXmlEntityError(
+                        f"XML entity expansion exceeds the safety limit{label}.")
+            if attlist_total_growth > max(_MAX_XML_ENTITY_EXPANSION_BYTES, total_read * 2):
+                raise UnsafeXmlEntityError(
+                    f"XML ATTLIST default expansion exceeds the safety limit{label}.")
+        if local == "text":
+            text_depth += 1
+
+    def end_element(tag):
+        nonlocal text_depth
+        if tag.rsplit("}", 1)[-1] == "text":
+            text_depth -= 1
+
+    def char_data(data):
+        nonlocal found, emitted_chars
+        if entities:
+            emitted_chars += len(data.encode("utf-8"))
+            if emitted_chars > total_read + max(_MAX_XML_ENTITY_EXPANSION_BYTES, total_read * 2):
+                raise UnsafeXmlEntityError(
+                    f"XML entity expansion exceeds the safety limit{label}.")
+        if text_depth and data and data.strip():
+            found = True
+
+    def skipped_entity(name, is_parameter_entity):
+        if is_parameter_entity:
+            return
+        # Undeclared, for example &nbsp; under an external DTD: malformed, as in the tree parser.
+        raise ET.ParseError(f"undefined entity &{name};{label}")
+
+    def entity_decl(name, is_parameter_entity, value, _base, system_id, public_id, notation_name):
+        nonlocal max_entity_token, entity_growth, entity_tail
+        is_new = name not in entity_state["str_entities"]
+        _check_xml_entity_decl(
+            entities, entity_state, name, is_parameter_entity, value,
+            system_id, public_id, notation_name, resource)
+        if is_parameter_entity:
+            return
+        max_entity_token = max(max_entity_token, len(name) + 2)
+        add = entity_state["str_entities"].get(name, 0)
+        if is_new and add > 0:
+            refs = current_chunk_text.count(f"&{name};")
+            if refs:
+                entity_growth += refs * add
+                if entity_growth > _MAX_XML_ENTITY_EXPANSION_BYTES:
+                    raise UnsafeXmlEntityError(
+                        f"XML entity expansion exceeds the safety limit{label}.")
+            entity_tail = current_window_tail[-max_entity_token:] if max_entity_token else ""
+
+    def attlist_decl(elname, attname, _typ, default, _required):
+        nonlocal attlist_decls
+        attlist_decls += 1
+        if attlist_decls > _MAX_XML_ATTRIBUTE_DECLARATIONS:
+            raise UnsafeXmlEntityError(f"XML document declares too many attributes{label}.")
+        if default is None:
+            return
+        key = (elname, attname)
+        if key in seen_attlist_attrs:
+            return
+        seen_attlist_attrs.add(key)
+        local = elname.rsplit(":", 1)[-1]
+        dbytes = len(default.encode("utf-8")) + max(
+            0, len(attname.encode("utf-8")) - _XML_ATTLIST_FREE_NAME_BYTES)
+        total = attlist_defaults.get(local, 0) + dbytes
+        attlist_defaults[local] = total
+        if total > _MAX_XML_ENTITY_EXPANSION_BYTES:
+            raise UnsafeXmlEntityError(
+                f"XML ATTLIST default expansion exceeds the safety limit{label}.")
+
+    parser = expat.ParserCreate(
+        encoding=get_epub_xml_parser_encoding(chunk),
+        namespace_separator="}",
+    )
+    _tighten_expat_amplification(parser)
+    # Expat 2.6 delays a long token. The entity handler could then run megabytes
+    # after its declaration, and the references in between would go uncounted.
+    if hasattr(parser, "SetReparseDeferralEnabled"):
+        parser.SetReparseDeferralEnabled(False)
+    parser.StartElementHandler = start_element
+    parser.EndElementHandler = end_element
+    parser.CharacterDataHandler = char_data
+    parser.EntityDeclHandler = entity_decl
+    parser.AttlistDeclHandler = attlist_decl
+    parser.SkippedEntityHandler = skipped_entity
+
+    # Feed the FULL document before final Parse(b"", True): an early-found text
+    # element must not turn close into an incomplete-document ParseError.
     try:
         while True:
             if cancel_check is not None and cancel_check():
-                raise ValueError("EPUB read-aloud cancelled.")
+                raise _ExportCancelledError("EPUB read-aloud cancelled.")
             if not chunk:
                 break
-            parser.feed(chunk)
-            chunk = stream.read(64 * 1024)
-        parser.close()
+            scan_slice = chunk[scan_skip:] if chunk_start_offset == 0 and scan_skip else chunk
+            _scan_entity_growth(scan_slice)
+            parser.Parse(chunk, False)
+            chunk_start_offset += len(chunk)
+            # Growing reads keep the time linear when one token spans many of them.
+            next_limit = min(max(64 * 1024, min(total_read // 2, 1024 * 1024)),
+                             limit - total_read + 1)
+            chunk = _read_chunk(next_limit)
+            total_read += len(chunk)
+            if total_read > limit:
+                raise ValueError(f"SVG document exceeds {limit}-byte limit{label}.")
+            if (compress_size is not None
+                    and _exceeds_expansion_ratio(
+                        total_read, compress_size, EPUB_MAX_EXPANSION_RATIO)):
+                raise ValueError(f"SVG document has an excessive expansion ratio{label}.")
+        parser.Parse(b"", True)
+    except expat.ExpatError as error:
+        if error.code == _EXPAT_AMPLIFICATION_ERROR or 'amplification' in str(error).lower():
+            raise UnsafeXmlEntityError(
+                f"XML entity expansion exceeds the safety limit{label}.") from error
+        parse_error = ET.ParseError(str(error))
+        parse_error.code = error.code
+        parse_error.position = (error.lineno, error.offset)
+        raise parse_error from error
     except (LookupError, ValueError) as error:
         # An Expat refusal class that remains (an unknown name or a codec it
         # cannot stream) is the same malformed input as at the tree sites, so
@@ -2460,43 +3403,65 @@ def _svg_has_text(stream, cancel_check=None, resource=None):
         if refusal is not None:
             raise refusal from error
         raise
-    return target.found
+    return found
 
 
-def _stream_retained_member(source_archive, out_archive, name, cancel_check=None):
-    """Stream one retained asset with a known-size ZipInfo.
+def _stream_retained_member(source_archive, out_archive, name, cancel_check=None,
+                            *, max_bytes=None, max_ratio=EPUB_MAX_EXPANSION_RATIO,
+                            compress_type=zipfile.ZIP_DEFLATED):
+    """Stream one retained asset with known-size ZipInfo and ratio/size caps.
 
     Supplying the declared ``file_size`` lets zipfile choose ZIP64
     headers correctly for large members (the supported known-size
     API); unknown-size streaming would fail above ZIP64_LIMIT.
-    Payload is copied in 1 MiB chunks with cancellation polls —
-    never a whole-asset RAM copy.
+    Payload is copied in 1 MiB chunks with cancellation polls, byte-budget
+    checks, and per-chunk expansion-ratio enforcement — never a whole-asset
+    RAM copy.
     """
+    if not isinstance(name, str) or not name or not is_safe_epub_member_name(name):
+        raise ValueError("Unsafe EPUB archive member: %s" % name)
+    budget = _get_retained_archive_limit() if max_bytes is None else max_bytes
+    if isinstance(budget, bool) or not isinstance(budget, int) or budget < 0:
+        raise ValueError("Retained EPUB stream budget must be a nonnegative integer.")
+    _validate_max_ratio(max_ratio)
     info = source_archive.getinfo(name)
+    _validate_zip_member_entry(info, allow_directory=False, max_ratio=max_ratio)
+    if info.file_size > budget:
+        raise ValueError("Retained EPUB expands beyond the archive limit.")
     zinfo = zipfile.ZipInfo(name, date_time=info.date_time)
-    zinfo.compress_type = zipfile.ZIP_DEFLATED
+    zinfo.compress_type = compress_type
     zinfo.file_size = info.file_size
     zinfo.compress_size = 0
     zinfo.header_offset = 0
     zinfo.internal_attr = info.internal_attr
     zinfo.external_attr = info.external_attr
     zinfo.create_system = info.create_system
+    copy_cap = min(info.file_size, budget)
     with source_archive.open(info) as src, out_archive.open(
             zinfo, 'w', force_zip64=info.file_size > zipfile.ZIP64_LIMIT) as dst:
         copied = 0
         while True:
             if cancel_check is not None and cancel_check():
-                raise ValueError("EPUB read-aloud cancelled.")
-            block = src.read(1024 * 1024)
+                raise _ExportCancelledError("EPUB read-aloud cancelled.")
+            step = min(1024 * 1024, copy_cap - copied + 1)
+            block = _read_member_chunk(src, info, step)
             if not block:
                 break
             copied += len(block)
+            if copied > info.file_size:
+                raise ValueError("EPUB archive member disagrees with its declared size: %s" % name)
+            if copied > budget:
+                raise ValueError("Retained EPUB expands beyond the archive limit.")
+            if _exceeds_expansion_ratio(copied, info.compress_size, max_ratio):
+                raise ValueError("Retained EPUB member has an excessive expansion ratio: %s" % name)
             dst.write(block)
         if copied != info.file_size:
             raise ValueError("EPUB archive member disagrees with its declared size: %s" % name)
+    return copied
 
 
-def _inline_events(element, excluded=_XHTML_EXCLUDE, *, skip_titles=False, in_svg=False):
+def _inline_events(element, excluded=_XHTML_EXCLUDE, *, skip_titles=False, in_svg=False,
+                   legacy_joined=False):
     """Flatten one segment element into text/open/close/atom events.
 
     Block or container descendants make the structure ambiguous for
@@ -2514,6 +3479,7 @@ def _inline_events(element, excluded=_XHTML_EXCLUDE, *, skip_titles=False, in_sv
     """
     events = []
     labels = ForeignLabelSpacing(html=excluded is _EXCLUDE_METADATA)
+    flow_blocks = _LEGACY_FLOW_BLOCKS if legacy_joined else _FLOW_BLOCKS
 
     def add_text(value, in_ruby):
         # Soft spaces count in sentence offsets but have no source to clone.
@@ -2553,14 +3519,15 @@ def _inline_events(element, excluded=_XHTML_EXCLUDE, *, skip_titles=False, in_sv
                 # the span output matches origin/main on the tree with the
                 # hidden subtrees physically removed (only the tail stays).
                 pass
-            elif tag in _FLOW_BLOCKS:
+            elif tag in flow_blocks:
                 raise ValueError(
                     "Sentence spans are unsupported inside a coarsened "
                     "container with nested blocks; refusing to guess.")
             elif _is_textless_element(child):
                 if not in_ruby and (excluded is _XHTML_BODY_EXCLUDE or excluded is _EXCLUDE_METADATA):
                     mark_empty_boundaries(child, depth + 1)
-                kind = "break" if _is_xhtml_break(child.tag, excluded) else "atom"
+                kind = ("break" if _is_xhtml_break(child.tag, excluded, legacy_joined=legacy_joined)
+                        else "atom")
                 events.append((kind, child))
             else:
                 # Keep every source character for cloning, but let only
@@ -2572,9 +3539,13 @@ def _inline_events(element, excluded=_XHTML_EXCLUDE, *, skip_titles=False, in_sv
                             child, excluded, skip_titles=skip_titles, in_svg=in_svg))
                     if space:
                         events.append(("space", None))
+                if not legacy_joined and tag == 'option':
+                    events.append(("space", None))
                 events.append(("open", child))
                 walk(child, depth + 1, in_ruby or ruby, in_svg)
                 events.append(("close", child))
+                if not legacy_joined and tag == 'option':
+                    events.append(("space", None))
             if child.tail:
                 add_text(child.tail, in_ruby)
         if not in_ruby:
@@ -2773,7 +3744,8 @@ _SPAN_WRAP_REFUSED_TAGS = {'li', 'dt', 'dd', 'tr', 'td', 'th', 'caption', 'thead
 _SPAN_SPLIT_TAGS = {'div', 'section', 'article', 'main', 'aside', 'blockquote'}
 # Containers whose content model accepts a <div> wrapper.
 _SPAN_WRAP_PARENT_TAGS = {'body', 'div', 'section', 'article', 'main', 'header', 'footer',
-                          'aside', 'blockquote', 'figure', 'nav', 'fieldset'}
+                          'aside', 'blockquote', 'figure', 'nav', 'fieldset',
+                          'center', 'details', 'form', 'search', 'dialog'}
 
 
 def _apply_span_group_wrappers(root, segments, mapping, assigned, excluded=_XHTML_EXCLUDE):
@@ -2996,7 +3968,8 @@ def _merge_svg_sentence_spans(spans_out, indexed, excluded=_XHTML_EXCLUDE):
 
 def _sentence_rows_for_segment(segment, row, script_entries, aligned_rows,
                                sample_rate, next_id, emitted_ids,
-                               cancel_check=None, clone_budget=None, excluded=_XHTML_EXCLUDE):
+                               cancel_check=None, clone_budget=None, excluded=_XHTML_EXCLUDE,
+                               legacy_joined=False):
     """Split one segment into sentence rows using actual aligned tokens."""
     element = segment["element"]
     if row.get("wordless"):
@@ -3007,7 +3980,8 @@ def _sentence_rows_for_segment(segment, row, script_entries, aligned_rows,
         events = _inline_events(
             element, excluded,
             skip_titles=bool(segment.get("skip_titles")),
-            in_svg=bool(segment.get("in_svg")))
+            in_svg=bool(segment.get("in_svg")),
+            legacy_joined=legacy_joined)
         flat = "".join(value if kind == "text" else " "
                        for kind, value in events if kind in ("text", "break", "space"))
     except ValueError:
@@ -3257,19 +4231,19 @@ def get_readaloud_navigation_points(archive, manifest, opf_path, spine, *, toc_s
         # A contradicted declaration can lose its spoken titles yet still
         # export as UTF-8. Test the same bytes we would retain before deciding
         # to discard a page or warn that it cannot be published.
-        raw = _read_archive_member_bounded(archive, path, _get_retained_xml_limit())
+        raw = _read_archive_xml_bounded(archive, path, _get_retained_xml_limit())
         try:
             raw = prepare_navigation(raw, path)
             page = _normalize_retained_xhtml(raw, path)
             # Filling a readable page from the NCX serializes it before
             # the doctype is added. Only a malformed page can be replaced.
             if malformed:
-                root = parse_epub_xml(_ensure_html5_doctype(page), path)
+                root = _parse_safe_epub_xml(_ensure_html5_doctype(page), path)
                 toc = get_toc_navigation(root)
                 toc_status = get_readaloud_toc_status([toc], []) if toc is not None else 'no_usable_toc_entries'
             elif ncx_selected:
                 # The NCX fill parses the page before replacing its list.
-                parse_epub_xml(page, path)
+                _parse_safe_epub_xml(page, path)
             elif toc_status == 'links':
                 # Link repairs can serialize away the DTD before validation.
                 retained = set(archive.namelist()) - omitted
@@ -3342,7 +4316,7 @@ def validate_readaloud_link(nav_path, href, names, *, resolver=None):
 
 def _parse_built_xhtml(raw, path):
     try:
-        return parse_epub_xml(raw, path)
+        return _parse_safe_epub_xml(raw, path)
     except (ET.ParseError, EpubXmlEncodingError) as error:
         raise ValueError("Built EPUB XHTML is malformed.") from error
 
@@ -3360,12 +4334,15 @@ def validate_epub_readaloud(archive_bytes):
     if not isinstance(archive_bytes, bytes) or not archive_bytes:
         raise ValueError("Built EPUB is empty.")
     with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
-        member_index = _get_archive_member_index(archive.infolist())
+        infos = archive.infolist()
+        member_index = _get_archive_member_index(infos)
         names = archive.namelist()
         if not names or names[0] != 'mimetype':
             raise ValueError("Built EPUB mimetype must be first.")
         if len(names) != len(set(names)):
             raise ValueError("Built EPUB has duplicate members.")
+        _preflight_readaloud_archive(infos, allow_large_audio=True)
+        _validate_archive_package_entities(archive, member_index)
         opf_path, package = get_epub_package(
             archive, max_xml_bytes=MAX_PUBLICATION_XML_BYTES, require_unique=True)
         namespace = package.tag.split('}')[0] + '}' if '}' in package.tag else ''
@@ -3525,10 +4502,10 @@ def validate_epub_readaloud(archive_bytes):
         for smil_id, xhtml_path in smil_id_to_path.items():
             smil_path = manifest[smil_id][0]
             raw = _read_archive_member_bounded(
-                archive, smil_path, MAX_EPUB_READALOUD_XML_BYTES, member_index=member_index)
+                archive, smil_path, _get_retained_xml_limit(), member_index=member_index)
             try:
                 # size-bounded archive member.
-                smil_root = parse_epub_xml(raw, smil_path)
+                smil_root = _parse_safe_epub_xml(raw, smil_path)
             except (ET.ParseError, EpubXmlEncodingError) as error:
                 raise ValueError("Built EPUB SMIL is malformed.") from error
             if not smil_root.get('version'):
@@ -3614,7 +4591,7 @@ def validate_epub_readaloud(archive_bytes):
         if _parse_clock_ms(unrefined[0].text or '') != sum(per_smil_ms.values()):
             raise ValueError("Built EPUB publication duration must equal overlay sum.")
         clip_events.sort(key=lambda row: (row[0], row[1], row[2]))
-        for prev, cur in zip(clip_events, clip_events[1:]):
+        for prev, cur in pairwise(clip_events):
             if cur[0] == prev[0]:
                 continue
             if cur[1] < prev[2]:
@@ -3698,17 +4675,17 @@ def _read_ncx_points(archive, manifest, opf_path, ncx_id, resolver=None, *, prep
     member_index = _get_archive_member_index(archive.infolist())
     if ncx_path not in member_index:
         return []
-    raw = _read_archive_member_bounded(
+    raw = _read_archive_xml_bounded(
         archive, ncx_path, _get_retained_xml_limit(), member_index=member_index)
     if prepare_navigation is get_epub_navigation_export_bytes:
-        read = partial(_read_archive_member_bounded, archive, max_bytes=_get_retained_xml_limit(),
+        read = partial(_read_archive_xml_bounded, archive, max_bytes=_get_retained_xml_limit(),
                        member_index=member_index)
         prepare_navigation = partial(prepare_navigation, evidence=EpubNavigationEvidence(
             read, resolver, manifest, None))
     raw = prepare_navigation(raw, ncx_path)
     try:
         # The bounded NCX uses the same strict multi-byte retry as a nav.
-        root = parse_epub_xhtml_chapter(
+        root = _parse_safe_epub_xhtml_chapter(
             raw, ncx_path,
             errors='strict', package=True)
     except EpubMarkupRefusal:
@@ -4141,7 +5118,7 @@ def _repair_recovered_nav_links(nav_bytes, nav_path, resolver, *, retained_names
                                 fallback_chapters=()):
     """Repair paths, keep usable groups and drop links to missing files."""
     try:
-        root = parse_epub_xml(nav_bytes, nav_path)
+        root = _parse_safe_epub_xml(nav_bytes, nav_path)
     except (ET.ParseError, EpubXmlEncodingError):
         return nav_bytes
     nav_dir = _opf_dir(nav_path)
@@ -4259,9 +5236,13 @@ def _repair_recovered_nav_links(nav_bytes, nav_path, resolver, *, retained_names
     return ('<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE html>\n' + nav_xml).encode("utf-8")
 
 
+class _ExportCancelledError(ValueError):
+    """Cancellation signal that fallback ValueError handlers must never catch."""
+
+
 def _ensure_not_cancelled(cancel_check):
     if cancel_check is not None and cancel_check():
-        raise ValueError("EPUB read-aloud cancelled.")
+        raise _ExportCancelledError("EPUB read-aloud cancelled.")
 
 
 def _check_untyped_omissions(package, opf_path, manifest, omitted_ids, omitted_paths,
@@ -4342,7 +5323,7 @@ def _check_untyped_omissions(package, opf_path, manifest, omitted_ids, omitted_p
         data = output_members[path]
         if re.search(br"<\?(?!xml\s)|<!ENTITY|<!DOCTYPE(?! html>)", data, re.I):
             refuse(f"{path} contains additional XML dependencies")
-        root = parse_epub_xml(data, path)
+        root = _parse_safe_epub_xml(data, path)
         for node in root.iter():
             if node.tag not in allowed_tags or set(node.attrib) - attrs:
                 refuse(f"{path} contains markup whose dependencies cannot be verified")
@@ -4361,17 +5342,191 @@ def _check_untyped_omissions(package, opf_path, manifest, omitted_ids, omitted_p
                     refuse(f"{path} references {resolved}")
 
 
-def build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, script_entries,
-                         cancel_check=None, aligned_rows=None, source_normalizations=None):
-    """Build a source-preserving EPUB 3 read-aloud archive.
+def _get_clearer_refusal(refusal, older):
+    """Return the refusal of the new or of the older reading that helps the user more."""
+    # Where only the old word breaks stop the new reading, the old
+    # reading goes on to the place that really differs.
+    # Only the old reading can match hidden words that are glued too.
+    if (_JOINED_WORDS_NOTE in str(refusal)
+            or _HIDDEN_WORDS_NOTE in str(older) and _HIDDEN_WORDS_NOTE not in str(refusal)):
+        return older
+    return refusal
+
+
+def _get_further_refusal(refusal, older):
+    """Return the refusal of the ruby rule that fits more of the script."""
+    fitted, older_fitted = (getattr(error, "fitted", None) for error in (refusal, older))
+    # A refusal without this mark comes after every word has fitted.
+    if fitted is not None and (older_fitted is None or older_fitted > fitted):
+        return older
+    return _get_clearer_refusal(refusal, older)
+
+
+def _get_xhtml_book(archive_bytes, cancel_check=None, on_warning=None):
+    """Return the book with its HTML chapters as XHTML, or None if it has none."""
+    opf_path, package, namespace, _manifest, spine, _meta = get_spine_documents(archive_bytes)
+    items = {item.get('id'): item for item in package.findall(namespace + 'manifest/' + namespace + 'item')}
+    buffer = io.BytesIO(archive_bytes)
+    written, stylesheets = {}, {}
+    with zipfile.ZipFile(buffer, 'a') as archive, Html5Reader() as html5_reader:
+        member_index = _get_archive_member_index(archive.infolist())
+        read = partial(_read_archive_member_bounded, archive, member_index=member_index)
+
+        def get_stylesheet(chapter_dir, href):
+            # A name in capitals selects nothing in XHTML. Other chapters may
+            # use the stylesheet as it is, so link to a copy (#3651).
+            try:
+                parsed = split_epub_href(href.strip())
+                if parsed is None or parsed.scheme or parsed.netloc or not parsed.path:
+                    return href
+                path = _resolve_uri_path(parsed.path, chapter_dir, 'stylesheet link')
+                if path not in stylesheets:
+                    css = read(path, _get_retained_css_limit()).decode('utf-8-sig')
+                    copy = get_xhtml_stylesheet(css)
+                    stylesheets[path] = path
+                    if copy != css:
+                        stylesheets[path] = _stepped_path(path, {*member_index, *written})
+                        written[stylesheets[path]] = copy.encode('utf-8')
+                        item_id = _fresh_id(items, 'aa2-css')
+                        items[item_id] = ET.SubElement(package.find(namespace + 'manifest'), namespace + 'item', {
+                            'id': item_id, 'media-type': 'text/css',
+                            'href': _relative_to_opf(stylesheets[path], _opf_dir(opf_path))})
+            except (KeyError, ValueError):
+                return href
+            return href if stylesheets[path] == path else _encode_uri_path(
+                posixpath.relpath(stylesheets[path], chapter_dir or '.'))
+
+        for item in spine:
+            _ensure_not_cancelled(cancel_check)
+            path = item['path']
+            if item['linear'] is False:
+                continue
+            media_type = item['media_type'] or ''
+            if (not is_html_document(media_type)
+                    or get_normalized_media_type(media_type) == XHTML_MEDIA_TYPE):
+                continue
+            raw = _read_archive_xml_bounded(
+                archive, path, _get_retained_xml_limit(), member_index=member_index)
+            chapter = html5_reader.get_chapter(
+                raw, media_type, path, on_warning=on_warning,
+                get_stylesheet=partial(get_stylesheet, posixpath.dirname(path)))
+            if chapter is not None:
+                written[path] = chapter.xhtml
+                items[item['idref']].set('media-type', XHTML_MEDIA_TYPE)
+        if not written:
+            return None
+        written[opf_path] = ET.tostring(package, encoding='utf-8', xml_declaration=True)
+        for path, data in written.items():
+            if path in member_index:
+                archive.filelist.remove(archive.NameToInfo.pop(path))
+            archive.writestr(path, data)
+    return buffer.getvalue()
+
+
+def build_epub_readaloud(*, script_entries, **inputs):
+    """Build a source-preserving EPUB 3 read-aloud archive (see _build_from_either_html).
+
+    A book that was cut before #3831 has takes with other words, such as
+    "star" for "――☆――". If the EPUB does not fit today's words, both are read
+    the way they were then. This takes as long again, so a book that reads the
+    same both ways is refused at once.
+    """
+    from speech_policy import SIGNS_OF_3768
+    from speech_text import get_speech_normalization
+    texts = {}
+    today = _matched_book.set((True, texts))
+    try:
+        return _build_from_either_html(script_entries=script_entries, **inputs)
+    except _ExportCancelledError:
+        raise
+    except ValueError as refusal:
+        former = get_former_entries(script_entries)
+        former_texts = {text: get_speech_normalization(text, SIGNS_OF_3768)["text"] for text in texts}
+        if (former, former_texts) == (script_entries, texts):
+            raise
+        _matched_book.set((SIGNS_OF_3768, former_texts))
+        try:
+            return _build_from_either_html(script_entries=former, **inputs)
+        except _ExportCancelledError:
+            raise
+        except ValueError:
+            raise refusal from None
+    finally:
+        _matched_book.reset(today)
+
+
+def _build_from_either_html(*, retained_epub_bytes, cancel_check=None, **options):
+    """Build the archive with the sign rules of :data:`_matched_book`.
 
     retained_epub_bytes: exact bytes from the upload retention.
+    The other arguments and the result: see :func:`_build_epub_readaloud`.
+
+    ``text/html`` chapters are read as a browser reads them. An older script,
+    or one made without the HTML parser, can have the words of the older
+    reading, so a book that does not fit is read again as it is.
+    """
+    build = partial(_build_by_either_ruby_rule, cancel_check=cancel_check, **options)
+    book, refusal, warnings = None, None, []
+    try:
+        book = _get_xhtml_book(retained_epub_bytes, cancel_check, warnings.append)
+        if book is not None:
+            epub_bytes, report = build(retained_epub_bytes=book)
+            report['source_sha256'] = hashlib.sha256(retained_epub_bytes).hexdigest()
+            return epub_bytes, report
+    except _ExportCancelledError:
+        raise
+    except Exception as error:
+        refusal = error
+        if not isinstance(error, ValueError):  # a fault of the app, and not a book that does not fit
+            logging.getLogger("AlexandriaUI").warning("The export reads the HTML chapters as they are.", exc_info=error)
+    try:
+        return build(retained_epub_bytes=retained_epub_bytes)
+    except _ExportCancelledError:
+        raise
+    except ValueError as error:
+        if isinstance(refusal, ValueError) and book is not None:
+            error = _get_clearer_refusal(refusal, error)
+        if warnings:
+            error.args = (f'{error} ({warnings[0]})',)
+        raise error from None
+
+
+def _build_by_either_ruby_rule(**options):
+    """Build with today's ruby rule, then with the rule from before #4019.
+
+    One version of the app read the whole book, so one rule fits its whole
+    script. A chapter alone cannot tell: its new reading can equal the
+    navigation label that an older script speaks before the old words.
+    """
+    decomposed = []
+    try:
+        return _build_epub_readaloud(on_decomposed_reading=decomposed.append, **options)
+    except _ExportCancelledError:
+        raise
+    except ValueError as refusal:
+        if not decomposed:
+            raise
+        try:
+            return _build_epub_readaloud(older_ruby=True, **options)
+        except _ExportCancelledError:
+            raise
+        except ValueError as older:
+            raise _get_further_refusal(refusal, older) from None
+
+
+def _build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, script_entries,
+                          cancel_check=None, aligned_rows=None, source_normalizations=None,
+                          older_ruby=False, on_decomposed_reading=None):
+    """Build the archive from the chapters as they are.
+
     audio_bytes: exported MP3 bytes bound to the sidecar timeline.
     script_entries: [{index, prepared_text, start_frame, end_frame}]
     aligned_rows: optional (Qwen mode) list parallel to script_entries;
         each entry is {"tokens": [{text, start_time, end_time}]} with
         row-relative seconds. Spoken rows require tokens. Wordless rows
         use their recorded frame bounds. None keeps chunk timing.
+    older_ruby: read every chapter by the ruby rule from before #4019.
+    on_decomposed_reading: called with the path of each chapter that this rule reads differently.
     Returns (epub_bytes, report).
     """
     if not script_entries:
@@ -4411,13 +5566,119 @@ def build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, sc
     cursor = 0
     carry = None  # a span group the previous spine document left open
     consumed_normalizations = set()
-    read_chapter = partial(get_xhtml_segments, retained_epub_bytes, declared_paths=declared_paths,
-                           package_path=opf_path, legacy_bodyless_root=aligned_rows is None)
+    def read_chapter(path, *, media_type, legacy_joined=False):
+        root, segments, full = get_xhtml_segments(
+            retained_epub_bytes, path, media_type=media_type, declared_paths=declared_paths,
+            package_path=opf_path, legacy_bodyless_root=aligned_rows is None, legacy_joined=legacy_joined)
+        if older_ruby:
+            segments = _get_older_ruby_segments(segments, media_type, legacy_joined=legacy_joined)
+        return root, segments, full
+
     recent_chapters = []  # the last synchronized one and those read after it
 
     def get_hidden_note(segment_index, chunk, matched_words):
         return _describe_hidden_words(read_chapter, recent_chapters, segment_index,
-                                      script_entries, chunk, matched_words)
+                                      script_entries, chunk, matched_words, older_ruby=older_ruby)
+
+    def _sync_chapter(spine_path, mtype, ch_root, ch_segments, *,
+                      start_cursor, start_carry, start_consumed, legacy_joined):
+        ch_mapping, ch_cursor, ch_consumed = map_spine_to_chunks(
+            ch_segments, script_entries, start=start_cursor, allow_span=True,
+            optional_titles=_get_optional_titles(ch_root, ch_segments, meta.get("toc") or [],
+                                                 spine_path, _get_excluded_tags(mtype)),
+            carry=start_carry, allow_open_end=True,
+            source_normalizations=source_normalizations,
+            initial_consumed_normalizations=start_consumed,
+            allow_joined_title=aligned_rows is None,
+            get_inserted_titles=(partial(_get_inserted_title_prefixes, retained_epub_bytes,
+                                         spine_path, mtype, ch_root, ch_segments, get_targets,
+                                         legacy_joined=legacy_joined, older_ruby=older_ruby)
+                                 if meta["toc"] else None),
+            get_hidden_note=get_hidden_note)
+        if not ch_mapping:
+            return ch_mapping, ch_cursor, start_carry, ch_consumed, set()
+        ch_carry = get_open_group_carry(ch_mapping)
+        if aligned_rows is None and any(row.get("crosses_document") for row in ch_mapping):
+            raise ValueError(
+                f"A script chunk continues from one EPUB file into the next (a chapter split "
+                f"across files, at {spine_path!r}). Chunk-timed mode has no timing "
+                f"inside a chunk to split its audio between the files; build in Qwen mode, "
+                f"which times each file from aligned words."
+                f"{get_hidden_note(None, ch_carry['group'], ch_carry['matched_words'])}")
+        xml_local = '{http://www.w3.org/XML/1998/namespace}id'
+        ch_existing_ids = set()
+        for el in ch_root.iter():
+            if el.get('id'):
+                ch_existing_ids.add(el.get('id'))
+            if el.get(xml_local):
+                ch_existing_ids.add(el.get(xml_local))
+        assigned = set(ch_existing_ids)
+        if aligned_rows is not None:
+            if len(aligned_rows) != len(script_entries):
+                raise ValueError("Qwen alignment does not cover every script entry.")
+            counter = [0]
+
+            def next_id():
+                counter[0] += 1
+                while True:
+                    _ensure_not_cancelled(cancel_check)
+                    cand = f"aa2-p-{counter[0]:04d}"
+                    if cand not in assigned:
+                        assigned.add(cand)
+                        return cand
+                    counter[0] += 1
+
+            # `assigned` is reserved for collision avoidance only; original
+            # ids are NOT considered emitted, so inline clones preserve
+            # them exactly once (#1844 P7). Emitted ids track what the
+            # reconstruction actually wrote.
+            emitted_ids = set()
+            expanded = []
+            clone_bytes = 0
+            for row in ch_mapping:
+                _ensure_not_cancelled(cancel_check)
+                segment = ch_segments[row["segment_index"]]
+                sentence_rows, used_bytes = _sentence_rows_for_segment(
+                    segment, row, script_entries, aligned_rows, sample_rate,
+                    next_id, emitted_ids, cancel_check=cancel_check,
+                    excluded=(_XHTML_BODY_EXCLUDE if segment.get("in_body")
+                              else _get_excluded_tags(mtype)),
+                    clone_budget=MAX_SENTENCE_CLONE_BYTES - clone_bytes,
+                    legacy_joined=legacy_joined)
+                clone_bytes += used_bytes
+                expanded.extend(sentence_rows)
+            ch_mapping = expanded
+            for row in ch_mapping:
+                _ensure_not_cancelled(cancel_check)
+                if row["fragment"] is None:
+                    segment = ch_segments[row["segment_index"]]
+                    existing_frag = segment["fragment"]
+                    if existing_frag is not None:
+                        row["fragment"] = existing_frag
+                        continue
+                    cand = next_id()
+                    segment["element"].set('id', cand)
+                    row["fragment"] = cand
+        else:
+            ch_mapping = _apply_span_group_wrappers(
+                ch_root, ch_segments, ch_mapping, assigned, _get_excluded_tags(mtype))
+            for position, row in enumerate(ch_mapping, 1):
+                if row.get("fragment") is not None and row.get("span_group") is not None:
+                    continue
+                segment = ch_segments[row["segment_index"]]
+                frag = segment["fragment"]
+                if frag is None:
+                    n = position
+                    while True:
+                        cand = f"aa2-p-{n:04d}"
+                        if cand not in assigned:
+                            frag = cand
+                            break
+                        n += 1
+                    segment["element"].set('id', frag)
+                assigned.add(frag)
+                row["fragment"] = frag
+        return ch_mapping, ch_cursor, ch_carry, ch_consumed, ch_existing_ids
 
     ET.register_namespace('', XHTML_NS)
     ET.register_namespace('epub', OPS_NS)
@@ -4437,19 +5698,19 @@ def build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, sc
         manifest_item = manifest.get(spine_item["idref"], {})
         if is_navigation_document(manifest_item.get("properties")):
             continue
-        if mtype == 'image/svg+xml':
+        if get_normalized_media_type(mtype) == 'image/svg+xml':
             # Streaming text probe (no whole-document materialization,
-            # no tree): text-free SVGs of any size under the archive-
-            # wide declared budget are tolerated as before; any
-            # <text> content still refuses. Malformed XML keeps the
-            # original tolerant skip; missing members likewise. An SVG
-            # spine item is never narrated (this probe only asks whether
-            # it has <text>), so a member the shared decode refuses is
-            # skipped like a malformed one and named in the report,
-            # instead of failing the whole export of a book origin/main
-            # exported (review gate 2b MEDIUM-1; the same rule as
-            # navigation, r9). The shared decode still refuses the bytes,
-            # so no U+0000 reaches narration.
+            # no tree): text-free SVGs under the tight SVG byte cap and
+            # archive budget are tolerated; any <text> content, oversize
+            # SVG, excessive expansion ratio, or unsafe DTD entity fails
+            # closed. Malformed XML keeps the original tolerant skip;
+            # missing members likewise. An SVG spine item is never narrated
+            # (this probe only asks whether it has <text>), so a member the
+            # shared decode refuses is skipped like a malformed one and
+            # named in the report, instead of failing the whole export of a
+            # book origin/main exported (review gate 2b MEDIUM-1; the same
+            # rule as navigation, r9). The shared decode still refuses the
+            # bytes, so no U+0000 reaches narration.
             with zipfile.ZipFile(io.BytesIO(retained_epub_bytes)) as _src:
                 try:
                     _info = _src.getinfo(spine_item["path"])
@@ -4457,10 +5718,18 @@ def build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, sc
                     continue
                 if _info.is_dir() or (_info.flag_bits & 0x1):
                     continue
+                _validate_zip_member_entry(_info, allow_directory=False)
+                _svg_limit = _get_retained_svg_limit()
+                if _info.file_size > _svg_limit:
+                    raise ValueError(
+                        f"SVG spine document exceeds {_svg_limit}-byte limit: {spine_item['path']}")
                 try:
                     with _src.open(_info) as _stream:
                         if _svg_has_text(_stream, cancel_check=cancel_check,
-                                         resource=spine_item["path"]):
+                                         resource=spine_item["path"],
+                                         max_bytes=_svg_limit,
+                                         compress_size=_info.compress_size,
+                                         member=_info):
                             raise ValueError(
                                 "SVG spine documents with text are unsupported; failing closed.")
                 except EpubMarkupRefusal as error:
@@ -4491,23 +5760,51 @@ def build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, sc
                                "narrated, as in text extraction."})
             continue
         root, segments, _full = read_chapter(spine_item["path"], media_type=mtype)
-        recent_chapters.append((spine_item["path"], mtype))
+        recent_chapters.append((spine_item["path"], mtype, False))
+        if on_decomposed_reading is not None and _has_decomposed_reading(root, _get_excluded_tags(mtype)):
+            on_decomposed_reading(spine_item["path"])
         if not segments:
             # Image-only / empty XHTML (cover, title page): no narration
             # required and no chunks consumed; real visible text still maps.
             continue
-        mapping, cursor, consumed_normalizations = map_spine_to_chunks(
-            segments, script_entries, start=cursor, allow_span=True,
-            optional_titles=_get_optional_titles(root, segments, meta.get("toc") or [],
-                                                 spine_item["path"], _get_excluded_tags(mtype)),
-            carry=carry, allow_open_end=True,
-            source_normalizations=source_normalizations,
-            initial_consumed_normalizations=consumed_normalizations,
-            allow_joined_title=aligned_rows is None,
-            get_inserted_titles=(partial(_get_inserted_title_prefixes, retained_epub_bytes,
-                                         spine_item["path"], mtype, root, segments, get_targets)
-                                 if meta["toc"] else None),
-            get_hidden_note=get_hidden_note)
+
+        try:
+            synced = _sync_chapter(
+                spine_item["path"], mtype, root, segments,
+                start_cursor=cursor, start_carry=carry,
+                start_consumed=consumed_normalizations, legacy_joined=False)
+        except (_ExportCancelledError, EpubMarkupRefusal, EpubXmlEncodingError,
+                UnsafeEpubMember, EpubResourceError):
+            raise
+        except ValueError as primary_error:
+            _ensure_not_cancelled(cancel_check)
+            # #3702: a script saved by an older version may lack spaces at
+            # newly separated block/option boundaries. Retry that exact old
+            # boundary rule for this chapter only; every other mismatch still
+            # refuses.
+            excluded_tags = _get_excluded_tags(mtype)
+            if not any(_flow_name(el.tag, excluded_tags) in _LEGACY_JOINED_TAGS
+                       for el in root.iter()):
+                raise
+            legacy_root, legacy_segments, _ = read_chapter(
+                spine_item["path"], media_type=mtype, legacy_joined=True)
+            if not legacy_segments:
+                raise
+            # A hint counts paragraphs and words as this reading does.
+            recent_chapters[-1] = (spine_item["path"], mtype, True)
+            try:
+                synced = _sync_chapter(
+                    spine_item["path"], mtype, legacy_root, legacy_segments,
+                    start_cursor=cursor, start_carry=carry,
+                    start_consumed=consumed_normalizations, legacy_joined=True)
+            except (_ExportCancelledError, EpubMarkupRefusal, EpubXmlEncodingError,
+                    UnsafeEpubMember, EpubResourceError):
+                raise
+            except ValueError as legacy_error:
+                _ensure_not_cancelled(cancel_check)
+                raise _get_clearer_refusal(primary_error, legacy_error) from None
+            root, segments = legacy_root, legacy_segments
+        mapping, cursor, carry, consumed_normalizations, existing_ids = synced
         if not mapping:
             continue
         del recent_chapters[:-1]
@@ -4519,85 +5816,6 @@ def build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, sc
             chapter_titles[spine_item['path']] = heading
         fallback_label = _get_fallback_chapter_label(
             segments, mtype, chapter_titles.get(spine_item['path']))
-        carry = get_open_group_carry(mapping)
-        if aligned_rows is None and any(row.get("crosses_document") for row in mapping):
-            raise ValueError(
-                f"A script chunk continues from one EPUB file into the next (a chapter split "
-                f"across files, at {spine_item['path']!r}). Chunk-timed mode has no timing "
-                f"inside a chunk to split its audio between the files; build in Qwen mode, "
-                f"which times each file from aligned words."
-                f"{get_hidden_note(None, carry['group'], carry['matched_words'])}")
-        xml_local = '{http://www.w3.org/XML/1998/namespace}id'
-        existing_ids = set()
-        for el in root.iter():
-            if el.get('id'):
-                existing_ids.add(el.get('id'))
-            if el.get(xml_local):
-                existing_ids.add(el.get(xml_local))
-        assigned = set(existing_ids)
-        if aligned_rows is not None:
-            if len(aligned_rows) != len(script_entries):
-                raise ValueError("Qwen alignment does not cover every script entry.")
-            counter = [0]
-
-            def next_id():
-                counter[0] += 1
-                while True:
-                    _ensure_not_cancelled(cancel_check)
-                    cand = f"aa2-p-{counter[0]:04d}"
-                    if cand not in assigned:
-                        assigned.add(cand)
-                        return cand
-                    counter[0] += 1
-
-            # `assigned` is reserved for collision avoidance only; original
-            # ids are NOT considered emitted, so inline clones preserve
-            # them exactly once (#1844 P7). Emitted ids track what the
-            # reconstruction actually wrote.
-            emitted_ids = set()
-            expanded = []
-            clone_bytes = 0
-            for index, row in enumerate(mapping):
-                _ensure_not_cancelled(cancel_check)
-                segment = segments[row["segment_index"]]
-                sentence_rows, used_bytes = _sentence_rows_for_segment(
-                    segment, row, script_entries, aligned_rows, sample_rate,
-                    next_id, emitted_ids, cancel_check=cancel_check,
-                    excluded=(_XHTML_BODY_EXCLUDE if segment.get("in_body")
-                              else _get_excluded_tags(mtype)),
-                    clone_budget=MAX_SENTENCE_CLONE_BYTES - clone_bytes)
-                clone_bytes += used_bytes
-                expanded.extend(sentence_rows)
-            mapping = expanded
-            for row in mapping:
-                _ensure_not_cancelled(cancel_check)
-                if row["fragment"] is None:
-                    segment = segments[row["segment_index"]]
-                    existing_frag = segment["fragment"]
-                    if existing_frag is not None:
-                        row["fragment"] = existing_frag
-                        continue
-                    cand = next_id()
-                    segment["element"].set('id', cand)
-                    row["fragment"] = cand
-        else:
-            mapping = _apply_span_group_wrappers(root, segments, mapping, assigned, _get_excluded_tags(mtype))
-            for position, row in enumerate(mapping, 1):
-                if row.get("fragment") is not None and row.get("span_group") is not None:
-                    continue
-                segment = segments[row["segment_index"]]
-                frag = segment["fragment"]
-                if frag is None:
-                    n = position
-                    while True:
-                        cand = f"aa2-p-{n:04d}"
-                        if cand not in assigned:
-                            frag = cand
-                            break
-                        n += 1
-                    segment["element"].set('id', frag)
-                assigned.add(frag)
-                row["fragment"] = frag
         # ElementTree drops the default namespace prefix on attributes
         # too. A qualified h:id would then collide with the SMIL target id.
         for el in root.iter():
@@ -4628,7 +5846,7 @@ def build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, sc
     repaired_navigation = {}
 
     def navigation_evidence(archive, member_index):
-        read = partial(_read_archive_member_bounded, archive, max_bytes=_get_retained_xml_limit(),
+        read = partial(_read_archive_xml_bounded, archive, max_bytes=_get_retained_xml_limit(),
                        member_index=member_index)
         resolver = EpubResourceResolver(archive.namelist(), declared_paths, package_path=opf_path)
         return EpubNavigationEvidence(read, resolver, manifest, package.find(namespace + 'spine'))
@@ -4861,8 +6079,8 @@ def build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, sc
             raise ValueError("Retained EPUB lacks META-INF/container.xml.") from error
     try:
         # size-bounded archive member.
-        container = parse_epub_xml(container_raw, 'META-INF/container.xml',
-                                   package=True)
+        container = _parse_safe_epub_xml(container_raw, 'META-INF/container.xml',
+                                         package=True)
     except (ET.ParseError, EpubXmlEncodingError) as error:
         raise ValueError("Retained EPUB container is malformed.") from error
     container_ns = container.tag.split('}')[0] + '}' if '}' in container.tag else ''
@@ -4895,17 +6113,16 @@ def build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, sc
             if info.is_dir():
                 continue
             if info.filename in xhtml_paths:
-                # Preserve the previous auxiliary-XHTML acceptance. The
-                # mapped-spine limit is separate; these copies remain under
-                # the archive-wide declared/decompressed byte budget.
-                raw = _read_archive_member_bounded(
+                # Preserve auxiliary-XHTML acceptance under the tight
+                # retained XML cap, archive budget, and entity-safety guard.
+                raw = _read_archive_xml_bounded(
                     source, info.filename, _get_retained_xml_limit(), member_index=member_index)
                 if nav_item_info and info.filename == nav_item_info["path"]:
                     raw = prepare_navigation(raw, info.filename)
                 output_members[info.filename] = _normalize_retained_xhtml(raw, info.filename)
             elif info.filename in retained_ncx:
                 # A reader may use the EPUB 2 fallback even beside a valid EPUB 3 nav.
-                raw = _read_archive_member_bounded(
+                raw = _read_archive_xml_bounded(
                     source, info.filename, _get_retained_xml_limit(), member_index=member_index)
                 output_members[info.filename] = prepare_navigation(raw, info.filename, retained_only=True)
             else:
@@ -4922,7 +6139,7 @@ def build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, sc
             # page, landmarks, heading and list ID.
             path = nav_item_info["path"]
             try:
-                root = parse_epub_xml(output_members[path], path)
+                root = _parse_safe_epub_xml(output_members[path], path)
             except (ET.ParseError, EpubXmlEncodingError) as error:
                 raise ValueError(f"Built EPUB XHTML is malformed: {path}") from error
             toc = get_toc_navigation(root)
@@ -4956,25 +6173,41 @@ def build_epub_readaloud(*, retained_epub_bytes, audio_bytes, audio_filename, sc
         _check_untyped_omissions(package, opf_path, manifest, omitted_ids, omitted_paths,
                                  output_members, retained_stream, container, audio_path_in_epub,
                                  {record["smil_path"] for record in smil_records})
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as out:
-        out.writestr('mimetype', 'application/epub+zip', compress_type=zipfile.ZIP_STORED)
-        for name, data in output_members.items():
-            if name == 'mimetype':
-                continue
-            out.writestr(name, data)
-        if retained_stream:
-            # Streamed copy with cancellation polls: a cancelled
-            # build aborts here and the in-memory buffer is discarded
-            # before any publication. No force_zip64: small entries
-            # keep ordinary local headers (payload parity is the
-            # guarantee; ZIP container metadata may differ from a
-            # buffered writestr in data-descriptor framing only).
-            with zipfile.ZipFile(io.BytesIO(retained_epub_bytes)) as source:
-                for name in retained_stream:
-                    _ensure_not_cancelled(cancel_check)
-                    _stream_retained_member(
-                        source, out, name, cancel_check=cancel_check)
+    def write_archive(stored):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as out:
+            out.writestr('mimetype', 'application/epub+zip', compress_type=zipfile.ZIP_STORED)
+            for name, data in output_members.items():
+                if name == 'mimetype':
+                    continue
+                out.writestr(name, data, compress_type=zipfile.ZIP_STORED if name in stored else None)
+            if retained_stream:
+                # Streamed copy with cancellation polls: a cancelled
+                # build aborts here and the in-memory buffer is discarded
+                # before any publication. No force_zip64: small entries
+                # keep ordinary local headers (payload parity is the
+                # guarantee; ZIP container metadata may differ from a
+                # buffered writestr in data-descriptor framing only).
+                with zipfile.ZipFile(io.BytesIO(retained_epub_bytes)) as source:
+                    remaining_stream_budget = _get_retained_archive_limit()
+                    for name in retained_stream:
+                        _ensure_not_cancelled(cancel_check)
+                        copied = _stream_retained_member(
+                            source, out, name, cancel_check=cancel_check,
+                            max_bytes=remaining_stream_budget,
+                            **({'compress_type': zipfile.ZIP_STORED} if name in stored else {}))
+                        remaining_stream_budget = max(0, remaining_stream_budget - copied)
+        return buffer, {
+            info.filename for info in out.infolist()
+            if info.filename not in stored
+            and _exceeds_expansion_ratio(info.file_size, info.compress_size, EPUB_MAX_EXPANSION_RATIO)
+        }
+
+    buffer, blank = write_archive(frozenset())
+    if blank:
+        # A blank stored picture deflates past the ratio that the validator accepts.
+        _ensure_not_cancelled(cancel_check)
+        buffer, _ = write_archive(blank)
     epub_bytes = buffer.getvalue()
     validation = validate_epub_readaloud(epub_bytes)
     # Retained nav counts have always required labels. NCX conversion now

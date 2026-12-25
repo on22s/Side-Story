@@ -43,30 +43,60 @@ def resolve_cuda_device(torch_module):
             )
     return "cpu"
 
+_GPU_BACKEND_LIBS = (
+    "libggml-hip.so", "ggml-hip.dll",
+    "libggml-cuda.so", "ggml-cuda.dll",
+    "libggml-metal.dylib",
+    "libggml-vulkan.so", "ggml-vulkan.dll",
+)
+
+
+def _llama_supports_gpu_offload(llama_cpp_mod) -> bool:
+    """True when the installed llama_cpp build can offload layers to a GPU.
+
+    Look at the library files first. The call starts the HIP or CUDA runtime,
+    also in the ASR process, where only PyTorch must use the card. It also says
+    False for a GPU build that cannot see the card right now.
+    """
+    mod_file = getattr(llama_cpp_mod, "__file__", None)
+    if mod_file:
+        lib_dir = os.path.join(os.path.dirname(mod_file), "lib")
+        if any(os.path.exists(os.path.join(lib_dir, name)) for name in _GPU_BACKEND_LIBS):
+            return True
+    checker = getattr(llama_cpp_mod, "llama_supports_gpu_offload", None)
+    return bool(checker()) if callable(checker) else False
+
+
 # Force llama_cpp to load first to ensure system ROCm libs are prioritized over torch's bundled ones.
 # Do NOT defer this import — llama_cpp's ggml_cuda_init() must bind to the system HIP libs before
 # torch's bundled copies get loaded, otherwise ROCm detection fails at runtime.
 Llama = None
+_LLAMA_CPP_LOAD_ERROR: str | None = None
 try:
     import llama_cpp as _llama_cpp_mod
-    _llama_lib_dir = os.path.join(os.path.dirname(_llama_cpp_mod.__file__), "lib")
-    _hip_so = os.path.join(_llama_lib_dir, "libggml-hip.so")
-    if not os.path.exists(_hip_so) and system_has_gpu()[0]:
-        # Only warn when there's actually a GPU to offload to - this used to
-        # fire unconditionally, which would also warn on a genuinely
-        # GPU-less dev/test machine where a CPU-only build is correct, not
-        # a problem.
-        import warnings
-        warnings.warn(
-            "\n\n*** llama-cpp-python is a CPU-only build — GPU acceleration disabled! ***\n"
-            "Rebuild llama-cpp-python with ROCm support in this environment.\n"
-            "Annotation will run ~9x slower than expected.\n",
-            RuntimeWarning, stacklevel=2
-        )
+    if not _llama_supports_gpu_offload(_llama_cpp_mod):
+        _has_gpu, _gpu_vendor = system_has_gpu()
+        if _has_gpu:
+            # Only warn when there's actually a GPU to offload to - this used to
+            # fire unconditionally, which would also warn on a genuinely
+            # GPU-less dev/test machine where a CPU-only build is correct, not
+            # a problem.
+            import warnings
+            _gpu_label = _gpu_vendor or "this GPU"
+            warnings.warn(
+                "\n\n*** llama-cpp-python is a CPU-only build — GPU acceleration disabled! ***\n"
+                f"Rebuild llama-cpp-python with GPU support ({_gpu_label}) in this environment.\n"
+                "Annotation will run ~9x slower than expected.\n",
+                RuntimeWarning, stacklevel=2
+            )
     from llama_cpp import Llama
     LLAMA_CPP_AVAILABLE = True
-except ImportError:
+except (ImportError, OSError, RuntimeError, AttributeError) as _llama_err:
+    # ctypes raises AttributeError when a library lacks a function of this version.
+    Llama = None
     LLAMA_CPP_AVAILABLE = False
+    if not (isinstance(_llama_err, ModuleNotFoundError) and _llama_err.name == "llama_cpp"):
+        _LLAMA_CPP_LOAD_ERROR = f"{type(_llama_err).__name__}: {_llama_err}"
 
 script_dir = os.path.dirname(os.path.abspath(__file__))
 
@@ -75,16 +105,22 @@ os.environ["PYTORCH_HIP_ALLOC_CONF"] = "expandable_segments:True"
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 os.environ["HSA_ENABLE_SDMA"] = "0"
 os.environ["GPU_MAX_HW_QUEUES"] = "2"
+# Transformers 5 otherwise downloads compiled code for a model on a GPU, and fails offline.
+os.environ.setdefault("USE_HUB_KERNELS", "NO")
 
 import argparse
 import bisect
+import contextlib
 import gc
+import hashlib
+import inspect
 import math
 import time
 import logging
 import json
 import re
 import subprocess
+import threading
 import difflib
 from numbers import Real
 from pathlib import Path
@@ -96,16 +132,26 @@ from pathlib import Path
 import alexandria_alignment as alignment
 sys.path.append(os.path.join(script_dir, "app"))
 from audio_channels import get_validated_audio_channel_filter
+from preparer_numeric_settings import DEFAULT_MIN_SNR, OLD_DEFAULT_MIN_SNR
+from preparer_speaker_packages import get_missing_speaker_packages
+from subprocess_ownership import start_owned_subprocess, stop_owned_subprocess
+from voicelab_language import normalize_language_code
 from whisper_cpp_runtime import get_whisper_cpp_runtime, get_coalesced_whisper_cpp_segments
-from alexandria_zip_publication import apply_zip_volume_set
+from alexandria_zip_publication import apply_zip_volume_set, ensure_zip_output_ready
 from alexandria_run_manifest import (
-    LOCK_ENV, RunStateError, acquire_run_lock, cleanup_run_artifacts, ensure_run_manifest,
-    run_phase_with_lock, sync_run_directory,
-    get_run_identity, get_sample_path, is_verified_artifact, mark_artifact_complete,
+    LOCK_ENV, LOCK_HANDLE_ENV, RunStateError, acquire_run_lock, cleanup_run_artifacts,
+    ensure_own_work, ensure_run_manifest, run_phase_with_lock, sync_run_directory,
+    get_run_identity, get_sample_path, get_saved_work, is_verified_artifact, mark_artifact_complete,
     validate_scratch_path, write_json_atomic, get_file_identity,
+    ZIP_MAX_BASENAME_BYTES as _ZIP_MAX_BASENAME_BYTES,
+    ZIP_MAX_LOCKED_BASENAME_BYTES as _ZIP_MAX_LOCKED_BASENAME_BYTES,
+    ZIP_TRUNCATION_HASH_LEN as _ZIP_TRUNCATION_HASH_LEN,
+    truncate_utf8_bytes as _truncate_utf8_bytes,
+    bound_zip_output_path as _bound_zip_output_path,
 )
 import zipfile
 import shutil
+import struct
 import soundfile as sf
 import numpy as np
 import traceback
@@ -155,7 +201,7 @@ def ensure_preparer_logging():
     log_file = os.path.join(log_dir, f"alexandria_preparer_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
     handlers = []
     try:
-        fh = logging.FileHandler(log_file)
+        fh = logging.FileHandler(log_file, encoding="utf-8")
         handlers.append(fh)
         fh.setLevel(logging.DEBUG)
         fh.setFormatter(logging.Formatter('[%(asctime)s] [%(levelname)s] [%(name)s:%(lineno)d] %(message)s'))
@@ -210,26 +256,41 @@ def log_torch_info():
 # Check available ASR options
 WHISPERX_AVAILABLE = False
 TRANSFORMERS_WHISPER_AVAILABLE = False
-WAV2VEC2_MODEL_REVISION = "f6b48018ad95afcf85637f433dc0fc4f4672ce34"
+_MODEL_REVISIONS = json.loads(
+    (Path(script_dir) / "app" / "model_revisions.json").read_text(encoding="utf-8")
+)
+WAV2VEC2_MODEL_REVISION = _MODEL_REVISIONS["facebook/wav2vec2-large-960h"]
+DIARIZATION_MODEL_REVISION = _MODEL_REVISIONS["pyannote/speaker-diarization-community-1"]
 
 _whisper_runtime = get_whisper_cpp_runtime(script_dir)
 WHISPER_CPP_BIN = _whisper_runtime['binary']
 WHISPER_CPP_MODEL = _whisper_runtime['model']
 WHISPER_CPP_AVAILABLE = _whisper_runtime['available']
 if WHISPER_CPP_AVAILABLE:
-    logger.info("✓ whisper.cpp Small.en available")
+    logger.info("✓ whisper.cpp available")
 else:
     logger.debug(
         f"whisper.cpp unavailable (binary={WHISPER_CPP_BIN}, "
         f"model={WHISPER_CPP_MODEL})")
 
+_WHISPERX_LOAD_ERROR: str | None = None
 try:
     from whisperx import asr as whisperx_asr
     from whisperx import alignment as whisperx_alignment
     WHISPERX_AVAILABLE = True
     logger.info("✓ WhisperX-ROCm available")
-except ImportError as e:
-    logger.debug(f"WhisperX not available: {e}")
+except (ImportError, AttributeError, OSError, RuntimeError, TypeError, ValueError) as e:
+    WHISPERX_AVAILABLE = False
+    whisperx_asr = None
+    whisperx_alignment = None
+    if isinstance(e, ModuleNotFoundError) and e.name == "whisperx":
+        logger.debug(f"WhisperX not available: {e}")
+    else:
+        _WHISPERX_LOAD_ERROR = f"{type(e).__name__}: {e}"
+        logger.warning(
+            f"WhisperX failed to load ({_WHISPERX_LOAD_ERROR}); "
+            "continuing without WhisperX"
+        )
 
 try:
     from intervaltree import IntervalTree, Interval
@@ -248,6 +309,11 @@ except ImportError as e:
 
 if LLAMA_CPP_AVAILABLE:
     logger.info("✓ llama-cpp-python available")
+elif _LLAMA_CPP_LOAD_ERROR:
+    logger.warning(
+        f"llama-cpp-python failed to load ({_LLAMA_CPP_LOAD_ERROR}); "
+        "ASR phase remains available"
+    )
 else:
     logger.info("llama-cpp-python unavailable; ASR phase remains available")
 
@@ -376,23 +442,181 @@ def _wav_overflow_info(path):
     return is_oversized, true_dur if is_oversized else header_dur, header_dur
 
 
-def _ffmpeg_decode_to_wav(src_path, dst_wav_path, target_sr, mono=True, channel="mix"):
+def _is_riff_wav(path) -> bool:
+    """True when the file begins with a RIFF/WAVE header where -ignore_length applies."""
+    try:
+        with open(path, "rb") as stream:
+            header = stream.read(12)
+        return len(header) == 12 and header[:4] == b"RIFF" and header[8:12] == b"WAVE"
+    except OSError:
+        return False
+
+
+def _ffmpeg_input_args(src_path) -> list[str]:
+    """Build ffmpeg input flags, passing WAV-only -ignore_length only for RIFF WAVs."""
+    if _is_riff_wav(src_path):
+        return ["-ignore_length", "1", "-i", src_path]
+    return ["-i", src_path]
+
+
+def _probe_audio_with_ffprobe(path) -> tuple[int, float, int]:
+    """Probe containers soundfile cannot read (such as M4A/M4B) via ffprobe."""
+    result = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-select_streams", "a:0",
+            "-show_entries", "stream=sample_rate,channels,duration:format=duration",
+            "-of", "json", str(path),
+        ],
+        capture_output=True, encoding="utf-8", errors="replace", timeout=30, check=True,
+    )
+    data = json.loads(result.stdout)
+    streams = data.get("streams") if isinstance(data, dict) else None
+    if not streams or not isinstance(streams[0], dict):
+        raise ValueError("No audio stream found")
+    stream = streams[0]
+    fmt = data.get("format") if isinstance(data.get("format"), dict) else {}
+    sample_rate = int(stream["sample_rate"])
+    channels = int(stream["channels"])
+    if sample_rate <= 0 or not 1 <= channels <= 65535:
+        raise ValueError("Invalid audio stream sample rate or channel count")
+    duration = None
+    for candidate in (stream.get("duration"), fmt.get("duration")):
+        if candidate is None:
+            continue
+        try:
+            parsed = float(candidate)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(parsed) and parsed > 0:
+            duration = parsed
+            break
+    if duration is None:
+        raise ValueError("Invalid audio duration")
+    return sample_rate, duration, channels
+
+
+# 32-bit RIFF WAV chunk-size fields overflow at 2**32 bytes (~24h 51m 18s at
+# 24 kHz mono PCM_16). Reserve 1 MiB of header headroom so files safely under
+# 4 GiB stay byte-for-byte plain RIFF WAV and old runs keep their resume hashes.
+_WAV_RIFF_MAX_BYTES = 2**32 - 1024 * 1024
+
+
+def _scratch_wav_needs_rf64(
+    duration_secs: Optional[float] = None,
+    *,
+    num_samples: Optional[int] = None,
+    sample_rate: int = 24000,
+    channels: int = 1,
+    bytes_per_sample: int = 2,
+    max_bytes: int = _WAV_RIFF_MAX_BYTES,
+) -> bool:
+    """True when a PCM WAV would exceed the 32-bit RIFF size limit."""
+    if num_samples is not None:
+        return num_samples * channels * bytes_per_sample > max_bytes
+    if duration_secs is None or not math.isfinite(duration_secs) or duration_secs <= 0:
+        return False
+    return duration_secs * sample_rate * channels * bytes_per_sample > max_bytes
+
+
+def _get_riff_declared_end(path) -> Optional[int]:
+    """Return 8 + RIFF chunk size for a RIFF/WAVE file, or None for other formats."""
+    try:
+        with open(path, "rb") as stream:
+            header = stream.read(12)
+        if len(header) != 12 or header[:4] != b"RIFF" or header[8:12] != b"WAVE":
+            return None
+        return 8 + struct.unpack("<I", header[4:8])[0]
+    except OSError:
+        return None
+
+
+def is_scratch_wav_cut(wav_path) -> bool:
+    """True when a RIFF header describes less audio than the file holds."""
+    declared_end = _get_riff_declared_end(wav_path)
+    return declared_end is not None and os.path.getsize(wav_path) > declared_end + 1
+
+
+def ensure_readable_scratch_wav(wav_path, *, max_bytes: int = _WAV_RIFF_MAX_BYTES) -> bool:
+    """Upgrade a wrapped or oversized RIFF scratch WAV to RF64 atomically.
+
+    Files under ``max_bytes`` with a consistent RIFF header are untouched
+    byte-for-byte so existing runs keep their resume SHA-256 hashes.
+    """
+    declared_end = _get_riff_declared_end(wav_path)
+    if declared_end is None:
+        return False
+    try:
+        file_size = os.path.getsize(wav_path)
+    except OSError:
+        return False
+    if file_size <= max_bytes and file_size <= declared_end + 1:
+        return False
+    logger.warning(
+        f"⚠ 24 kHz scratch WAV exceeds 32-bit RIFF limit ({file_size} bytes, "
+        f"header end {declared_end}); rewriting header as RF64 so the tail is readable."
+    )
+    parent = os.path.dirname(os.path.abspath(wav_path)) or "."
+    fd, tmp_path = tempfile.mkstemp(prefix=".rf64_", suffix=".wav", dir=parent)
+    os.close(fd)
+    try:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-ignore_length", "1", "-i", str(wav_path),
+                "-map", "0:a:0", "-c:a", "copy", "-rf64", "always", tmp_path,
+            ],
+            check=True,
+        )
+        os.replace(tmp_path, wav_path)
+        return True
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+def _write_scratch_wav(path, audio, sample_rate: int = 24000, *, max_bytes: int = _WAV_RIFF_MAX_BYTES) -> None:
+    """Write a 24 kHz PCM_16 scratch WAV, switching to RF64 only over the 32-bit limit."""
+    if _scratch_wav_needs_rf64(num_samples=len(audio), sample_rate=sample_rate, max_bytes=max_bytes):
+        sf.write(path, audio, sample_rate, format="RF64", subtype="PCM_16")
+    else:
+        sf.write(path, audio, sample_rate, subtype="PCM_16")
+
+
+def _get_audio_duration_hint(src_path, fallback_duration: Optional[float] = None) -> float:
+    """Best-effort source duration in seconds for deciding RF64 before decoding."""
+    if fallback_duration is not None and math.isfinite(fallback_duration) and fallback_duration > 0:
+        return float(fallback_duration)
+    _oversized, true_dur, _header_dur = _wav_overflow_info(src_path)
+    if math.isfinite(true_dur) and true_dur > 0:
+        return float(true_dur)
+    try:
+        _sr, probed_dur, _ch = _probe_audio_with_ffprobe(src_path)
+        return float(probed_dur)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return 0.0
+
+
+def _ffmpeg_decode_to_wav(src_path, dst_wav_path, target_sr, mono=True, channel="mix",
+                          *, use_rf64: bool = False, max_riff_bytes: int = _WAV_RIFF_MAX_BYTES):
     """Decode an audio file to a 16-bit PCM WAV via ffmpeg, ignoring any
     bogus WAV chunk-size header. Returns the resulting file's on-disk size.
     Raises subprocess.CalledProcessError on ffmpeg failure.
     """
     cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-ignore_length", "1",
-        "-i", src_path,
+        *_ffmpeg_input_args(src_path),
+        "-map", "0:a:0",
         *get_validated_audio_channel_filter(src_path, channel),
         "-ac", "1" if mono else "2",
         "-ar", str(target_sr),
         "-c:a", "pcm_s16le",
+        *(["-rf64", "always"] if use_rf64 else []),
         dst_wav_path,
     ]
     logger.debug(f"  ffmpeg decode → {dst_wav_path} ({target_sr}Hz, {'mono' if mono else 'stereo'})")
     subprocess.run(cmd, check=True)
+    if not use_rf64:
+        ensure_readable_scratch_wav(dst_wav_path, max_bytes=max_riff_bytes)
     return os.path.getsize(dst_wav_path)
 
 
@@ -400,8 +624,8 @@ def decode_audio_to_memmap(src_path, target_sr, output_path, mono=True, channel=
     """Decode to a file-backed float32 array without capturing the full PCM."""
     cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "error",
-        "-ignore_length", "1",
-        "-i", src_path,
+        *_ffmpeg_input_args(src_path),
+        "-map", "0:a:0",
         *get_validated_audio_channel_filter(src_path, channel),
         "-ac", "1" if mono else "2",
         "-ar", str(target_sr),
@@ -422,21 +646,134 @@ def get_decoded_audio_memmap(output_path):
     return np.memmap(output_path, dtype=np.float32, mode="r")
 
 
-def decode_audio_to_asr_streams(src_path, scratch_path, asr_path, channel="mix"):
+def decode_audio_to_asr_streams(src_path, scratch_path, asr_path, channel="mix",
+                                *, use_rf64: bool = False, max_riff_bytes: int = _WAV_RIFF_MAX_BYTES):
     """Decode once into independently resampled scratch and ASR streams."""
     cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-ignore_length", "1", "-i", src_path,
+        *_ffmpeg_input_args(src_path),
+        "-map", "0:a:0",
         *get_validated_audio_channel_filter(src_path, channel),
         "-ac", "1", "-ar", "24000",
-        "-c:a", "pcm_s16le", scratch_path,
+        "-c:a", "pcm_s16le",
+        *(["-rf64", "always"] if use_rf64 else []),
+        scratch_path,
+        "-map", "0:a:0",
         *get_validated_audio_channel_filter(src_path, channel),
         "-ac", "1", "-ar", "16000",
         "-f", "f32le", "-acodec", "pcm_f32le", asr_path,
     ]
     logger.debug(f"  ffmpeg decode → {scratch_path} (24kHz) and {asr_path} (16kHz)")
     subprocess.run(cmd, check=True)
+    if not use_rf64:
+        ensure_readable_scratch_wav(scratch_path, max_bytes=max_riff_bytes)
     return get_decoded_audio_memmap(asr_path)
+
+
+def _is_mpeg_audio(path) -> bool:
+    try:
+        return sf.info(str(path)).subtype.startswith("MPEG_LAYER")
+    except (sf.LibsndfileError, OSError, RuntimeError, ValueError):
+        return False
+
+
+def _is_mp3_without_duration_header(path) -> bool:
+    """True for an MP3 that lacks Xing/Info/VBRI duration headers.
+
+    Without one of those tags, libsndfile and ffprobe guess duration from the
+    first frame's bitrate, which can overestimate a good VBR MP3 that starts
+    with silence.
+    """
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(10)
+            if len(head) < 4:
+                return False
+            if head[:4] in (b"RIFF", b"RF64", b"fLaC", b"OggS", b"FORM", b"riff"):
+                return False
+            if len(head) >= 8 and head[4:8] == b"ftyp":
+                return False
+            offset = 0
+            # Some taggers put a second ID3v2 tag in front of the first one.
+            for _ in range(16):
+                if len(head) != 10 or head[:3] != b"ID3":
+                    break
+                size = (
+                    ((head[6] & 0x7F) << 21)
+                    | ((head[7] & 0x7F) << 14)
+                    | ((head[8] & 0x7F) << 7)
+                    | (head[9] & 0x7F)
+                )
+                footer = 10 if (head[5] & 0x10) else 0
+                offset += 10 + size + footer
+                handle.seek(offset)
+                head = handle.read(10)
+            handle.seek(offset)
+            chunk = handle.read(2048).lstrip(b"\x00")
+    except OSError:
+        return False
+    if len(chunk) < 4 or chunk[0] != 0xFF or (chunk[1] & 0xE0) != 0xE0 or ((chunk[1] >> 1) & 0x03) == 0:
+        return _is_mpeg_audio(path)  # A recorded stream can start inside a frame.
+    if b"VBRI" in chunk[:1500]:
+        return False
+    at = max(chunk.find(marker, 0, 1500) for marker in (b"Xing", b"Info"))
+    if at < 0:
+        return True
+    has_frame_count = int.from_bytes(chunk[at + 4:at + 8], "big") & 1 and any(chunk[at + 8:at + 12])
+    return not has_frame_count
+
+
+def needs_ffmpeg_loader(path, is_oversized, duration, channel) -> bool:
+    """True when libsndfile cannot load this audio completely, or not in memory.
+
+    libsndfile stops an MP3 at the length in its header, or at a guess if it finds none. Both can be too short.
+    It still reads a short MP3 with a header on a computer without ffmpeg.
+    """
+    return (is_oversized or duration > 600 or duration <= 0 or channel != "mix"
+            or _is_mp3_without_duration_header(path) or (_is_mpeg_audio(path) and shutil.which("ffmpeg") is not None))
+
+
+# A stream written through a pipe, or joined Ogg files, has no length in its
+# header. libsndfile then reports 2^63-1 frames. No recording lasts a year.
+UNKNOWN_LENGTH_SECONDS = 365 * 24 * 3600
+
+
+def get_declared_wav_duration(path, info) -> float:
+    """Return the seconds that a RIFF WAV's data chunk declares, or 0 when it declares nothing usable.
+
+    libsndfile shortens info.duration to the bytes on disk, which hides a cut file.
+    """
+    bytes_per_sample = {'PCM_U8': 1, 'PCM_16': 2, 'PCM_24': 3, 'PCM_32': 4, 'FLOAT': 4, 'DOUBLE': 8}.get(info.subtype)
+    if (info.format not in ('WAV', 'WAVEX') or not bytes_per_sample
+            or info.samplerate <= 0 or info.channels <= 0 or not _is_riff_wav(path)):
+        return 0.0
+    try:
+        with open(path, "rb") as stream:
+            stream.seek(12)
+            while len(header := stream.read(8)) == 8:
+                size = int.from_bytes(header[4:], "little")
+                if header[:4] == b"data":
+                    # Writers to a pipe put a 2 GiB (0x7FFFF000..0x7FFFFFFF) or 4 GiB (>=0xFFFFFF00) placeholder here.
+                    if 0x7FFFF000 <= size <= 0x7FFFFFFF or size >= 0xFFFFFF00:
+                        return 0.0
+                    return size / (info.samplerate * info.channels * bytes_per_sample)
+                stream.seek(size + size % 2, 1)
+    except OSError:
+        pass
+    return 0.0
+
+
+def warn_if_audio_is_cut(expected_seconds, decoded_seconds, src_path=None):
+    """Say when decoding read clearly less audio than the file header promises."""
+    if not expected_seconds or not 0 < expected_seconds < UNKNOWN_LENGTH_SECONDS:
+        return
+    if src_path is not None and _is_mp3_without_duration_header(src_path):
+        return
+    missing = expected_seconds - decoded_seconds
+    if missing > max(2.0, expected_seconds * 0.01):
+        logger.warning(
+            f"⚠ Only {decoded_seconds:.1f}s of {expected_seconds:.1f}s could be read. The audio file is "
+            "damaged or incomplete, so the dataset will miss that part.")
 
 
 def validate_inputs(args):
@@ -504,12 +841,52 @@ def validate_inputs(args):
                 f"(header reported {header_dur:.2f}s — wrapped), {info.channels}ch"
             )
             return true_dur
+        if not 0 <= info.duration < UNKNOWN_LENGTH_SECONDS:
+            logger.info(f"Audio file: {info.samplerate}Hz, unknown duration, {info.channels}ch")
+            return 0.0
         logger.info(f"Audio file: {info.samplerate}Hz, {info.duration:.2f}s, {info.channels}ch")
-        return info.duration
-    except Exception as e:
-        logger.error(f"Invalid audio file: {e}")
-        logger.debug(traceback.format_exc())
-        sys.exit(1)
+        return max(info.duration, get_declared_wav_duration(args.audio, info))
+    except (sf.LibsndfileError, OSError, RuntimeError, ValueError) as sf_err:
+        try:
+            samplerate, duration, channels = _probe_audio_with_ffprobe(args.audio)
+        except FileNotFoundError:
+            logger.error(f"Cannot read this audio file without ffmpeg: {sf_err}. "
+                         "Install ffmpeg and ffprobe, or convert the file to WAV.")
+            sys.exit(1)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as probe_err:
+            logger.error(f"Invalid audio file: {sf_err} (ffprobe: {probe_err})")
+            logger.debug(traceback.format_exc())
+            sys.exit(1)
+        logger.info(f"Audio file: {samplerate}Hz, {duration:.2f}s, {channels}ch (via ffmpeg)")
+        return duration
+
+WHISPERX_REPORT_SECONDS = 60
+
+
+@contextlib.contextmanager
+def report_whisperx_steps(step):
+    """Log a line a minute while WhisperX works, but only after its model has finished a piece of the audio.
+
+    WhisperX is silent while it looks for speech. Its alignment prints every percentage before it starts to work, and
+    then nothing. Both take hours for a long book, and the batch stops a silent worker (#3944).
+    """
+    started = last = time.monotonic()
+
+    def report(*_):
+        nonlocal last
+        now = time.monotonic()
+        if now - last >= WHISPERX_REPORT_SECONDS:
+            last = now
+            logger.info(f"  ↳ {step}: still working after {format_duration(now - started)}")
+
+    with _lazy_import_torch().nn.modules.module.register_module_forward_hook(report):
+        yield
+
+
+def get_whisperx_progress_option(function):
+    """Without this option, a long book prints nothing for hours. A few old copies of WhisperX do not have it."""
+    return {"print_progress": True} if "print_progress" in inspect.signature(function).parameters else {}
+
 
 def transcribe_with_whisperx_cpu(audio_16k: np.ndarray, language: str = "en") -> tuple:
     """Transcribe using WhisperX on CPU (stable, no GPU conflicts)."""
@@ -528,7 +905,9 @@ def transcribe_with_whisperx_cpu(audio_16k: np.ndarray, language: str = "en") ->
         logger.info("✓ WhisperX model loaded")
 
         logger.info("Transcribing audio (this may take a while on CPU)...")
-        result = model.transcribe(audio_16k, batch_size=1, language=language)
+        with report_whisperx_steps("Transcription"):
+            result = model.transcribe(audio_16k, batch_size=1, language=language,
+                                      **get_whisperx_progress_option(model.transcribe))
         detected_lang = result.get("language", language)
         logger.info(f"✓ Transcription complete, detected language: {detected_lang}")
 
@@ -543,14 +922,15 @@ def transcribe_with_whisperx_cpu(audio_16k: np.ndarray, language: str = "en") ->
         logger.info("✓ Alignment model loaded")
 
         logger.debug("Running word-level alignment...")
-        aligned = whisperx_alignment.align(
-            result["segments"],
-            model_a,
-            metadata_a,
-            audio_16k,
-            device,
-            return_char_alignments=False
-        )
+        with report_whisperx_steps("Alignment"):
+            aligned = whisperx_alignment.align(
+                result["segments"],
+                model_a,
+                metadata_a,
+                audio_16k,
+                device,
+                return_char_alignments=False
+            )
         logger.info("✓ Word-level alignment complete")
 
         del model_a
@@ -580,6 +960,68 @@ def transcribe_with_whisperx_cpu(audio_16k: np.ndarray, language: str = "en") ->
 def is_english_language(language: str) -> bool:
     """Use the existing English-only provider's accepted language codes."""
     return language.lower().split("-", 1)[0] == "en"
+
+
+def _get_multilingual_runtime(language):
+    """Only a large-v3 model (51866 tokens) knows Cantonese. An older one reads its number as "translate"."""
+    cantonese = language.lower().split("-", 1)[0] == "yue"
+    return get_whisper_cpp_runtime(script_dir, multilingual=True, least_tokens=51866 if cantonese else 51865)
+
+
+def get_whisper_cpp_model(language):
+    """Return the installed whisper.cpp model that knows this language, or None."""
+    if is_english_language(language):
+        return WHISPER_CPP_MODEL if WHISPER_CPP_AVAILABLE else None
+    runtime = _get_multilingual_runtime(language)
+    return runtime['model'] if runtime['available'] else None
+
+
+def get_missing_speech_model_message(language):
+    """Say why no installed speech model can do this language and what the user can do, or return None."""
+    if WHISPERX_AVAILABLE:
+        return None
+    install = ('stop Alexandria and click Reinstall in Pinokio. Without Pinokio, follow "Other languages" in '
+               'docs/guides/PREPARER_GUIDE.md.')
+    if is_english_language(language):
+        if TRANSFORMERS_WHISPER_AVAILABLE or WHISPER_CPP_AVAILABLE:
+            return None
+        return f"No speech model is installed, so nothing can transcribe the audio.\nTo install one, {install}"
+    code = language.lower().split("-", 1)[0]
+    try:
+        # whisper.cpp has the same list.
+        from transformers.models.whisper.tokenization_whisper import LANGUAGES
+    except ImportError:
+        LANGUAGES = {}
+    if LANGUAGES and code not in LANGUAGES:
+        return (f"The speech models do not know the language code '{language}'.\n"
+                "Use a code such as en, zh, fr, de, ja or es after --lang.")
+    runtime = _get_multilingual_runtime(language)
+    if runtime['available']:
+        return None
+    name = f"{LANGUAGES[code].title()} ({code})" if LANGUAGES else f"the language '{code}'"
+    if runtime['model']:
+        return (f"Only whisper.cpp can transcribe {name}, and this program is not installed.\n"
+                f"To install it, {install}")
+    with open(os.path.join(script_dir, "whisper_assets.json"), encoding="utf-8") as f:
+        assets = json.load(f)
+    file, about = (("ggml-large-v3-turbo-q5_0.bin", "that also knows Cantonese (574 MB)") if code == "yue"
+                   else ("ggml-small.bin", "for about 100 languages (488 MB)"))
+    url = f"https://huggingface.co/{assets['model_repo']}/resolve/{assets['model_revision']}/{file}"
+    folder = os.path.join(script_dir, "models", "whisper.cpp")
+    lines = [f"The installed speech models do not know this language, so they cannot transcribe {name}."
+             if code == "yue" else f"The installed speech models know only English, so they cannot transcribe {name}.",
+             f"What works: {file}, a whisper.cpp model {about}."]
+    if not os.path.isfile(runtime['binary']):
+        lines.append(f"The program whisper.cpp is missing too. First {install}")
+    lines += [f"1. Download {url}",
+              f"2. Put the file into the folder {folder}",
+              "3. Start again. The Preparer finds the model by itself.",
+              "Or do steps 1 and 2 with this command:",
+              f'{"curl.exe" if sys.platform == "win32" else "curl"} -fL --create-dirs '
+              f'-o "{os.path.join(folder, file)}" {url}']
+    if os.environ.get("ALEXANDRIA_WHISPER_CPP_MODEL"):
+        lines.append("Also remove the setting ALEXANDRIA_WHISPER_CPP_MODEL: it names another model.")
+    return "\n".join(lines)
 
 
 ASR_CHUNK_SECONDS = 30
@@ -745,20 +1187,87 @@ def transcribe_with_wav2vec2(audio_16k: np.ndarray, language: str = "en", limit:
 
 
 
+# Stop whisper.cpp only after this long without live progress/output.
+# A slow CPU transcription that keeps printing advancing output has no wall-clock cap (#4013).
+WHISPER_CPP_SILENCE_LIMIT_SECONDS = 3600
+WHISPER_CPP_WATCHDOG_INTERVAL_SECONDS = 60
+_WHISPER_CPP_STDERR_TAIL_CHARS = 16384
+_WHISPER_CPP_TIMESTAMP_RE = re.compile(
+    r"\[[\d:.]+ --> (\d+):(\d+):(\d+)(?:\.(\d+))?"
+)
+
+
+def _join_thread_interruptible(thread):
+    """Wait for a reader thread while keeping Ctrl+C responsive on POSIX and Windows."""
+    while thread.is_alive():
+        thread.join(0.2)
+
+
+def _record_distinct_text_activity(text, recent, on_activity):
+    """Count non-blank output as progress only when not repeating recent lines."""
+    normalized = text.strip()
+    if on_activity is None or not normalized:
+        return
+    digest = hashlib.sha256(normalized.encode("utf-8", errors="replace")).digest()
+    if digest not in recent:
+        recent.append(digest)
+        on_activity()
+
+
+def _collect_whisper_cpp_stderr(stream, tail_chunks, on_activity=None):
+    """Drain stderr concurrently so its pipe cannot deadlock, keeping a bounded tail."""
+    buffered = 0
+    recent_activity = deque(maxlen=16)
+    while True:
+        chunk = stream.readline(4096)
+        if not chunk:
+            break
+        _record_distinct_text_activity(chunk, recent_activity, on_activity)
+        tail_chunks.append(chunk)
+        buffered += len(chunk)
+        while len(tail_chunks) > 1 and buffered - len(tail_chunks[0]) >= _WHISPER_CPP_STDERR_TAIL_CHARS:
+            buffered -= len(tail_chunks.popleft())
+
+
+def log_whisper_cpp_progress(lines, audio_duration, last_lines, on_activity=None):
+    """Log how far whisper.cpp is, once for every ten minutes of audio. Keep its last lines for an error message."""
+    logged = 0
+    max_end_ms = -1
+    recent_non_timestamp = deque(maxlen=16)
+    for line in lines:
+        last_lines.append(line)
+        end = _WHISPER_CPP_TIMESTAMP_RE.match(line.lstrip())
+        if end is None:
+            _record_distinct_text_activity(line, recent_non_timestamp, on_activity)
+            continue
+        hours, minutes, seconds, frac = end.groups()
+        done = int(hours) * 3600 + int(minutes) * 60 + int(seconds)
+        frac_ms = int((frac or "0")[:3].ljust(3, "0"))
+        end_ms = done * 1000 + frac_ms
+        if end_ms > max_end_ms:
+            max_end_ms = end_ms
+            if on_activity is not None:
+                on_activity()
+        if done >= logged + 600:
+            logged = done
+            logger.info(f"  ↳ Progress: {format_duration(done)} of {format_duration(audio_duration)} transcribed")
+
+
 def transcribe_with_whisper_cpp(audio_16k: np.ndarray,
                                 language: str = "en") -> tuple:
-    """Transcribe with the persistent whisper.cpp Small.en installation."""
-    if not is_english_language(language):
+    """Transcribe with the persistent whisper.cpp installation."""
+    model = get_whisper_cpp_model(language)
+    if not model and not is_english_language(language):
         raise ValueError(
-            "whisper.cpp Small.en only supports English; "
+            "The installed whisper.cpp model only supports English; "
             "falling back instead of silently using the wrong model")
-    if not WHISPER_CPP_AVAILABLE:
-        raise ImportError("whisper.cpp binary or Small.en model is unavailable")
+    if not model:
+        raise ImportError("whisper.cpp binary or model is unavailable")
 
     audio_duration = len(audio_16k) / 16000.0
-    logger.info("▶ Initializing whisper.cpp Small.en...")
+    logger.info("▶ Initializing whisper.cpp...")
     logger.info(f"  ├─ Audio: {audio_duration:.1f}s")
-    logger.info(f"  ├─ Model: {WHISPER_CPP_MODEL}")
+    logger.info(f"  ├─ Model: {model}")
     logger.info(f"  └─ Language: {language}")
 
     with tempfile.TemporaryDirectory(
@@ -769,9 +1278,10 @@ def transcribe_with_whisper_cpp(audio_16k: np.ndarray,
         sf.write(audio_path, audio_16k, samplerate=16000)
         command = [
             WHISPER_CPP_BIN,
-            "--model", WHISPER_CPP_MODEL,
+            "--model", model,
             "--file", audio_path,
-            "--language", language,
+            # whisper-cli refuses a region: "en-US" is an unknown language for it.
+            "--language", language.lower().split("-", 1)[0],
             "--max-len", "1",
             "--split-on-word",
             "--output-json-full",
@@ -779,15 +1289,164 @@ def transcribe_with_whisper_cpp(audio_16k: np.ndarray,
             "--no-prints",
         ]
         started = time.monotonic()
-        result = subprocess.run(
-            command, capture_output=True, text=True,
-            timeout=max(3600, math.ceil(audio_duration * 2)),
-            check=False)
+        # Watch for live progress/output instead of enforcing a fixed wall-clock cap (#4013).
+        last_lines = deque(maxlen=20)
+        stderr_chunks = deque()
+        activity_lock = threading.Lock()
+        activity_count = [0]
+
+        def _record_activity():
+            with activity_lock:
+                activity_count[0] += 1
+
+        process = None
+        stdout_reader = None
+        stderr_reader = None
+        watchdog = None
+        watchdog_stop = threading.Event()
+        timed_out = threading.Event()
+        stop_lock = threading.Lock()
+        stopped = [False]
+        silence_limit = WHISPER_CPP_SILENCE_LIMIT_SECONDS
+        watchdog_interval = WHISPER_CPP_WATCHDOG_INTERVAL_SECONDS
+
+        def stop_worker(timeout=1, interrupt=False):
+            with stop_lock:
+                if process is None or stopped[0]:
+                    return
+                stopped[0] = True
+                stop_owned_subprocess(
+                    process, timeout=timeout, interrupt=interrupt,
+                    force_after_grace=True,
+                )
+
+        def _watchdog():
+            seen = 0
+            silent_ticks = 0
+            while not watchdog_stop.wait(watchdog_interval):
+                with activity_lock:
+                    current = activity_count[0]
+                if current != seen:
+                    seen = current
+                    silent_ticks = 0
+                    continue
+                silent_ticks += 1
+                if silent_ticks * watchdog_interval >= silence_limit:
+                    with stop_lock:
+                        if watchdog_stop.is_set() or stopped[0]:
+                            return
+                        if process is None:
+                            return
+                        readers_done = (
+                            (stdout_reader is None or not stdout_reader.is_alive())
+                            and (stderr_reader is None or not stderr_reader.is_alive())
+                        )
+                        if readers_done:
+                            if process.poll() is not None:
+                                return
+                            try:
+                                process.wait(timeout=0.1)
+                            except subprocess.TimeoutExpired:
+                                pass
+                            if process.poll() is not None:
+                                return
+                        timed_out.set()
+                        stopped[0] = True
+                        stop_owned_subprocess(
+                            process, timeout=1, force_after_grace=True,
+                        )
+                    return
+
+        try:
+            process = start_owned_subprocess(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                encoding="utf-8",
+                errors="replace",
+                start_new_session=(os.name == "posix"),
+                creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0),
+                termination_grace=1,
+            )
+            if os.name == "posix":
+                process._alexandria_pgid = process.pid
+
+            watchdog = threading.Thread(target=_watchdog, daemon=True)
+            watchdog.start()
+
+            if process.stdout is not None:
+                stdout_reader = threading.Thread(
+                    target=log_whisper_cpp_progress,
+                    args=(process.stdout, audio_duration, last_lines, _record_activity),
+                    daemon=True,
+                )
+                stdout_reader.start()
+            if process.stderr is not None:
+                stderr_reader = threading.Thread(
+                    target=_collect_whisper_cpp_stderr,
+                    args=(process.stderr, stderr_chunks, _record_activity),
+                    daemon=True,
+                )
+                stderr_reader.start()
+
+            if stdout_reader is not None:
+                _join_thread_interruptible(stdout_reader)
+            if stderr_reader is not None:
+                _join_thread_interruptible(stderr_reader)
+            while process.poll() is None:
+                try:
+                    process.wait(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    pass
+            returncode = process.wait()
+            with stop_lock:
+                watchdog_stop.set()
+        except KeyboardInterrupt:
+            stop_worker(timeout=1, interrupt=True)
+            raise
+        except BaseException:
+            stop_worker(timeout=1)
+            raise
+        finally:
+            with stop_lock:
+                watchdog_stop.set()
+            if process is not None:
+                try:
+                    if (
+                        process.poll() is None
+                        or (stdout_reader is not None and stdout_reader.is_alive())
+                        or (stderr_reader is not None and stderr_reader.is_alive())
+                    ):
+                        stop_worker(timeout=1)
+                finally:
+                    if watchdog is not None and watchdog.is_alive():
+                        watchdog.join()
+                    if stdout_reader is not None and stdout_reader.is_alive():
+                        stdout_reader.join()
+                    if stderr_reader is not None and stderr_reader.is_alive():
+                        stderr_reader.join()
+                    control = getattr(process, "_alexandria_control", None)
+                    if control is not None:
+                        control.close()
+                    for stream in (process.stdout, process.stderr):
+                        if stream is not None:
+                            try:
+                                stream.close()
+                            except OSError:
+                                pass
+
+        stderr_text = "".join(stderr_chunks)
+        if timed_out.is_set():
+            raise subprocess.TimeoutExpired(
+                command, silence_limit,
+                output="".join(last_lines),
+                stderr=stderr_text,
+            )
         elapsed = time.monotonic() - started
-        if result.returncode:
-            detail = (result.stderr or result.stdout or "").strip()[-2000:]
+        if returncode:
+            detail = (stderr_text.strip() or "".join(last_lines).strip())[-2000:]
             raise RuntimeError(
-                f"whisper.cpp exited with code {result.returncode}: {detail}")
+                f"whisper.cpp exited with code {returncode}: {detail}")
         if not os.path.isfile(output_path):
             raise FileNotFoundError(
                 "whisper.cpp completed without writing its JSON output")
@@ -814,9 +1473,8 @@ def _load_diarization_pipeline(hf_token: str, device: str):
     try:
         from pyannote.audio import Pipeline
         import torch as torch_module
-    except ImportError:
-        logger.error("pyannote.audio not installed. Diarization skipped.")
-        return None
+    except ImportError as error:
+        raise RuntimeError(f"pyannote.audio does not load: {error}") from error
 
     if not hf_token:
         logger.warning("No Hugging Face token provided. Diarization requires a token for model access.")
@@ -824,12 +1482,30 @@ def _load_diarization_pipeline(hf_token: str, device: str):
         return None
 
     logger.info(f"▶ Initializing pyannote.audio diarization (device={device})...")
-    pipeline = Pipeline.from_pretrained(DIARIZATION_MODEL_ID, token=hf_token)
+    # revision pinned via app/model_revisions.json.
+    pipeline = Pipeline.from_pretrained(  # nosec B615
+        DIARIZATION_MODEL_ID, revision=DIARIZATION_MODEL_REVISION, token=hf_token
+    )
     if pipeline is None:
         raise ValueError("Failed to load pyannote pipeline. Check your token and model permissions.")
 
     pipeline.to(torch_module.device(device))
     return pipeline
+
+
+def get_missing_speaker_packages_message():
+    """Say what this Python lacks for speaker detection and what the user can do, or return None."""
+    missing = get_missing_speaker_packages()
+    if not missing:
+        return None
+    if missing == ["intervaltree"]:
+        return ("Speaker detection needs the package intervaltree too. "
+                f"Install intervaltree==3.2.1 in this Python, then start again: {sys.executable}")
+    return (f"Speaker detection needs {' and '.join(missing)}. Not installed in this Python: {sys.executable}\n"
+            "On Linux with an AMD card, click Update in Pinokio. Then the page uses the Python in preparer_env, "
+            "which has all packages. In a terminal, use that Python too.\n"
+            "On other computers, the installer cannot add the packages yet. "
+            "Start again without --diarize and --auto-detect-speakers.")
 
 
 def get_speaker_diarization(output, prefer_exclusive: bool = False):
@@ -1009,6 +1685,8 @@ def detect_speaker_count(audio_24k_path: str, hf_token: str, device: str,
 
 
 _TIMESTAMP_BOUNDARY_TOLERANCE_SECS = 0.05
+# Less than about one speech sound is not a word any more.
+_MIN_CUT_WORD_SECS = 0.1
 
 
 def get_validated_word_segments(word_segments, audio_duration):
@@ -1016,7 +1694,9 @@ def get_validated_word_segments(word_segments, audio_duration):
 
     Empty word records carry no transcript information and are discarded.
     Tiny excursions at the audio boundaries are clamped to account for
-    floating-point rounding. Other malformed timing fails the whole backend
+    floating-point rounding. A recording (or ``--limit``) that stops inside the
+    last word is still used: that word ends with the audio, or is left out when
+    too little of it remains. Other malformed timing fails the whole backend
     result so ``choose_and_transcribe`` can apply its existing fallback order.
     """
     if not isinstance(audio_duration, Real) or isinstance(audio_duration, bool):
@@ -1030,6 +1710,8 @@ def get_validated_word_segments(word_segments, audio_duration):
     validated = []
     previous_start = None
     previous_end = None
+    cut_index = None
+    cut_note = None
     tolerance = _TIMESTAMP_BOUNDARY_TOLERANCE_SECS
 
     for index, segment in enumerate(word_segments):
@@ -1041,6 +1723,10 @@ def get_validated_word_segments(word_segments, audio_duration):
         word = word.strip()
         if not word:
             continue
+        if cut_index is not None:
+            # Only the last word may end after the audio.
+            raise ValueError(
+                f"ASR word segment {cut_index} is outside the audio bounds")
 
         start = segment.get("start")
         end = segment.get("end")
@@ -1062,6 +1748,11 @@ def get_validated_word_segments(word_segments, audio_duration):
             start = 0.0
         if audio_duration < end <= audio_duration + tolerance:
             end = audio_duration
+        if 0 <= start < audio_duration < end:
+            cut_index = index
+            cut_note = (f"The audio stops inside the last word, "
+                        f"{end - audio_duration:.2f}s before the word ends.")
+            end = audio_duration
         if start < 0 or end > audio_duration:
             raise ValueError(
                 f"ASR word segment {index} is outside the audio bounds")
@@ -1074,6 +1765,12 @@ def get_validated_word_segments(word_segments, audio_duration):
         if previous_end is not None and end < previous_end:
             raise ValueError(
                 f"ASR word segment {index} ends before the previous word")
+        if cut_index is not None:
+            if end - start < _MIN_CUT_WORD_SECS:
+                cut_note += (f" Only {end - start:.2f}s of it can be heard, "
+                             "so this word is left out.")
+                continue
+            cut_note += " The word is kept up to the end of the audio."
 
         copied = dict(segment)
         copied.update({"word": word, "start": start, "end": end})
@@ -1083,6 +1780,8 @@ def get_validated_word_segments(word_segments, audio_duration):
 
     if not validated:
         raise ValueError("ASR returned no usable word segments")
+    if cut_note is not None:
+        logger.warning(f"⚠ {cut_note} All other words are used as they are.")
     return validated
 
 
@@ -1090,6 +1789,8 @@ def choose_and_transcribe(audio_16k: np.ndarray, device: str, language: str, lim
     """Transcribe using Wav2Vec2 (continuous context-aware) as primary with fallbacks."""
 
     audio_16k = audio_16k[:get_asr_sample_count(len(audio_16k), 16000, limit)]
+    whisper_model = get_whisper_cpp_model(language)
+    whisper_name = os.path.basename(whisper_model) if whisper_model else None
 
     logger.info("=" * 70)
     logger.info("ASR Method Selection")
@@ -1098,7 +1799,7 @@ def choose_and_transcribe(audio_16k: np.ndarray, device: str, language: str, lim
     logger.info(f"Language: {language}")
     logger.info(f"Available ASR methods:")
     logger.info(f"  - Wav2Vec2 (GPU continuous): {TRANSFORMERS_WHISPER_AVAILABLE}")
-    logger.info(f"  - whisper.cpp Small.en: {WHISPER_CPP_AVAILABLE}")
+    logger.info(f"  - whisper.cpp: {whisper_name or 'no model for this language'}")
     logger.info(f"  - WhisperX (CPU mode): {WHISPERX_AVAILABLE}")
 
     # Try Wav2Vec2 first (continuous context-aware)
@@ -1118,21 +1819,21 @@ def choose_and_transcribe(audio_16k: np.ndarray, device: str, language: str, lim
         except Exception as e:
             logger.warning(f"✗ Wav2Vec2 failed: {e}")
             logger.debug(traceback.format_exc())
-            logger.info("Falling back to whisper.cpp Small.en...")
+            logger.info("Falling back to whisper.cpp...")
 
-    # Fallback to whisper.cpp Small.en
-    if WHISPER_CPP_AVAILABLE:
+    # Fallback to whisper.cpp
+    if whisper_model:
         logger.info("-" * 70)
-        logger.info("▶ Method 2: whisper.cpp Small.en [native GPU acceleration]")
+        logger.info(f"▶ Method 2: whisper.cpp with {whisper_name} [native GPU acceleration]")
         logger.info("-" * 70)
         try:
             word_segments, detected_lang = transcribe_with_whisper_cpp(
                 audio_16k, language)
             word_segments = get_validated_word_segments(
                 word_segments, len(audio_16k) / 16000.0)
-            logger.info("✓ SUCCESS with whisper.cpp Small.en")
+            logger.info(f"✓ SUCCESS with whisper.cpp and {whisper_name}")
             logger.info(f"  ├─ Words extracted: {len(word_segments)}")
-            logger.info(f"  └─ Language: {detected_lang} (English-only model)")
+            logger.info(f"  └─ Language: {detected_lang}")
             return word_segments, detected_lang
         except Exception as e:
             logger.warning(f"✗ whisper.cpp failed: {e}")
@@ -1157,9 +1858,10 @@ def choose_and_transcribe(audio_16k: np.ndarray, device: str, language: str, lim
             logger.debug(traceback.format_exc())
 
     logger.critical("=" * 70)
-    logger.critical("✗ CRITICAL: No ASR method available!")
-    logger.critical(
-        "Run the Pinokio installer to build whisper.cpp, or install WhisperX.")
+    for line in (get_missing_speech_model_message(language)
+                 or "No speech model could transcribe this audio. The reasons are above, in the lines with ✗."
+                 ).splitlines():
+        logger.critical(line)
     logger.critical("=" * 70)
     sys.exit(1)
 
@@ -1521,7 +2223,7 @@ def get_resumed_source_cursor(entries, source_state, source_identity, keep_unali
             raise RunStateError(
                 'Legacy source checkpoint has no unique exact source position; '
                 'preserve dataset_temp and recover its source cursor explicitly '
-                'before resuming, or run without --resume to restart annotation')
+                'before resuming, or use --force to start over')
         cursor = matches[0]
         logger.warning('Recovered legacy source cursor from a unique exact saved source span')
     return cursor
@@ -1694,8 +2396,7 @@ def _load_llm(model_path):
         )
     logger.info(f"✓ LLM loaded: {os.path.basename(model_path)}")
     if hasattr(llm, 'n_gpu_layers'):
-        logger.info(f"  ├─ Requested GPU layers: {llm.n_gpu_layers}")
-    logger.info(f"  └─ Reported model device: {llm.metadata.get('device', 'unknown')}")
+        logger.info(f"  └─ Requested GPU layers: {llm.n_gpu_layers}")
 
     # Verify model responsiveness; completion alone does not prove GPU offload.
     logger.debug("Verifying model responsiveness with test prompt...")
@@ -1862,7 +2563,8 @@ def _annotate_batch(llm, batch_data, alignment, batch_size, timing, stats):
 
 
 def _save_chunk_metadata(item, annotated, character, narrator_style, book_title,
-                         metadata, checkpoint_file, stats, timing, segment_idx, temp_dir):
+                         metadata, checkpoint_file, stats, timing, segment_idx, temp_dir,
+                         language=None):
     """Save audio WAV and write metadata for a single chunk.
     
     Used by both per-chunk and batch annotation modes.
@@ -1925,6 +2627,9 @@ def _save_chunk_metadata(item, annotated, character, narrator_style, book_title,
             entry["narrator_style"] = enriched_style
         if book_title:
             entry["book_title"] = book_title
+        recorded_lang = normalize_language_code(language) if language else None
+        if recorded_lang:
+            entry["language"] = recorded_lang
         metadata.append(entry)
 
         checkpoint_file.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -2042,9 +2747,10 @@ def get_average_word_confidence(word_segments):
 def annotate_chunks(word_segments, model_path, chunk_size, audio_24k_source,
                     resume=False, audio_source_path=None, fallback_model_path=None,
                     source_state=None, source_threshold=0.65, keep_unaligned=False,
-                    min_chunk_duration=2.0, min_confidence=0.85, min_snr=15,
+                    min_chunk_duration=2.0, min_confidence=0.85, min_snr=DEFAULT_MIN_SNR,
                     book_title=None, character=None, narrator_style=None,
-                    batch_size=1, run_identity=None, summary_output=None):
+                    batch_size=1, run_identity=None, summary_output=None,
+                    language=None):
     """Create and annotate chunks with periodic checkpointing and resume support.
 
     audio_24k_source: either a numpy array (in-memory) or a path to a 24kHz WAV file.
@@ -2237,6 +2943,7 @@ def annotate_chunks(word_segments, model_path, chunk_size, audio_24k_source,
             _save_chunk_metadata(
                 item, annotated, character, narrator_style, book_title,
                 metadata, checkpoint_file, stats, timing, idx, temp_dir,
+                language=language,
             )
             context.append(item["text"])
         batch_buffer.clear()
@@ -2687,12 +3394,14 @@ def annotate_chunks(word_segments, model_path, chunk_size, audio_24k_source,
                         annotated, character, narrator_style, book_title,
                         metadata, checkpoint_file, stats, timing,
                         segment_idx, temp_dir,
+                        language=language,
                     )
 
                     chunk_times.append(time.monotonic() - chunk_t0)
 
                     # Dynamic ETA from rolling average
-                    if (segment_idx + 1) % 10 == 0:
+                    # Without a graphics card, one chunk can take many minutes.
+                    if (segment_idx + 1) % 10 == 0 or chunk_times[-1] >= 60:
                         avg_chunk_s = sum(chunk_times) / len(chunk_times)
                         elapsed_s = time.monotonic() - annotation_start_time
                         remaining_chunks = max(0, estimated_chunks_total - segment_idx - 1)
@@ -2978,6 +3687,68 @@ _NAME_SANITIZE_RE = re.compile(r"[^A-Za-z0-9_-]")
 _NAME_COLLAPSE_RE = re.compile(r"([_-])[_-]+")  # _-_ → -, ___ → _
 
 
+def _build_zip_volume_basename(
+    output_basename: str,
+    meta_parts: List[str],
+    vol_tag: str = "",
+    *,
+    disambiguator: Optional[str] = None,
+    reserve_vol_suffix_bytes: Optional[int] = None,
+) -> str:
+    """Build a volume basename that preserves output_stem prefix and fits within 255 UTF-8 bytes.
+
+    A volume needs room for ".{V}.volumes.lock" only, so every name of up to 241 bytes stays unchanged.
+    Overlong names are truncated on a UTF-8 boundary with a deterministic SHA-256 suffix
+    computed from the full un-truncated name, keeping any _volNN tag right before the extension.
+    """
+    output_ref = Path(output_basename)
+    output_stem, ext = output_ref.stem, output_ref.suffix
+    vol_suffix = f"_{vol_tag}" if vol_tag else ""
+    parts = [output_stem, *meta_parts]
+    if vol_tag:
+        parts.append(vol_tag)
+    untruncated = "_".join(parts) + ext if len(parts) > 1 else output_basename
+    untruncated_group = "_".join([output_stem, *meta_parts]) + ext if meta_parts else output_basename
+
+    vol_suffix_bytes = len(vol_suffix.encode("utf-8"))
+    effective_vol_bytes = (
+        vol_suffix_bytes
+        if reserve_vol_suffix_bytes is None
+        else max(vol_suffix_bytes, reserve_vol_suffix_bytes)
+    )
+    bare_len = len(os.fsencode(output_basename)) + 1 + _ZIP_TRUNCATION_HASH_LEN + effective_vol_bytes
+    budget = _ZIP_MAX_LOCKED_BASENAME_BYTES
+    if bare_len > budget:
+        raise RunStateError(f"ZIP output filename is too long for volume suffix: {output_basename}")
+
+    group_max_len = (
+        len(os.fsencode(untruncated)) - vol_suffix_bytes + effective_vol_bytes
+    )
+    fits_untruncated = group_max_len <= budget
+
+    if disambiguator is None:
+        if fits_untruncated:
+            return untruncated
+        digest = hashlib.sha256(os.fsencode(untruncated_group)).hexdigest()[:_ZIP_TRUNCATION_HASH_LEN]
+    else:
+        if fits_untruncated:
+            legacy_suffix = hashlib.sha256(disambiguator.encode("utf-8")).hexdigest()[:_ZIP_TRUNCATION_HASH_LEN]
+            untruncated_ref = Path(untruncated)
+            legacy_candidate = f"{untruncated_ref.stem}_{legacy_suffix}{untruncated_ref.suffix}"
+            if len(os.fsencode(legacy_candidate)) - vol_suffix_bytes + effective_vol_bytes <= budget:
+                return legacy_candidate
+        digest = hashlib.sha256(
+            os.fsencode(untruncated_group) + b"\0" + disambiguator.encode("utf-8")
+        ).hexdigest()[:_ZIP_TRUNCATION_HASH_LEN]
+
+    meta_stem = "_".join(meta_parts)
+    meta_budget = budget - bare_len - 1
+    truncated_meta = _truncate_utf8_bytes(meta_stem, meta_budget).strip("_-")
+    if truncated_meta:
+        return f"{output_stem}_{truncated_meta}_{digest}{vol_suffix}{ext}"
+    return f"{output_stem}_{digest}{vol_suffix}{ext}"
+
+
 def _sanitize_name_part(text) -> str:
     """Make a single naming token filesystem-safe: normalize unicode dashes,
     spaces→_, strip everything else, collapse runs of _ and -.
@@ -3152,7 +3923,7 @@ def get_training_eligible_chunks(metadata):
     return eligible, mixed, unverifiable
 
 
-def _create_zip_dataset(metadata: List[Dict], output_path: str, val_split: float = 0.10, zip_max_files: int = 200, unique_speakers: set = None):
+def _create_zip_dataset(metadata: List[Dict], output_path: str, val_split: float = 0.10, zip_max_files: int = 200, unique_speakers: set = None, language: Optional[str] = None):
     """Bundle annotated chunks and metadata into segmented ZIP files (volumes),
     grouped by speaker, character, and narrator style."""
     temp_dir = "dataset_temp"
@@ -3186,7 +3957,15 @@ def _create_zip_dataset(metadata: List[Dict], output_path: str, val_split: float
     logger.info(f"  ├─ Unique speaker/character/style combinations: {len(groups)}")
 
     import random
-    base, ext = os.path.splitext(output_path)
+    bounded_output_path = _bound_zip_output_path(output_path)
+    if bounded_output_path != output_path:
+        logger.warning(
+            f"Truncated overlong ZIP output filename to stay within 255-byte filesystem limit: "
+            f"{os.path.basename(bounded_output_path)}"
+        )
+        output_path = bounded_output_path
+
+    output_dir, output_basename = os.path.split(output_path)
     planned = []
     used_paths = set()
     for (speaker, char, style), group_metadata in groups.items():
@@ -3194,22 +3973,32 @@ def _create_zip_dataset(metadata: List[Dict], output_path: str, val_split: float
         safe_speaker = _sanitize_name_part(speaker)
         safe_char = _sanitize_name_part(char)
         safe_style = _sanitize_name_part(style)
+        meta_parts = []
+        if unique_speakers and len(unique_speakers) > 1:
+            meta_parts.append(safe_speaker)
+        if safe_char != 'narrator':
+            meta_parts.append(safe_char)
+        if safe_style != 'default':
+            meta_parts.append(safe_style)
+        group_vol_suffix_bytes = len(f"_vol{num_vols:02d}") if num_vols > 1 else 0
         for vol_idx in range(num_vols):
-            parts = [base]
-            if unique_speakers and len(unique_speakers) > 1:
-                parts.append(safe_speaker)
-            if safe_char != 'narrator':
-                parts.append(safe_char)
-            if safe_style != 'default':
-                parts.append(safe_style)
-            if num_vols > 1:
-                parts.append(f'vol{vol_idx + 1:02d}')
-            vol_path = '_'.join(parts) + ext if len(parts) > 1 else output_path
+            vol_tag = f'vol{vol_idx + 1:02d}' if num_vols > 1 else ''
+            vol_basename = _build_zip_volume_basename(
+                output_basename,
+                meta_parts,
+                vol_tag,
+                reserve_vol_suffix_bytes=group_vol_suffix_bytes,
+            )
+            vol_path = os.path.join(output_dir, vol_basename) if output_dir else vol_basename
             if vol_path in used_paths:
-                import hashlib
-                suffix = hashlib.sha256(repr((speaker, char, style)).encode('utf-8')).hexdigest()[:10]
-                stem, extension = os.path.splitext(vol_path)
-                vol_path = f'{stem}_{suffix}{extension}'
+                vol_basename = _build_zip_volume_basename(
+                    output_basename,
+                    meta_parts,
+                    vol_tag,
+                    disambiguator=repr((speaker, char, style)),
+                    reserve_vol_suffix_bytes=group_vol_suffix_bytes,
+                )
+                vol_path = os.path.join(output_dir, vol_basename) if output_dir else vol_basename
                 if vol_path in used_paths:
                     raise RunStateError(f'ZIP volume filename collision: {vol_path}')
             used_paths.add(vol_path)
@@ -3219,6 +4008,7 @@ def _create_zip_dataset(metadata: List[Dict], output_path: str, val_split: float
     total_val = 0
     total_vols = 0
 
+    recorded_lang = normalize_language_code(language) if language else None
     new_names = [os.path.basename(path) for _, _, path in planned]
     staged_bytes = 0
     with apply_zip_volume_set(output_path, new_names) as stage:
@@ -3251,6 +4041,8 @@ def _create_zip_dataset(metadata: List[Dict], output_path: str, val_split: float
 
                         zip_entry = entry.copy()
                         zip_entry["audio_filepath"] = zip_wav_path
+                        if recorded_lang and not zip_entry.get("language"):
+                            zip_entry["language"] = recorded_lang
 
                         if is_val:
                             val_meta.append(zip_entry)
@@ -3296,7 +4088,8 @@ def _create_zip_dataset(metadata: List[Dict], output_path: str, val_split: float
     logger.info(f"✓ ALL VOLUMES COMPLETED.")
 
 
-def build_phase_command(phase: str, argv: List[str], *, output: Optional[str] = None) -> List[str]:
+def build_phase_command(phase: str, argv: List[str], *, output: Optional[str] = None,
+                        resume: bool = False) -> List[str]:
     """Forward user arguments while replacing only the internal phase option."""
     forwarded = []
     index = 0
@@ -3310,6 +4103,8 @@ def build_phase_command(phase: str, argv: List[str], *, output: Optional[str] = 
             continue
         forwarded.append(arg)
         index += 1
+    if resume and '--resume' not in forwarded:
+        forwarded.append('--resume')
     if output is not None:
         forwarded.extend(['--output', output])
     return [sys.executable, __file__, '--phase', phase, *forwarded]
@@ -3332,7 +4127,10 @@ def main():
     parser.add_argument("--chunk-size", type=float, default=10.0)
     parser.add_argument("--min-chunk-duration", type=float, default=2.0, help="Minimum duration for an audio chunk to be kept (default: 2.0s)")
     parser.add_argument("--min-confidence", type=float, default=0.85, help="Minimum average word confidence for a chunk to be kept (default: 0.85)")
-    parser.add_argument("--min-snr", type=int, default=15, help="Minimum Signal-to-Noise Ratio (SNR) in dB for a chunk to be kept (default: 15)")
+    parser.add_argument("--min-snr", type=int,
+                        help="Minimum Signal-to-Noise Ratio (SNR) in dB for a chunk to be kept "
+                             f"(default: {DEFAULT_MIN_SNR}; unfinished work that began with {OLD_DEFAULT_MIN_SNR}, "
+                             "the default before, goes on with it)")
     parser.add_argument("--batch-size", type=int, default=1,
                         help="Number of chunks to annotate per LLM call (default: 1). "
                              "Higher values (3-5) reduce LLM overhead by ~30-50%% but "
@@ -3345,14 +4143,17 @@ def main():
     parser.add_argument("--asr-output", help="Path to save/load ASR word segments (default: dataset_temp/asr_segments.json)")
     parser.add_argument("--alignment-report", help="Sampled source-alignment JSON report; requires --phase asr and --source")
     parser.add_argument("--summary-output", help="Structured annotation-attempt summary JSON destination")
-    parser.add_argument("--scratch-audio", help="Path to 24k scratch WAV (default: dataset_temp/audio_24k.wav)")
+    parser.add_argument("--scratch-audio", help="Path to 24k scratch WAV (default: dataset_temp/audio_24k_scratch.wav)")
     parser.add_argument("--output", default="alexandria_dataset.zip",
                         help="Output ZIP path. If left at the default — or set to "
                              "'dataset.zip' / 'output.zip' — a name is auto-derived "
                              "from --source (ePub title+author, or filename stem). "
                              "Any other value is used verbatim.")
     parser.add_argument("--resume", action="store_true",
-                        help="Resume from existing dataset_temp/ instead of starting over")
+                        help="Go on with this book's unfinished work, and stop if there is none. Without this "
+                             "option, the run goes on with unfinished work that it finds, or starts from scratch")
+    parser.add_argument("--force", action="store_true",
+                        help="Delete this book's unfinished work and start from scratch")
     parser.add_argument("--val-split", type=float, default=0.10,
                         help="Ratio of segments to carve out for validation (default: 0.10)")
     parser.add_argument("--zip-max-files", type=int, default=200,
@@ -3404,6 +4205,9 @@ def main():
     parser.add_argument("--enrich-emotional-tone", action="store_true", help="Instruct LLM to extract emotional tone.")
 
     args = parser.parse_args()
+    uses_default_snr = args.min_snr is None  # Not in args: every option there is part of the run's record.
+    if uses_default_snr:
+        args.min_snr = DEFAULT_MIN_SNR
     log_file = ensure_preparer_logging()
     logger.info("=== Alexandria Master Preparer Started ===")
     logger.info(f"Log file: {log_file}")
@@ -3424,7 +4228,39 @@ def main():
         parser.error("--skip-annotation is not implemented; omit it and provide --model")
     if args.alignment_report and (args.phase != 'asr' or not args.source):
         parser.error('--alignment-report requires --phase asr and --source')
-    if (args.auto_detect_speakers or args.diarize) and not args.hf_token:
+    def refuse(message):
+        """Stop like parser.error(), but without its long list of options, and also write the log file."""
+        for line in message.splitlines():
+            logger.critical(line)
+        sys.exit(2)
+
+    def refuse_missing_file(option, path):
+        folder = "" if os.path.isabs(path) else f"\nThe Preparer looked for it in this folder: {os.getcwd()}"
+        refuse(f"{option}: this file does not exist: {path}{folder}")
+
+    def ensure_annotation_model_exists():
+        """Stop before a step of hours if no model can do the last one. With another path, that step runs again."""
+        paths = [path for path in (args.model, args.fallback_model) if path]
+        if args.phase is None and not any(map(os.path.isfile, paths)):
+            refuse_missing_file("--model", args.model)
+
+    def ensure_transcription_can_run():
+        """Stop before the first long step if this run cannot finish it, or a step after it."""
+        ensure_annotation_model_exists()
+        if args.fallback_model and not os.path.exists(args.fallback_model):
+            refuse_missing_file("--fallback-model", args.fallback_model)
+        if args.phase is None and args.enrich_with_llm and not os.path.isfile(args.llm_model_path):
+            refuse_missing_file("--llm-model-path", args.llm_model_path)
+        problem = (get_missing_speech_model_message(args.lang)
+                   or (get_missing_speaker_packages_message() if detect_speakers else None))
+        if problem:
+            refuse(problem)
+
+    detect_speakers = args.auto_detect_speakers or args.diarize
+    if detect_speakers and not args.hf_token:
+        missing = get_missing_speaker_packages_message()
+        if missing:
+            refuse(missing)  # A token would not help.
         parser.error("Speaker diarization requires --hf-token or the HF_TOKEN environment variable")
 
     needs_annotation_model = args.phase != "asr"
@@ -3455,8 +4291,54 @@ def main():
         args.output = derived_output
 
     try:
+        bounded_output = _bound_zip_output_path(args.output)
+    except RunStateError as error:
+        refuse(str(error))
+    if bounded_output != args.output:
+        logger.warning(f"Truncated overlong output filename: {bounded_output} "
+                       f"(was: {args.output})")
+        args.output = bounded_output
+
+    if args.phase in (None, 'annotate'):
+        try:
+            ensure_zip_output_ready(args.output)
+        except (RunStateError, OSError) as error:
+            refuse(str(error))
+    # --force deletes the old work, so this check comes first. Without it, the work can hold a finished
+    # transcription, which needs no speech model, no pyannote and perhaps no model for the other steps.
+    if args.phase == 'asr' or (args.phase is None and args.force):
+        ensure_transcription_can_run()
+
+    try:
         run_lock_fd = acquire_run_lock('dataset_temp')
         run_identity = get_run_identity(args)
+        # Only the first process looks for work. The phases that it starts inherit its lock.
+        if not (os.environ.get(LOCK_ENV) or os.environ.get(LOCK_HANDLE_ENV)):
+            needs_work = args.resume or args.phase in ('enrich', 'annotate')
+            if args.force and needs_work:
+                parser.error('--force starts from scratch; do not use it with --resume, --phase enrich or --phase annotate')
+            again = args.phase == 'asr'
+            if again:
+                # This phase always transcribes everything, so --resume has nothing to go on with. With it,
+                # a retry of run_with_restart.sh would put the clips of the old transcription beside the new one.
+                needs_work = args.resume = False
+            old_identity = None
+            if uses_default_snr and not (again or args.force):
+                # Unfinished work goes on with the limit that it began with: the work in the run folder first,
+                # then the work with the most clips.
+                old_options = {**run_identity.get('options', {}), 'min_snr': OLD_DEFAULT_MIN_SNR}
+                old_identity = {**run_identity, 'options': old_options}
+            found_work, messages = ensure_own_work('dataset_temp', run_identity, also=old_identity, resume=needs_work,
+                                                   force=args.force, again=again)
+            if found_work and old_identity is not None and get_saved_work('dataset_temp').is_same_run(old_identity):
+                run_identity, args.min_snr = old_identity, OLD_DEFAULT_MIN_SNR
+            for message in messages:
+                logger.warning(f"⚠ {message}")
+            if args.min_snr == OLD_DEFAULT_MIN_SNR and uses_default_snr:
+                logger.warning(f"⚠ This work began with a noise limit of {OLD_DEFAULT_MIN_SNR} dB, the default before, "
+                               f"so the run goes on with --min-snr {OLD_DEFAULT_MIN_SNR}. For a new dataset with the "
+                               f"new default, stop, then use --min-snr {DEFAULT_MIN_SNR}. The old work then waits.")
+            args.resume = args.resume or found_work
         start_fresh = (args.phase is None or args.phase == 'asr') and not args.resume
         ensure_run_manifest('dataset_temp', run_identity, fresh=start_fresh)
     except (RunStateError, OSError) as error:
@@ -3464,6 +4346,9 @@ def main():
 
     def run_phase(command):
         return run_phase_with_lock(command, run_lock_fd)
+
+    # The phases don't look for work, so they get the limit that this process chose.
+    phase_options = sys.argv[1:] + (['--min-snr', str(args.min_snr)] if uses_default_snr else [])
 
     # ── Phase Orchestration ──────────────────────────────────────────────────
     # ROCm HIP contexts from PyTorch (Wav2Vec2) and llama-cpp often conflict
@@ -3482,7 +4367,8 @@ def main():
             should_run_asr = False
 
         if should_run_asr:
-            asr_cmd = build_phase_command('asr', sys.argv[1:], output=args.output)
+            ensure_transcription_can_run()
+            asr_cmd = build_phase_command('asr', phase_options, output=args.output, resume=args.resume)
 
             logger.info("▶ Launching ASR Phase...")
             res = run_phase(asr_cmd)
@@ -3503,8 +4389,9 @@ def main():
                 logger.error("▶ LLM enrichment requested but --llm-model-path not provided")
                 sys.exit(1)
 
+            ensure_annotation_model_exists()
             # Run enrichment as a subprocess to reuse the same chunking logic
-            enrich_cmd = build_phase_command('enrich', sys.argv[1:], output=args.output)
+            enrich_cmd = build_phase_command('enrich', phase_options, output=args.output, resume=args.resume)
 
             logger.info("▶ Launching LLM Enrichment Phase...")
             res = run_phase(enrich_cmd)
@@ -3513,7 +4400,7 @@ def main():
                 sys.exit(res.returncode)
 
         # 3. Run Annotation Phase
-        ann_cmd = build_phase_command('annotate', sys.argv[1:], output=args.output)
+        ann_cmd = build_phase_command('annotate', phase_options, output=args.output, resume=args.resume)
 
         logger.info("▶ Launching Annotation Phase...")
         res = run_phase(ann_cmd)
@@ -3559,7 +4446,7 @@ def main():
             log_torch_info()
 
             progress.start("Validate inputs")
-            validate_inputs(args)
+            expected_duration = validate_inputs(args)
             progress.complete()
 
             progress.start("Load audio")
@@ -3567,15 +4454,20 @@ def main():
             logger.debug(f"Loading audio from {args.audio} (single read)...")
             load_t0 = time.monotonic()
             is_oversized, input_duration, _ = _wav_overflow_info(args.audio)
+            scratch_use_rf64 = _scratch_wav_needs_rf64(
+                duration_secs=_get_audio_duration_hint(args.audio, expected_duration)
+            )
 
-            if is_oversized or input_duration > 600 or args.audio_channel != "mix":
-                logger.info("  Using file-backed ffmpeg loader for long audio")
+            if needs_ffmpeg_loader(args.audio, is_oversized, input_duration, args.audio_channel):
+                logger.info("  Using file-backed ffmpeg loader for audio")
                 decode_temp_dir = tempfile.TemporaryDirectory(
                     prefix="alexandria_asr_", dir=temp_dir)
                 audio_16k = decode_audio_to_asr_streams(
                     args.audio, audio_24k_path,
                     os.path.join(decode_temp_dir.name, "audio_16k.f32"),
-                    **({"channel": args.audio_channel} if args.audio_channel != "mix" else {}))
+                    **({"channel": args.audio_channel} if args.audio_channel != "mix" else {}),
+                    **({"use_rf64": True} if scratch_use_rf64 else {}),
+                )
                 decoded_audio_mapping = audio_16k
                 sf_info_24k = sf.info(audio_24k_path)
                 duration_secs = sf_info_24k.duration
@@ -3605,13 +4497,14 @@ def main():
                 logger.info(f"  Audio: {duration_secs:.1f}s @ {len(audio_24k)} samples (loaded in {time.monotonic()-load_t0:.1f}s)")
 
                 logger.debug(f"  Spilling 24kHz audio to scratch file: {audio_24k_scratch}")
-                sf.write(audio_24k_scratch, audio_24k, 24000, subtype="PCM_16")
+                _write_scratch_wav(audio_24k_scratch, audio_24k, 24000)
                 del audio_24k
                 gc.collect()
 
                 scratch_size_mb = os.path.getsize(audio_24k_scratch) / (1024 * 1024)
                 logger.info(f"  ├─ Scratch audio: {audio_24k_scratch} ({scratch_size_mb:.1f} MB, PCM_16) - freed from RAM")
 
+            warn_if_audio_is_cut(expected_duration, duration_secs, args.audio)
             mark_artifact_complete(temp_dir, run_identity, 'scratch', audio_24k_path)
             progress.complete()
 
@@ -3686,7 +4579,8 @@ def main():
             write_json_atomic({
                 "detected_lang": detected_lang,
                 "word_segments": word_segments,
-                "audio_duration": duration_secs
+                "audio_duration": duration_secs,
+                "expected_duration": expected_duration
             }, asr_output_path)
             mark_artifact_complete(temp_dir, run_identity, 'asr', asr_output_path)
 
@@ -3834,13 +4728,22 @@ def main():
 
             # Reuse only scratch owned by this exact run; recreate if absent.
             validate_scratch_path(temp_dir, run_identity, audio_24k_path)
+            if os.path.exists(audio_24k_path) and is_scratch_wav_cut(audio_24k_path):
+                logger.warning("⚠ Scratch audio from before the update loses its end; decoding it again.")
+                os.remove(audio_24k_path)
             if not os.path.exists(audio_24k_path):
                 logger.info(f"▶ Scratch audio not found at {audio_24k_path}, recreating from source...")
                 is_oversized, input_duration, _ = _wav_overflow_info(args.audio)
-                if is_oversized or input_duration > 600 or args.audio_channel != "mix":
-                    logger.info("  Using file-backed ffmpeg loader for long audio")
-                    _ffmpeg_decode_to_wav(args.audio, audio_24k_path, 24000, mono=True,
-                                          **({"channel": args.audio_channel} if args.audio_channel != "mix" else {}))
+                scratch_use_rf64 = _scratch_wav_needs_rf64(
+                    duration_secs=_get_audio_duration_hint(args.audio, input_duration)
+                )
+                if needs_ffmpeg_loader(args.audio, is_oversized, input_duration, args.audio_channel):
+                    logger.info("  Using file-backed ffmpeg loader for audio")
+                    _ffmpeg_decode_to_wav(
+                        args.audio, audio_24k_path, 24000, mono=True,
+                        **({"channel": args.audio_channel} if args.audio_channel != "mix" else {}),
+                        **({"use_rf64": True} if scratch_use_rf64 else {}),
+                    )
                 else:
                     l = _lazy_import_librosa()
                     audio_native, native_sr = l.load(args.audio, sr=None, mono=True)
@@ -3849,7 +4752,7 @@ def main():
                     else:
                         logger.debug(f"  Resampling to 24kHz (in memory)...")
                         audio_24k = l.resample(audio_native, orig_sr=native_sr, target_sr=24000)
-                    sf.write(audio_24k_path, audio_24k, 24000, subtype="PCM_16")
+                    _write_scratch_wav(audio_24k_path, audio_24k, 24000)
                     del audio_native, audio_24k
                 logger.info(f"  Scratch audio recreated: {audio_24k_path}")
                 mark_artifact_complete(temp_dir, run_identity, 'scratch', audio_24k_path)
@@ -3886,7 +4789,7 @@ def main():
                 raise RunStateError('Requested diarization artifact is incomplete or stale')
             if diarization_verified:
                 logger.info(f"▶ Loading diarization results from {diarization_path}...")
-                with open(diarization_path, "r") as f:
+                with open(diarization_path, "r", encoding="utf-8") as f:
                     speaker_segments = json.load(f)
                 if speaker_segments and not INTERVALTREE_AVAILABLE:
                     logger.error("✗ 'intervaltree' package required for speaker diarization assignment. Install with: pip install intervaltree")
@@ -3943,13 +4846,22 @@ def main():
                 batch_size=args.batch_size,
                 run_identity=run_identity,
                 summary_output=args.summary_output,
+                language=detected_lang,
             )
             logger.info(f"  Chunks annotated: {len(metadata)}")
             progress.complete()
 
             progress.start("Create output dataset")
-            _create_zip_dataset(metadata, args.output, val_split=args.val_split, zip_max_files=args.zip_max_files, unique_speakers=unique_speakers)
+            _create_zip_dataset(
+                metadata, args.output, val_split=args.val_split,
+                zip_max_files=args.zip_max_files, unique_speakers=unique_speakers,
+                language=detected_lang,
+            )
             progress.complete()
+            # The first warning is hours up in the log, or in the log of an earlier run.
+            with open(asr_output_path, "r", encoding="utf-8") as f:
+                asr_data = json.load(f)
+            warn_if_audio_is_cut(asr_data.get("expected_duration"), asr_data.get("audio_duration"), args.audio)
 
             logger.info("✓ Annotation Phase completed successfully.")
             return 0

@@ -20,13 +20,15 @@ import shutil
 import subprocess
 import threading
 import time
+import unicodedata
 from weakref import WeakValueDictionary
 from copy import deepcopy
 from urllib.parse import urlparse
 
 from review_startup import get_safe_model_name
 from utils import run_rocm_smi_json
-from lmstudio_endpoint import get_lmstudio_endpoint_status, open_no_redirect
+from lmstudio_endpoint import (get_http_probe_root, get_lmstudio_endpoint_status,
+                               open_no_redirect)
 
 # Distinguishes an omitted legacy argument from an explicitly resolved None:
 # None is authoritative ("send no credential"), omission is just old-call shape.
@@ -176,8 +178,18 @@ def is_local_llm_endpoint(base_url):
     if not base_url:
         return True
     try:
-        host = (urlparse(base_url).hostname or "").lower().removesuffix(".")
+        raw_host = (urlparse(base_url).hostname or "").lower()
     except ValueError:
+        return False
+    if not raw_host:
+        return True
+    has_trailing_dot = raw_host.endswith(".")
+    host = raw_host.removesuffix(".")
+    if not host or not host.strip("."):
+        return False
+    if host == "localhost":
+        return True
+    if has_trailing_dot:
         return False
     if host in _LOCAL_HOSTS:
         return True
@@ -189,21 +201,57 @@ def is_local_llm_endpoint(base_url):
     return address.is_loopback or (mapped is not None and mapped.is_loopback)
 
 
-def normalize_llm_endpoint(base_url):
+def _has_url_control_char(text: str) -> bool:
+    return any(
+        ord(ch) < 32
+        or ord(ch) == 127
+        or 0x80 <= ord(ch) <= 0x9F
+        or unicodedata.category(ch) in ("Cf", "Cs")
+        for ch in text
+    )
+
+
+def _has_extra_url_part(base_url):
+    """Whether an address holds more than a scheme, host, port and path (#4033)."""
+    text = base_url.strip(" ")
+    authority = text.partition("://")[2].split("/", 1)[0]
+    return (_has_url_control_char(text) or any(ch.isspace() for ch in text)
+            or any(mark in text for mark in "?#\\;")
+            or "@" in authority or authority.endswith(":"))
+
+
+def normalize_llm_endpoint(base_url, *, strict=False):
     """Trim a saved HTTP endpoint for dialing, or None when it is not dialable.
 
-    One answer for the failover predicate and the runtime client (Rule 15): a
-    padded legacy URL stays usable, a malformed port is refused rather than
-    handed to the client to fail obscurely later.
+    One answer for the failover predicate, the cost warning and the runtime
+    client (Rule 15): a padded legacy URL and a gateway's query stay usable, a
+    malformed host or port is refused rather than handed to the client to fail
+    obscurely later.
+
+    ``strict`` is the rule for an address that Setup accepts (#4033): it also
+    refuses userinfo, queries, fragments, path parameters, empty ports,
+    backslashes and control characters. A saved profile that a run still dials
+    must not be judged by it, or its failover and cost warning disappear.
     """
     if not isinstance(base_url, str) or not base_url.strip():
+        return None
+    if strict and _has_extra_url_part(base_url):
         return None
     candidate = base_url.strip()
     try:
         parsed = urlparse(candidate)
         host = parsed.hostname
-        if parsed.scheme not in ("http", "https") or not host:
+        if parsed.scheme not in ("http", "https") or not host or not host.strip("."):
             return None
+        if host.endswith("."):
+            if host.endswith(".."):
+                return None
+            try:
+                ipaddress.ip_address(host.removesuffix("."))
+            except ValueError:
+                pass
+            else:
+                return None
         # urlparse strips tabs/newlines from the netloc before exposing it, so
         # check the raw authority as written rather than the parsed one.
         scheme_at = candidate.find("://")
@@ -756,6 +804,11 @@ def _validate_ssh_alias(ssh_alias):
         raise OSError(f"Invalid SSH host alias: {ssh_alias!r}")
 
 
+def _get_command_error(result, fallback):
+    """Return the reason that lms or ssh gave. On Windows, an unreadable stream is None."""
+    return (result.stderr or "").strip() or (result.stdout or "").strip() or fallback
+
+
 def _ssh_run(ssh_alias, remote_cmd, timeout, connect_timeout=10):
     """Run remote_cmd on ssh_alias via `bash -lc`, returning the CompletedProcess.
 
@@ -766,12 +819,15 @@ def _ssh_run(ssh_alias, remote_cmd, timeout, connect_timeout=10):
     spaces and hands the result to the remote shell as one line, so 3 separate
     elements would let that join split remote_cmd's own `;`-separated
     statements apart, breaking any command after the first.
+
+    lms and a remote shell write UTF-8, so every lms and ssh call here names it.
+    Windows would decode the output in its ANSI code page (#3814).
     """
     _validate_ssh_alias(ssh_alias)
     return subprocess.run(
         ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={connect_timeout}",
          ssh_alias, "bash -lc " + shlex.quote(remote_cmd)],
-        capture_output=True, text=True, timeout=timeout,
+        capture_output=True, encoding="utf-8", errors="replace", timeout=timeout,
     )
 
 
@@ -838,7 +894,7 @@ def get_lmstudio_status(model_name):
 
     try:
         result = subprocess.run([lms, "ps", "--json"], capture_output=True,
-                                 text=True, timeout=15)
+                                 encoding="utf-8", errors="replace", timeout=15)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, UnicodeDecodeError):
         return {"available": False, "loaded": False, "context_length": None,
                 "parallel": None, "optimized": False}
@@ -904,8 +960,7 @@ def ensure_remote_server_running(ssh_alias, port, timeout=30):
     except (subprocess.TimeoutExpired, OSError) as e:
         return False, f"SSH to '{ssh_alias}' failed: {e}"
     if result.returncode != 0:
-        return False, (result.stderr.strip() or result.stdout.strip()
-                       or f"ssh exited {result.returncode}")
+        return False, _get_command_error(result, f"ssh exited {result.returncode}")
     return True, f"Started server on 0.0.0.0:{port}"
 
 
@@ -1216,7 +1271,7 @@ def apply_lmstudio_settings(model_name, ideal=True, ttl=3600):
         unload_failed = False
         try:
             unload_result = subprocess.run([lms, "unload", model_name], capture_output=True,
-                                            text=True, timeout=60)
+                                            encoding="utf-8", errors="replace", timeout=60)
             unload_failed = unload_result.returncode != 0
         except (subprocess.CalledProcessError, OSError, subprocess.TimeoutExpired):
             unload_failed = True
@@ -1230,13 +1285,13 @@ def apply_lmstudio_settings(model_name, ideal=True, ttl=3600):
                  "--identifier", model_name,
                  "--ttl", str(ttl),
                  "-y"],
-                capture_output=True, text=True, timeout=180
+                capture_output=True, encoding="utf-8", errors="replace", timeout=180
             )
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, FileNotFoundError) as e:
             return False, _SettingsFailure(f"Failed to run lms load: {e}", f"lms_load_error:{type(e).__name__}")
 
         if result.returncode != 0:
-            msg = result.stderr.strip() or result.stdout.strip() or "lms load failed"
+            msg = _get_command_error(result, "lms load failed")
             if unload_failed:
                 msg += (" (unloading the previously-loaded model also failed - "
                         "it may still be running with different settings)")
@@ -1284,7 +1339,7 @@ def apply_remote_lmstudio_settings(ssh_alias, model_name, ideal=True, port=1234)
     except (subprocess.TimeoutExpired, OSError) as e:
         return False, _SettingsFailure(f"SSH to '{ssh_alias}' failed: {e}", f"ssh_error:{type(e).__name__}")
     if result.returncode != 0:
-        message = result.stderr.strip() or result.stdout.strip() or f"ssh exited {result.returncode}"
+        message = _get_command_error(result, f"ssh exited {result.returncode}")
         return False, _SettingsFailure(message, f"ssh_exit_{result.returncode}")
     label = f"best ({REMOTE_IDEAL_SETTINGS['context_length']} ctx)" if ideal else "default"
     invalidate_remote_status_cache(ssh_alias)
@@ -1334,7 +1389,9 @@ def get_llama_cpp_status(base_url, model_name, timeout=5, api_key=None, authoriz
     import urllib.error
     import urllib.request
 
-    root = base_url.rsplit("/v1", 1)[0].rstrip("/")
+    root = get_http_probe_root(base_url)
+    if root is None:
+        return None
     # An endpoint that is not llama.cpp stays not-llama.cpp: the Setup tab
     # polls status every ~30 s per open tab, and against an OpenAI-compatible
     # gateway every poll was a fresh GET /props answered 404 - hundreds in a
@@ -1419,7 +1476,7 @@ def get_lmstudio_management_binding(base_url, ssh_alias=None):
             if is_local_llm_endpoint(base_url):
                 return False, None, "forwarded loopback API has no verified SSH transport binding"
             config = subprocess.run(["ssh", "-G", ssh_alias], capture_output=True,
-                                    text=True, timeout=5)
+                                    encoding="utf-8", errors="replace", timeout=5)
             proxies = [line.split(None, 1)[1].strip() for line in config.stdout.splitlines()
                        if line.lower().startswith("proxycommand ")]
             if any(proxy != "none" for proxy in proxies):
@@ -1437,7 +1494,7 @@ def get_lmstudio_management_binding(base_url, ssh_alias=None):
             if not binary:
                 return False, None, "local lms CLI unavailable"
             result = subprocess.run([binary, "server", "status", "--json", "--quiet"],
-                                    capture_output=True, text=True, timeout=5)
+                                    capture_output=True, encoding="utf-8", errors="replace", timeout=5)
         if result.returncode != 0:
             return False, None, "CLI server status failed"
         try:

@@ -3,7 +3,11 @@
 Invariant (#1297): every voice a card holds is also one of its saved
 candidates, and `active_candidate` names it. Designing, generating a persona
 and pressing "Use" all go through get_entry_with_current_candidate, so the voice
-being replaced is always recoverable from the list.
+being replaced is always recoverable from the list. A suggestion (#3745) and a
+cast (#3673) save the voice they replace the same way.
+
+A saved voice or version without a seed plays with the one on the card. Whoever
+puts another seed there calls get_card_with_seeds first (#3746).
 """
 from contextlib import suppress
 import copy
@@ -16,8 +20,11 @@ import stat
 import tempfile
 import threading
 
+from adapter_publication import sync_adapter_directory
 from persona_validation import DESIGN_COUNT_MAX
-from tts import get_ensemble_member_names, validate_ensemble_members, voice_category, voice_is_set
+from timeline_anchors import get_style_timeline_index
+from tts import (NARRATOR_SPELLINGS, get_ensemble_member_names, get_voice_alias, get_voice_config_for_version,
+                 resolve_narrator_voice_config, validate_ensemble_members, voice_category, voice_is_set)
 from utils import file_lock
 
 # Fields that belong to the character, not to one voice: a saved candidate
@@ -49,6 +56,11 @@ BLANK_WHEN_ABSENT = {"voice_presentation", "character_style", "default_style", "
 # a character state.
 USED_BY_CATEGORY = {"voice": "custom", "ref_audio": "clone", "ref_text": "clone",
                     "adapter_id": "lora", "adapter_path": "lora", "members": "ensemble"}
+# What a voice suggestion wrote down about its choice. It is saved with the voice, but it is no part
+# of the sound, so the same voice with another reason is no second voice.
+SUGGESTION_NOTES = {"persona_voice_audit", "character_gender", "character_age_group", "voice_gender", "voice_age_group",
+                    "trait_evidence", "local_trait_evidence", "llm_trait_evidence", "gender_confidence", "age_confidence",
+                    "gender_fallback", "existing_trait_mismatch"}
 # Voice fields a character state keeps whatever voice it uses.
 KEPT_BY_STATE = {"description", "gender"}
 
@@ -67,7 +79,7 @@ def get_voice_identity(entry):
     renderer reads alike are one here. A seed int() refuses stays as written."""
     fields = get_voice_fields(entry)
     identity = {key: value for key, value in fields.items()
-                if key not in BLANK_WHEN_ABSENT or value not in (None, "")}
+                if key not in SUGGESTION_NOTES and (key not in BLANK_WHEN_ABSENT or value not in (None, ""))}
     identity["type"] = fields.get("type") or "custom"
     identity["seed"] = fields.get("seed", -1)
     with suppress(TypeError, ValueError, OverflowError):
@@ -77,14 +89,28 @@ def get_voice_identity(entry):
     return identity
 
 
-def get_refused_fields(voice):
-    """The fields in a form that "Use" refuses: a seed that is not a whole number,
-    and a member name that is not text.
+_VOICE_SEED_RE = re.compile(r"(?:-0*[01]|\d+)", re.ASCII)
 
-    get_validated_voice_changes in routers/voices.py has the same two rules, and a
-    test compares them. Its other rules are about values compared as written."""
+
+def is_valid_voice_seed(value) -> bool:
+    """Whether `value` is a voice seed that save and Use accept: an int >= -1 or its ASCII digits."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return value >= -1
+    if isinstance(value, str):
+        return bool(_VOICE_SEED_RE.fullmatch(value))
+    return False
+
+
+def get_refused_fields(voice):
+    """The fields in a form that voice validation refuses: a seed that is not
+    an integer >= -1 (or its ASCII digits), and a member name that is not text.
+
+    get_validated_voice_changes in routers/voices.py shares is_valid_voice_seed
+    and validate_ensemble_members. Its other rules are about values compared as written."""
     refused = set()
-    if not re.fullmatch(r"-?\d+", str(voice.get("seed", -1))):
+    if not is_valid_voice_seed(voice.get("seed", -1)):
         refused.add("seed")
     try:
         validate_ensemble_members(voice.get("members"))
@@ -157,7 +183,7 @@ def get_entry_with_current_candidate(entry, now=None, *, any_preset=False):
                 key=lambda item: item.get("candidate_id") != entry.get("active_candidate"), default=None)
     if saved is None:
         # A cast writes the seed of the card into a saved voice (#3673), so another voice can have this id.
-        taken, name = {item.get("candidate_id") for item in candidates}, candidate["candidate_id"]
+        taken, name = [item.get("candidate_id") for item in candidates], candidate["candidate_id"]
         free = next(new for new in (name, *(f"{name}-{n}" for n in range(2, len(taken) + 3))) if new not in taken)
         saved = {**candidate, "candidate_id": free, "saved_at": get_saved_at(now)}
         candidates.append(saved)
@@ -182,6 +208,102 @@ def get_entry_using_candidate(entry, candidate, kept=()):
                     if key not in CANDIDATE_METADATA and key not in CANDIDATE_CONTROL
                     and key not in kept})
     updated["active_candidate"] = candidate["candidate_id"]
+    return updated
+
+
+# The options of "Narrator selection" on the Voices tab, with the words that the page shows.
+NARRATOR_SELECTIONS = {
+    "global": "Global", "focus": "Scene focus", "chapter": "Chapter", "character": "Character focus",
+    "gender": "Gender", "age": "Age", "gender_age": "Gender + age", "character_gender": "Character + gender",
+    "character_age": "Character + age", "character_gender_age": "Character + gender + age"}
+# The ones that choose among the narrator's own saved versions (tts.resolve_narrator_voice_config).
+VERSION_SELECTIONS = {"gender", "age", "gender_age", "chapter"}
+
+
+def get_narrator_selection(char, card):
+    """-> the narrator selection that narration reads from this card; "global" is none."""
+    selection = (card or {}).get("narrator_strategy")
+    return selection if char in NARRATOR_SPELLINGS and isinstance(
+        selection, str) and selection in NARRATOR_SELECTIONS else "global"
+
+
+def is_chosen_by_narration(char, card, version_id):
+    """Whether the narrator selection of a card chooses this version for some line. It then plays without the card."""
+    version = card["versions"][version_id]
+    line = {"narrator_version": version_id, "narrator_gender": version.get("gender"), "narrator_age_group": version.get("age_group")}
+    return not get_voice_alias(card) and resolve_narrator_voice_config(char, {char: card}, line)[char] == version
+
+
+def _get_part(card, field, kind):
+    """-> a list or an object on a card, or an empty one when it is missing or damaged."""
+    return card[field] if isinstance(card.get(field), kind) else kind()
+
+
+def get_versions_in_changes(card):
+    """-> the saved versions, also character states, that the voice changes of a card play over the card."""
+    alias, versions, used = get_voice_alias(card), _get_part(card, "versions", dict), {}
+    for point in _get_part(card, "version_timeline", list):
+        with suppress(AttributeError, ValueError):  # an empty or a damaged point
+            # Of two changes at one line, the later one counts.
+            used[get_style_timeline_index(point), str(point.get("from_uid"))] = point.get("version_id")
+    # A name with an alias speaks as the other name, unless its version says otherwise.
+    return {key for key in used.values() if isinstance(key, str) and isinstance(versions.get(key), dict)
+            and not (alias and get_voice_alias(get_voice_config_for_version(card, key)) == alias)}
+
+
+def has_voice_to_save(voice):
+    """Whether a voice is more than a preset that the user can pick again."""
+    return any(str(voice.get(field) or "").strip() for field in (
+        "description", "character_style", "default_style", "voice_presentation")) or voice_is_set(voice)
+
+
+def get_played_seed(voice):
+    """-> the seed that a voice renders with, in a form that "Use" accepts. -1 is a random one."""
+    if "seed" in voice and is_valid_voice_seed(voice["seed"]):
+        return voice["seed"]
+    try:
+        seed = int(voice.get("seed", -1))
+    except (TypeError, ValueError, OverflowError):
+        return -1
+    return seed if seed >= 0 else -1
+
+
+def _get_versions_played_alone(char, card, selection):
+    """-> the saved versions that play without the card, so its seed is not theirs.
+
+    The narrator selection plays the versions that it chooses this way. A voice change plays its
+    version over the card, and that counts more. But a selection by gender or age leaves hardly
+    a line to the voice changes, so with `selection` as the new one of those, it does not."""
+    only_narration = selection in VERSION_SELECTIONS and get_narrator_selection(char, card) != "chapter"
+    in_changes = set() if only_narration else get_versions_in_changes(card)
+    return {key for key, value in _get_part(card, "versions", dict).items()
+            if isinstance(value, dict) and key not in in_changes and is_chosen_by_narration(char, card, key)}
+
+
+def get_version_seed(char, card, version_id):
+    """-> the seed that a saved version of a card plays with: its own, or the one on the card."""
+    version = card["versions"][version_id]
+    alone = "seed" in version or version_id in _get_versions_played_alone(char, card, get_narrator_selection(char, card))
+    return get_played_seed(version if alone else card)
+
+
+def get_card_with_seeds(char, card, new_seed, new_selection, seed=None):
+    """-> a card whose saved voices and versions keep their sound when the card gets a new seed (#3746).
+
+    One without a seed uses the seed on the card, so it gets the old one as its own. A version
+    that plays without the card stays as it is. For a character state in the place of the card,
+    `seed` is the one that the state plays with."""
+    seed = get_played_seed(card) if seed is None else seed
+    if str(seed) == str(new_seed):
+        return card
+    alone = _get_versions_played_alone(char, card, new_selection)
+    def get_with_seed(voice):
+        return {**voice, "seed": seed} if isinstance(voice, dict) and "seed" not in voice else voice
+    updated = dict(card)
+    if isinstance(card.get("candidates"), list):
+        updated["candidates"] = [get_with_seed(item) for item in card["candidates"]]
+    if isinstance(card.get("versions"), dict):
+        updated["versions"] = {key: value if key in alone else get_with_seed(value) for key, value in card["versions"].items()}
     return updated
 
 
@@ -311,14 +433,26 @@ def _open_event_file(path, flags):
 
 
 def _atomic_write_bytes(root, path, payload):
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        mode = None
+    if mode is not None and not stat.S_ISREG(mode):
+        raise OSError("Expected a regular file")
     temp = tempfile.NamedTemporaryFile(dir=root, delete=False)
+    replaced = False
     try:
         with temp:
             temp.write(payload)
+            temp.flush()
+            os.fsync(temp.fileno())
         os.replace(temp.name, path)
+        replaced = True
+        sync_adapter_directory(os.path.dirname(os.fspath(path)) or os.fspath(root) or ".")
     finally:
-        with suppress(FileNotFoundError):
-            os.unlink(temp.name)
+        if not replaced:
+            with suppress(OSError):
+                os.unlink(temp.name)
 
 
 def _get_ordered_events(events):
@@ -354,15 +488,25 @@ def _read_candidate_events(root):
         return []
 
 
-def _read_seq_value(path):
-    with open(path, "rb", opener=_open_event_file) as stream:
-        raw = stream.read(_SEQ_BYTES + 1)
+def _parse_seq_bytes(raw):
     if len(raw) > _SEQ_BYTES:
         return None
-    text = raw.decode("ascii").strip()
+    try:
+        text = raw.decode("ascii").strip()
+    except UnicodeDecodeError:
+        return None
     if not re.fullmatch(r"[0-9]+", text):
         return None
     return int(text)
+
+
+def _read_seq_bytes(path):
+    with open(path, "rb", opener=_open_event_file) as stream:
+        return stream.read(_SEQ_BYTES + 1)
+
+
+def _read_seq_value(path):
+    return _parse_seq_bytes(_read_seq_bytes(path))
 
 
 def reserve_candidate_event_seqs(root, count=1):
@@ -375,17 +519,18 @@ def reserve_candidate_event_seqs(root, count=1):
         book_key = os.path.realpath(os.fspath(root))
         with open(seq_path + ".lock", "a+b", opener=_open_event_file) as lock, \
                 file_lock(seq_path, timeout=_SEQ_LOCK_TIMEOUT, lock_handle=lock):
+            seq_empty = False
             if os.path.lexists(seq_path):
-                file_current = _read_seq_value(seq_path)
-                if file_current is None:
-                    return None
+                seq_raw = _read_seq_bytes(seq_path)
+                if seq_raw == b"":
+                    seq_empty = True
+                    file_current = 0
+                else:
+                    file_current = _parse_seq_bytes(seq_raw)
+                    if file_current is None:
+                        return None
             else:
                 file_current = 0
-            event_watermark = max(
-                (event["seq"] for event in _read_candidate_events(root)
-                 if event["seq"] is not None),
-                default=0,
-            )
             hwm_exists = os.path.lexists(hwm_path)
             hwm_value = None
             if hwm_exists:
@@ -393,6 +538,13 @@ def reserve_candidate_event_seqs(root, count=1):
                     parsed_hwm = _read_seq_value(hwm_path)
                     if parsed_hwm is not None and parsed_hwm <= _SEQ_LIMIT:
                         hwm_value = parsed_hwm
+            if seq_empty and hwm_value is None:
+                return None
+            event_watermark = max(
+                (event["seq"] for event in _read_candidate_events(root)
+                 if event["seq"] is not None),
+                default=0,
+            )
             with _RESERVED_WATERMARKS_LOCK:
                 mem_watermark = _RESERVED_WATERMARKS.get(book_key, 0)
             current = max(file_current, event_watermark, hwm_value or 0, mem_watermark)

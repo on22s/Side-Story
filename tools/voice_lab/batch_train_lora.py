@@ -23,6 +23,7 @@ Usage:
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -50,10 +51,21 @@ from adapter_artifacts import AdapterValidationError, validate_adapter_artifacts
 from archive_utils import validate_zip_members
 from device_utils import normalize_device
 from dataset_metadata import get_training_dataset_preflight
+from link_check import is_link_or_junction
 from training_preflight import get_selected_interpreter_preflight, get_training_disk_error
 from utils import file_lock, is_path_inside
-from review_startup import get_path_free_text, get_safe_error, get_safe_file_name, get_safe_load_error, install_path_free_excepthook
+from review_startup import (WORKER_STDIO_ENCODING, ensure_stdout_prints_all_text, get_path_free_text,
+                            get_safe_error, get_safe_file_name, get_safe_load_error,
+                            install_path_free_excepthook, worker_environment)
 from voice_manifest import get_voice_manifest, validate_adapter_registration_id_locked, validate_adapter_training_output, get_resolved_adapter_manifest_rows_locked
+from voicelab_language import (
+    DatasetLanguageResolution,
+    get_unknown_dataset_choices,
+    resolve_adapter_language,
+    resolve_dataset_language,
+    validate_dataset_language_choices,
+    validate_training_language_override,
+)
 from adapter_naming_transaction import lock_adapter_naming
 from adapter_publication import get_adapter_publication_recovery_command
 from alexandria_zip_publication import (ensure_zip_archive_readable,
@@ -121,7 +133,7 @@ def is_completed_adapter(path: str) -> bool:
     try:
         validate_adapter_artifacts(path, require_training_meta=True)
         return True
-    except AdapterValidationError:
+    except (AdapterValidationError, RecursionError):
         return False
 
 
@@ -164,6 +176,129 @@ def adapter_exists(models_dir: str, dataset_id: str, manifest: list) -> str | No
         return None
 
 
+def get_trained_voice_language(models_dir: str, dataset_id: str, zip_path: str,
+                               manifest: list) -> DatasetLanguageResolution | None:
+    """Return the language of the voice this dataset already has, or None if it will be trained.
+
+    Asks in main()'s order: a finished voice that is not registered yet, then a registered one.
+    """
+    entry = None
+    if get_batch_registration_intent(models_dir, dataset_id) is not None:
+        try:
+            entry = get_batch_registration_entry(models_dir, dataset_id, zip_path)
+        except ValueError:
+            return None  # interrupted: main() trains it again or refuses it
+        adapter = os.path.join(models_dir, entry["id"])
+    else:
+        adapter = adapter_exists(models_dir, dataset_id, manifest)
+    return resolve_adapter_language(adapter, entry) if adapter else None
+
+
+def parse_language_choices(values: list[str] | None) -> dict[str, str]:
+    """Read repeated ``--language_for NAME=LANGUAGE`` options."""
+    choices = {}
+    for value in values or []:
+        name, separator, language = value.rpartition("=")
+        if not separator or not name or not language:
+            raise ValueError(f"--language_for needs NAME=LANGUAGE, got {value!r}")
+        choices[name] = language
+    return validate_dataset_language_choices(choices)
+
+
+def get_requested_language(zip_path: str, args) -> DatasetLanguageResolution:
+    """Resolve a ZIP with the choices of this run."""
+    return resolve_dataset_language(zip_path, choices=args.language_for, override=args.language,
+                                    fallback=args.fallback_language)
+
+
+def print_unused_choice(zip_path: str, trained: DatasetLanguageResolution, args) -> None:
+    """Say that a finished voice keeps its language when this run asked for another one."""
+    if not args.language_for and not args.language:
+        return
+    wanted = get_requested_language(zip_path, args)
+    if wanted.source in ("choice", "override") and wanted.training_language != trained.training_language:
+        print(f"          This voice was trained as {trained.training_language}. "
+              f"Delete it first to train it as {wanted.training_language}.", flush=True)
+
+
+def _apply_nested_dataset_flattening(staging: str, parent: str) -> None:
+    """Flatten a sole top-level dataset directory without overwriting or colliding."""
+    if os.path.lexists(os.path.join(staging, "metadata.jsonl")):
+        return
+    top_entries = os.listdir(staging)
+    significant = [
+        entry for entry in top_entries
+        if not (
+            (entry == "__MACOSX"
+             and not is_link_or_junction(os.path.join(staging, entry))
+             and os.path.isdir(os.path.join(staging, entry)))
+            or (entry == ".DS_Store"
+                and not is_link_or_junction(os.path.join(staging, entry))
+                and os.path.isfile(os.path.join(staging, entry)))
+        )
+    ]
+    nested_dirs = [
+        entry for entry in significant
+        if os.path.isdir(os.path.join(staging, entry))
+        and os.path.lexists(os.path.join(staging, entry, "metadata.jsonl"))
+    ]
+    if not nested_dirs:
+        return
+    if any(is_link_or_junction(os.path.join(staging, entry)) for entry in nested_dirs):
+        raise ValueError("Nested dataset directory must not be a symlink or junction")
+    if len(significant) > 1:
+        if all(entry in ("train", "val") for entry in nested_dirs):
+            return
+        for entry in nested_dirs:
+            if entry in ("train", "val"):
+                continue
+            nested = os.path.join(staging, entry)
+            other_entries = {name.casefold() for name in top_entries if name != entry}
+            conflicts = sorted(item for item in os.listdir(nested) if item.casefold() in other_entries)
+            if conflicts:
+                raise ValueError(
+                    "Nested dataset conflicts with root archive entries: " + ", ".join(conflicts)
+                )
+        raise ValueError("Nested dataset directory must be the sole top-level archive entry")
+    wrapper = nested_dirs[0]
+    nested = os.path.join(staging, wrapper)
+    nested_meta = os.path.join(nested, "metadata.jsonl")
+    if is_link_or_junction(nested_meta) or not os.path.isfile(nested_meta):
+        raise ValueError("Nested dataset metadata must be a regular file")
+    items = os.listdir(nested)
+    nested_store = os.path.join(nested, ".DS_Store")
+    replace_root_ds_store = (
+        ".DS_Store" in top_entries
+        and not is_link_or_junction(nested_store)
+        and os.path.isfile(nested_store)
+    )
+    other_entries = {
+        name.casefold()
+        for name in top_entries
+        if name != wrapper and not (replace_root_ds_store and name == ".DS_Store")
+    }
+    conflicts = sorted(item for item in items if item.casefold() in other_entries)
+    if conflicts:
+        raise ValueError(
+            "Nested dataset conflicts with root archive entries: " + ", ".join(conflicts)
+        )
+    if replace_root_ds_store:
+        # Finder writes this file in every folder it opened; the wrapper's copy replaces the root one.
+        os.unlink(os.path.join(staging, ".DS_Store"))
+    moved_wrapper = tempfile.mkdtemp(prefix=".batch-dataset-flatten-", dir=parent)
+    os.rmdir(moved_wrapper)
+    try:
+        os.replace(nested, moved_wrapper)
+        for item in items:
+            os.replace(os.path.join(moved_wrapper, item), os.path.join(staging, item))
+        os.rmdir(moved_wrapper)
+    finally:
+        if is_link_or_junction(moved_wrapper):
+            os.unlink(moved_wrapper)
+        elif os.path.isdir(moved_wrapper):
+            shutil.rmtree(moved_wrapper, ignore_errors=True)
+
+
 def extract_zip(zip_path: str, dest_dir: str, expected=None):
     """Prepare a clean archive tree, then replace the previous extracted dataset."""
     destination = os.path.abspath(dest_dir)
@@ -172,12 +307,12 @@ def extract_zip(zip_path: str, dest_dir: str, expected=None):
     with file_lock(destination + ".extract"):
         if is_path_inside(zip_path, destination):
             raise ValueError("Source archive is inside the extraction destination")
-        if os.path.islink(destination):
-            raise ValueError("dataset extraction destination is a symlink")
+        if is_link_or_junction(destination):
+            raise ValueError("dataset extraction destination is a symlink or junction")
         for root, directories, files in os.walk(destination):
             for name in directories + files:
-                if os.path.islink(os.path.join(root, name)):
-                    raise ValueError("dataset extraction destination contains a symlink")
+                if is_link_or_junction(os.path.join(root, name)):
+                    raise ValueError("dataset extraction destination contains a symlink or junction")
         staging = tempfile.mkdtemp(prefix=".batch-dataset-stage-", dir=parent)
         backup = None
         try:
@@ -185,16 +320,9 @@ def extract_zip(zip_path: str, dest_dir: str, expected=None):
                 validate_zip_members(zf, staging)
                 zf.extractall(staging)
             # Preserve the existing single-directory archive layout support.
-            if not os.path.exists(os.path.join(staging, "metadata.jsonl")):
-                for entry in os.listdir(staging):
-                    nested = os.path.join(staging, entry)
-                    if os.path.isdir(nested) and os.path.exists(os.path.join(nested, "metadata.jsonl")):
-                        for item in os.listdir(nested):
-                            shutil.move(os.path.join(nested, item), os.path.join(staging, item))
-                        os.rmdir(nested)
-                        break
-            if os.path.islink(destination):
-                raise ValueError("dataset extraction destination changed to a symlink")
+            _apply_nested_dataset_flattening(staging, parent)
+            if is_link_or_junction(destination):
+                raise ValueError("dataset extraction destination changed to a symlink or junction")
             if os.path.exists(destination):
                 backup = tempfile.mkdtemp(prefix=".batch-dataset-backup-", dir=parent)
                 os.rmdir(backup)
@@ -252,8 +380,11 @@ def get_batch_output_preflight(args, zip_paths):
         absolute = os.path.abspath(path)
         ancestor = absolute
         while not os.path.exists(ancestor):
-            ancestor = os.path.dirname(ancestor)
-        if not os.path.isdir(ancestor) or not os.access(ancestor, os.W_OK | os.X_OK):
+            parent = os.path.dirname(ancestor)
+            if parent == ancestor:
+                break
+            ancestor = parent
+        if not os.path.exists(ancestor) or not os.path.isdir(ancestor) or not os.access(ancestor, os.W_OK | os.X_OK):
             errors.append({'archive': label, 'error': f'Output path is not writable: {absolute}'})
             continue
         try:
@@ -275,6 +406,38 @@ def parse_epoch_losses(lines: list[str]) -> dict[int, float]:
             if m:
                 losses[int(m.group(1))] = float(m.group(2))
     return losses
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"non-finite JSON constant in training metadata: {value}")
+
+
+def _parse_finite_json_float(value: str) -> float:
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ValueError("non-finite float in training metadata")
+    return parsed
+
+
+def _is_finite_number(value: object) -> bool:
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _load_training_metadata(path: str) -> dict:
+    with open(path, encoding="utf-8") as handle:
+        metadata = json.load(
+            handle,
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_finite_json_float,
+        )
+    if not isinstance(metadata, dict):
+        raise ValueError("training metadata must be a JSON object")
+    return metadata
 
 
 # ── Core training loop ───────────────────────────────────────────────────────
@@ -325,6 +488,8 @@ def train_one(zip_path: str, dataset_id: str, adapter_id: str, args) -> dict | N
 
     # Verify metadata
     meta_path = os.path.join(dataset_dir, "metadata.jsonl")
+    if not os.path.exists(meta_path):  # a split dataset may carry only the per-split files
+        meta_path = os.path.join(dataset_dir, "train", "metadata.jsonl")
     if not os.path.exists(meta_path):
         fail("no metadata.jsonl after extraction")
         return None
@@ -335,6 +500,28 @@ def train_one(zip_path: str, dataset_id: str, adapter_id: str, args) -> dict | N
     except (OSError, UnicodeError) as exc:
         fail(f"reading metadata: {get_safe_error(exc)}")
         return None
+
+    # Resolve language through the single shared dispatcher (Rule 15).
+    try:
+        resolution = resolve_dataset_language(
+            dataset_dir, name=os.path.basename(zip_path), choices=getattr(args, "language_for", None),
+            override=args.language, fallback=getattr(args, "fallback_language", None))
+    except (OSError, ValueError) as exc:
+        fail(f"resolving dataset language: {get_safe_error(exc)}")
+        return None
+    if not resolution.is_resolved:
+        reason = resolution.reason or "language could not be determined"
+        fail(
+            f"dataset language is uncertain ({reason}). Choose it on the Voice Lab page, "
+            f'or pass --language_for "{get_safe_file_name(zip_path)}=<language or auto>"'
+        )
+        return None
+    training_language = resolution.training_language
+    dataset_language = resolution.dataset_language
+    if resolution.reason:
+        print(f"  Language: {training_language} ({resolution.reason})", flush=True)
+    else:
+        print(f"  Language: {training_language} (source={resolution.source})", flush=True)
 
     # Build command
     command = [
@@ -347,10 +534,12 @@ def train_one(zip_path: str, dataset_id: str, adapter_id: str, args) -> dict | N
         "--lora_r",      str(args.lora_r),
         "--lora_alpha",  str(args.lora_alpha),
         "--gradient_accumulation_steps", str(args.grad_accum),
-        "--language",    args.language,
+        "--language",    training_language,
         "--target_loss", str(args.target_loss),
         "--candidate_checkpoints", str(getattr(args, "candidate_checkpoints", 0)),
     ]
+    if dataset_language and dataset_language != training_language:
+        command += ["--dataset_language", dataset_language]
     if getattr(args, "device", None):
         command += ["--device", args.device]
 
@@ -368,7 +557,10 @@ def train_one(zip_path: str, dataset_id: str, adapter_id: str, args) -> dict | N
             **ownership,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
+            # The trainer writes what this reads, and it reads our files as UTF-8 (#3806).
+            env=worker_environment(None),
+            encoding=WORKER_STDIO_ENCODING,
+            errors="replace",
             bufsize=1,
         )
         try:
@@ -415,15 +607,16 @@ def train_one(zip_path: str, dataset_id: str, adapter_id: str, args) -> dict | N
         return None
 
     try:
-        with open(meta_file, encoding="utf-8") as f:
-            training_meta = json.load(f)
+        training_meta = _load_training_metadata(meta_file)
         sample_count = get_training_sample_count(training_meta)
         epoch_losses = parse_epoch_losses(log_lines)
         final_loss = training_meta.get("final_loss")
+        if final_loss is not None and not _is_finite_number(final_loss):
+            raise ValueError("training metadata has invalid final_loss")
         best_loss = training_meta.get("best_loss", final_loss)
-        if not isinstance(best_loss, (int, float)):
-            raise ValueError("training metadata has no numeric best_loss/final_loss")
-    except (OSError, json.JSONDecodeError, TypeError, ValueError) as e:
+        if not _is_finite_number(best_loss):
+            raise ValueError("training metadata has no finite numeric best_loss or final_loss")
+    except (OSError, json.JSONDecodeError, TypeError, ValueError, RecursionError) as e:
         fail(f"invalid training metadata: {get_safe_error(e)}")
         return None
 
@@ -437,7 +630,7 @@ def train_one(zip_path: str, dataset_id: str, adapter_id: str, args) -> dict | N
         shutil.rmtree(dataset_dir, ignore_errors=True)
         print(f"  Cleaned up dataset dir", flush=True)
 
-    return {
+    entry = {
         "id":           adapter_id,
         "name":         dataset_id,
         "dataset_id":   dataset_id,
@@ -452,16 +645,24 @@ def train_one(zip_path: str, dataset_id: str, adapter_id: str, args) -> dict | N
         "lora_r":       args.lora_r,
         "lr":           args.lr,
         "target_loss":  args.target_loss,
+        "language":     training_meta.get("language", training_language),
         "checkpoint_sha256": training_meta.get("checkpoint_sha256"),
         "evaluation_candidates": training_meta.get("evaluation_candidates", []),
         "evaluation_candidate_skips": training_meta.get("evaluation_candidate_skips", []),
         "created":      time.time(),
     }
+    recorded_dataset_lang = training_meta.get("dataset_language") or (
+        dataset_language if dataset_language != entry["language"] else None
+    )
+    if recorded_dataset_lang:
+        entry["dataset_language"] = recorded_dataset_lang
+    return entry
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 def main() -> int:
+    ensure_stdout_prints_all_text()
     parser = argparse.ArgumentParser(description="Batch LoRA training for all narrator zips")
     parser.add_argument("--zips_dir",    default=DEFAULT_ZIPS,
                         help=f"Directory of narrator zips (default: {DEFAULT_ZIPS})")
@@ -483,7 +684,13 @@ def main() -> int:
     parser.add_argument("--lora_r",      type=int,   default=64,    help="LoRA rank")
     parser.add_argument("--lora_alpha",  type=int,   default=128,   help="LoRA alpha")
     parser.add_argument("--grad_accum",  type=int,   default=4,     help="Gradient accumulation steps")
-    parser.add_argument("--language",    default="english",          help="Language")
+    parser.add_argument("--language",    default=None,
+                        help="Language for every dataset, also those with a known one "
+                             "(default: each dataset's own language)")
+    parser.add_argument("--language_for", action="append", metavar="NAME=LANGUAGE",
+                        help="Language for one dataset, by its ZIP name or its source \"narrator/file.zip\"; repeatable")
+    parser.add_argument("--fallback_language", default=None,
+                        help="Language only for datasets whose own language is unknown")
     parser.add_argument("--keep_datasets", action="store_true",
                         help="Don't delete extracted datasets after training")
     parser.add_argument("--candidate_checkpoints", type=int, default=0, choices=range(0, 3),
@@ -493,6 +700,13 @@ def main() -> int:
     parser.add_argument("--dry_run",     action="store_true",
                         help="List what would be trained without running")
     args = parser.parse_args()
+    try:
+        args.language = validate_training_language_override(args.language)
+        args.fallback_language = validate_training_language_override(args.fallback_language)
+        args.language_for = parse_language_choices(args.language_for)
+    except ValueError as error:
+        print(f"ERROR: {error}")
+        return 1
 
     # Find zips
     if not os.path.isdir(args.zips_dir):
@@ -538,6 +752,10 @@ def main() -> int:
         for error in preflight["errors"]:
             print(f"ERROR: {get_safe_file_name(error['archive'])}: {get_path_free_text(error['error'])}")
         return 1
+    unknown_choices = get_unknown_dataset_choices(zips, args.language_for)
+    if unknown_choices:
+        print("ERROR: --language_for names no dataset in --zips_dir: " + ", ".join(unknown_choices))
+        return 1
 
     if not args.dry_run:
         os.makedirs(args.models_dir, exist_ok=True)
@@ -558,7 +776,10 @@ def main() -> int:
         adapter_id = f"{dataset_id}_{int(time.time())}"
 
         if args.dry_run:
+            planned = get_requested_language(zip_path, args)
             print(f"[{i:3d}/{len(zips)}] VALIDATED {os.path.basename(zip_path)}", flush=True)
+            print(f"          (language: {planned.training_language or 'must be chosen'}"
+                  f"{'; ' + planned.reason if planned.reason else ''})", flush=True)
             continue
 
         try:
@@ -578,7 +799,7 @@ def main() -> int:
                     adapter_id = pending_registration['adapter_id']
                     if (pending_registration.get('ownership') != BATCH_OWNERSHIP_PROTOCOL
                             and pending_registration.get('entry') is None):
-                        raise ValueError('Unowned legacy/unsupported batch intent: confirm the original trainer is stopped before manual recovery')
+                        raise ValueError('Unowned legacy or unsupported batch intent: confirm the original trainer is stopped before manual recovery')
                     with lock_adapter_naming(args.models_dir, args.manifest):
                         pending = get_adapter_publication_recovery_command(args.models_dir)
                         if pending:
@@ -601,15 +822,19 @@ def main() -> int:
                         args._batch_dataset_path = tempfile.mkdtemp(prefix=dataset_id + '-', dir=args.datasets_dir)
                         attempted += 1
                         print(f"[{i:3d}/{len(zips)}] RETRY incomplete training {os.path.basename(zip_path)} (prior artifacts preserved)", flush=True)
+                        # A retry starts at epoch 0: train_one asks the dataset and this run's choices again.
                         result = train_one(zip_path, dataset_id, adapter_id, args)
                     else:
                         print(f"[{i:3d}/{len(zips)}] RECOVER registration {os.path.basename(zip_path)}", flush=True)
+                        print_unused_choice(zip_path, resolve_adapter_language(
+                            os.path.join(args.models_dir, result["id"]), result), args)
                 else:
                     manifest = load_manifest(args.manifest)
                     existing = adapter_exists(args.models_dir, dataset_id, manifest)
                     if existing:
                         print(f"[{i:3d}/{len(zips)}] SKIP  {os.path.basename(zip_path)}")
                         print(f"          (adapter exists: {os.path.basename(existing)})")
+                        print_unused_choice(zip_path, resolve_adapter_language(existing), args)
                         skip += 1
                         continue
                     with lock_adapter_naming(args.models_dir, args.manifest):
@@ -645,17 +870,18 @@ def main() -> int:
                         raise ValueError('Adapter publication recovery is required: ' + pending)
                     result = save_batch_registration_entry(args.models_dir, dataset_id, result)
                     get_batch_registration_entry(args.models_dir, dataset_id, zip_path)
+                    expected_row = json.loads(json.dumps(result, ensure_ascii=False))
                     manifest = load_manifest(args.manifest)
                     existing_row = next((row for row in manifest if row.get('id') == result['id']), None)
                     if existing_row is not None:
-                        if any(existing_row.get(key) != value for key, value in result.items()):
+                        if any(existing_row.get(key) != value for key, value in expected_row.items()):
                             raise ValueError('Manifest conflicts with the pending registration entry')
                     else:
                         validate_adapter_registration_id_locked(args.models_dir, result['id'], manifest)
-                        manifest.append(result)
+                        manifest.append(expected_row)
                         save_manifest(args.manifest, manifest)
                     confirmed = next((row for row in load_manifest(args.manifest) if row.get('id') == result['id']), None)
-                    if confirmed is None or any(confirmed.get(key) != value for key, value in result.items()):
+                    if confirmed is None or any(confirmed.get(key) != value for key, value in expected_row.items()):
                         raise ValueError('Manifest read-back did not confirm pending registration')
                     try:
                         clear_batch_registration_intent(args.models_dir, dataset_id, adapter_id)

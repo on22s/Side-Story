@@ -23,6 +23,8 @@ import numpy as np
 import soundfile as sf
 
 import device_utils
+import model_revisions
+import qwen_tts_compat
 from review_startup import get_exception_evidence, get_safe_file_name
 from tts_diagnostics import (capture_tts_operation, measure_tts_stage, record_tts_audio,
                              record_tts_cache, record_tts_failure, measure_tts_stage_time,
@@ -293,7 +295,10 @@ def get_version_fields(voice_data, version_id):
     version = versions.get(version_id) if isinstance(versions, dict) else None
     if not isinstance(version, dict):
         return None
-    return {key: value for key, value in version.items() if key not in VERSION_OVERLAY_EXCLUDED}
+    # Only an empty text ends the entry's link. Without a text in either field, the version says nothing about it (#3701).
+    has_link = version.get("alias_of") is not None or version.get("alias") is not None
+    return {key: value for key, value in version.items() if key not in VERSION_OVERLAY_EXCLUDED
+            and (has_link or key not in ("alias_of", "alias"))}
 
 
 def get_voice_config_for_version(voice_data, version_id):
@@ -333,14 +338,88 @@ class VoiceAliasResolutionError(ValueError):
     """An alias chain is cyclic or exceeds the supported depth."""
 
 
+def get_voice_change_lines(voices):
+    """Line 0 and each line where some entry changes to another saved version.
+
+    A delivery clip is another take of the same voice, so a line that uses one is no change.
+    """
+    from delivery_clips import get_spoken_version_id
+    lines = {0}
+    for entry in voices.values():
+        timeline = entry.get("version_timeline") if isinstance(entry, dict) else None
+        points = []
+        for point in timeline if isinstance(timeline, (list, tuple)) else ():
+            try:
+                points.append((get_style_timeline_index(point), get_spoken_version_id(point.get("version_id"))))
+            except (AttributeError, ValueError):
+                continue  # Generation reports a damaged point to its own speaker.
+        current = None
+        for line, version_id in sorted(points, key=lambda point: point[0]):
+            if version_id != current:
+                lines.add(line)
+            current = version_id
+    return sorted(lines)
+
+
+def get_voice_sound(voices, name, line):
+    """What the saved name renders with at `line`, or None when its entry cannot be used.
+
+    The renderer's own resolver follows aliases, versions and narrator spellings. Each
+    voice type renders from one setting: a delivery clip counts as the recording it was
+    made for. Style and seed are not part of it, because the app gives every speaker
+    their own.
+    """
+    try:
+        name, voices, _ = get_chunk_render_voice_selection(voices, name, {}, line)
+    except (TypeError, ValueError):
+        return None  # Generation reports a damaged entry or an alias cycle itself.
+    entry = voices.get(name)
+    if not entry or not isinstance(entry, dict):
+        return None
+    category = voice_category(entry)
+    if category == "lora":
+        setting = entry.get("adapter_id") or os.path.basename(str(entry.get("adapter_path")))
+    elif category == "ensemble":
+        setting = sorted(get_ensemble_member_names(entry))
+    elif category == "custom":
+        setting = entry.get("voice") or "Ryan"
+    elif category == "design":
+        setting = entry.get("description")
+    else:
+        clips = entry.get("delivery_clips")
+        clip = clips.get(str(entry.get("delivery_clip"))) if isinstance(clips, dict) else None
+        setting = clip.get("for_ref_audio") if isinstance(clip, dict) else entry.get("ref_audio")
+    return category, str(setting)
+
+
+def get_shared_voice_name(voices, speaker, names):
+    """The one of these saved names that speaks for `speaker`, or None if they have two voices (#3698).
+
+    They must sound the same on every line, as `voice_collisions.is_one_voice` asks before
+    audio starts. An entry that cannot be used has no say. The answer depends only on the
+    names, so every line gets the same card: a spelling of the same person first, then the
+    first in alphabetical order. A renamed adapter counts as two voices here. Its new name
+    is in a file that another program can hold, and a wait must not change a line's voice.
+    """
+    from speaker_identity import get_person_key
+    usable = set(names)
+    for line in get_voice_change_lines(voices):
+        sounds = {name: get_voice_sound(voices, name, line) for name in names}
+        if len(set(sounds.values()) - {None}) > 1:
+            return None
+        usable.difference_update(name for name in names if sounds[name] is None)
+    person = get_person_key(speaker)
+    return min(usable, key=lambda name: (get_person_key(name) != person, name), default=None)
+
+
 def get_voice_config_key(speaker, voice_config):
     """Return the stored key a script spelling names, or the spelling itself.
 
     Exact keys win. The pre-#2378 identity key handles case, punctuation
     and spacing variants of a script spelling. The #2378 accent fold is a
-    fallback only when exactly one stored key shares that identity: two
-    independently configured voices that the fold would join are left
-    unresolved instead of one being chosen for the other (#2497).
+    fallback. Several stored keys with that identity speak for the spelling
+    only if they have one voice (#3698): of two independently configured
+    voices, neither is chosen for the other (#2497).
 
     An invisible-only spelling has an empty identity key and never matches a
     stored key (#2408).
@@ -350,17 +429,12 @@ def get_voice_config_key(speaker, voice_config):
         return speaker
     from speaker_identity import (get_main_speaker_identity_key,
                                   get_speaker_identity_key)
-    main_key = get_main_speaker_identity_key(speaker)
-    if main_key:
-        matches = [name for name in voice_config
-                   if get_main_speaker_identity_key(name) == main_key]
-        if len(matches) == 1:
-            return matches[0]
-    folded_key = get_speaker_identity_key(speaker)
-    if folded_key:
-        matches = [name for name in voice_config
-                   if get_speaker_identity_key(name) == folded_key]
-        if len(matches) == 1:
+    for get_key in (get_main_speaker_identity_key, get_speaker_identity_key):
+        key = get_key(speaker)
+        matches = [name for name in voice_config if get_key(name) == key] if key else []
+        if len(matches) > 1:
+            matches = [get_shared_voice_name(voice_config, speaker, matches)]
+        if matches and matches[0] is not None:
             return matches[0]
     return speaker
 
@@ -389,6 +463,15 @@ def get_resolved_speaker(speaker, voice_config, *, match_script_spelling=True):
             return name
         name = alias
     raise VoiceAliasResolutionError(f"Alias chain for '{speaker}' exceeded 16 iterations")
+
+
+def get_render_speaker(speaker, voices, resolved):
+    """The name whose card in `resolved` speaks a line of `speaker`.
+
+    `resolved` holds the cards as they are on one line. Only the saved `voices` tell
+    whether two spellings have one voice in the whole book (#3698).
+    """
+    return get_resolved_speaker(get_voice_config_key(speaker, voices), resolved)
 
 
 def get_ensemble_member_names(voice_data):
@@ -549,11 +632,24 @@ def get_configured_narrator_spelling(voice_config):
     `resolve_narrator_voice_config` consults NARRATOR, then Narrator. Every
     alias-precedence decision must consult that same entry, or the reached
     spelling and the resolver disagree across mixed spellings (#2170 R1).
+    A strategy on Narrator counts when the NARRATOR card has none (#3843).
     """
-    for key in NARRATOR_SPELLINGS:
-        if (voice_config or {}).get(key):
-            return key
-    return None
+    saved = [key for key in NARRATOR_SPELLINGS if (voice_config or {}).get(key)]
+    if len(saved) > 1:
+        cards = [voice_config[key] for key in saved]
+        if all(isinstance(card, dict) and get_voice_alias(card) is None for card in cards) and [
+                card.get("narrator_strategy") in (None, "", "global") for card in cards] == [True, False]:
+            return saved[1]
+    return saved[0] if saved else None
+
+
+def is_narrator_strategy_for(name, spelling, voice_config):
+    """Whether the narrator card ``spelling`` chooses the voice of ``name``.
+
+    A strategy that counts because the NARRATOR card has none is for Narrator
+    only, and every other spelling keeps its own voice (#3843).
+    """
+    return name == spelling or spelling == NARRATOR_SPELLINGS[0] or not voice_config.get(NARRATOR_SPELLINGS[0])
 
 
 def finalize_resolved_voice_config(resolved, speaker=None, names=None):
@@ -688,7 +784,7 @@ def resolve_row_narrators(voices, effective, speaker, chunk, chunk_index, root_s
             # An explicit alias (raw or from the active version) is what
             # dispatch follows; never replace it with the sibling's target.
             continue
-        if not isinstance(selection, dict):
+        if not isinstance(selection, dict) or not is_narrator_strategy_for(name, spelling, voices):
             continue
         applied = _apply_narrator_selection(
             resolved, name, selection, selection_chain, selection_target, chunk_index)
@@ -1012,8 +1108,9 @@ def resolve_narrator_voice_config(speaker, voice_config, chunk=None):
     """
     if str(speaker or "").upper() != "NARRATOR":
         return voice_config
-    narrator = voice_config.get("NARRATOR") or voice_config.get("Narrator") or {}
-    if not isinstance(narrator, dict):
+    spelling = get_configured_narrator_spelling(voice_config)
+    narrator = voice_config[spelling] if spelling else {}
+    if not isinstance(narrator, dict) or not is_narrator_strategy_for(speaker, spelling, voice_config):
         # A malformed optional strategy is "no override", not an error for an
         # unrelated row; the reached root spelling is rejected earlier (#2170 N1).
         return voice_config
@@ -1058,8 +1155,9 @@ def resolve_narrator_voice_config(speaker, voice_config, chunk=None):
     if selected is narrator:
         return voice_config
     resolved = dict(voice_config)
-    resolved["NARRATOR"] = dict(selected)
-    resolved[speaker] = resolved["NARRATOR"]
+    resolved[speaker] = dict(selected)
+    if is_narrator_strategy_for("NARRATOR", spelling, voice_config):
+        resolved["NARRATOR"] = resolved[speaker]
     return resolved
 
 
@@ -1851,10 +1949,17 @@ class TTSEngine:
         Returns the local path string if cached, or None if not cached.
         """
         from huggingface_hub import try_to_load_from_cache
-        result = try_to_load_from_cache(model_id, "config.json")
+        revision = model_revisions.get_model_revision(model_id)
+        kwargs = {"revision": revision} if revision else {}
+        result = try_to_load_from_cache(model_id, "config.json", **kwargs)
         if isinstance(result, str):
             # result is the full path to config.json inside the snapshot dir
             return os.path.dirname(result)
+        if revision:
+            # A download from before the revision was fixed has the same weights.
+            result = try_to_load_from_cache(model_id, "config.json")
+            if isinstance(result, str):
+                return os.path.dirname(result)
         return None
 
     @staticmethod
@@ -1907,7 +2012,9 @@ class TTSEngine:
                 proposal = None
                 print(f"  Warning: Failed to load from local cache: {get_exception_evidence(e)}")
                 print(f"  Retrying with model ID (may download missing files)...")
-                model = model_cls.from_pretrained(model_id, **load_kwargs)
+                download_source = (model_revisions.download_model_snapshot(model_id)
+                                   if model_revisions.get_model_revision(model_id) else model_id)
+                model = model_cls.from_pretrained(download_source, **load_kwargs)
             if proposal is not None:
                 try:
                     complete_native_recovery_load(model, proposal)
@@ -1915,7 +2022,9 @@ class TTSEngine:
                     print(f"  Recovery loaded model is unproven: {type(error).__name__}")
         else:
             print(f"  Model not cached locally, downloading {get_safe_file_name(model_id)}...")
-            model = model_cls.from_pretrained(model_id, **load_kwargs)
+            download_source = (model_revisions.download_model_snapshot(model_id)
+                               if model_revisions.get_model_revision(model_id) else model_id)
+            model = model_cls.from_pretrained(download_source, **load_kwargs)
         codec = getattr(getattr(model, "model", None), "speech_tokenizer", None)
         codec_model = getattr(codec, "model", None)
         if getattr(getattr(codec_model, "config", None), "model_type", None) == "qwen3_tts_tokenizer_12hz":
@@ -2099,6 +2208,7 @@ class TTSEngine:
             self._enable_rocm_optimizations()
 
             import torch
+            qwen_tts_compat.ensure_qwen_tts_compat()
             from qwen_tts import Qwen3TTSModel
 
             device = self._resolve_device()
@@ -2137,6 +2247,7 @@ class TTSEngine:
             self._enable_rocm_optimizations()
 
             import torch
+            qwen_tts_compat.ensure_qwen_tts_compat()
             from qwen_tts import Qwen3TTSModel
 
             device = self._resolve_device()
@@ -2172,6 +2283,7 @@ class TTSEngine:
             self._enable_rocm_optimizations()
 
             import torch
+            qwen_tts_compat.ensure_qwen_tts_compat()
             from qwen_tts import Qwen3TTSModel
 
             device = self._resolve_device()
@@ -2227,6 +2339,7 @@ class TTSEngine:
             self._enable_rocm_optimizations()
 
             import torch
+            qwen_tts_compat.ensure_qwen_tts_compat()
             from qwen_tts import Qwen3TTSModel
             from peft import PeftModel
 
@@ -2602,7 +2715,8 @@ class TTSEngine:
 
     def _mlx_render(self, family, text, output_path, request, capture_label):
         """Render one MLX request privately, publish it like local output; reply or None."""
-        staging_path = f"{output_path}.pending.{uuid.uuid4().hex}"
+        # Eight digits: a designed preview has 32 in its own name already (#3886).
+        staging_path = f"{output_path}.pending.{uuid.uuid4().hex[:8]}"
         payload = dict(request, op="generate", family=family, text=text,
                        # A LoRA voice is the clone (Base) model plus an adapter applied in the worker.
                        model=self._mlx_settings["models"]["clone" if family == "lora" else family],
@@ -4169,32 +4283,170 @@ class TTSEngine:
     def _save_external_audio(source_path, output_path, cancelled=None):
         """Validate the copied response before replacing a published render."""
         from audio_validation import validate_generated_audio
-        staging_path = f"{output_path}.{uuid.uuid4().hex}.tmp"
+        max_audio_bytes = 64 * 1024 * 1024
+        chunk_bytes = 64 * 1024
+        mode_mask = 0o170000
+        mode_reg = 0o100000
+        reparse_flag = 0x400
+
+        if isinstance(source_path, os.PathLike):
+            source_path = os.fspath(source_path)
+        if not isinstance(source_path, str) or not source_path or "\x00" in source_path:
+            raise GeneratedAudioError("External TTS returned an invalid audio source path.")
+
+        if isinstance(output_path, os.PathLike):
+            output_path = os.fspath(output_path)
+        if not isinstance(output_path, str) or not output_path or "\x00" in output_path:
+            raise ValueError("External TTS output path must be a non-empty string path.")
+
         try:
-            shutil.copy(source_path, staging_path)
+            dst_info = os.lstat(output_path)
+        except FileNotFoundError:
+            dst_info = None
+        if dst_info is not None and (
+            (dst_info.st_mode & mode_mask) != mode_reg
+            or (getattr(dst_info, "st_file_attributes", 0) & reparse_flag)
+        ):
+            raise ValueError("External TTS output path must not be a symlink or non-regular file.")
+
+        source_lstat = os.lstat(source_path)
+        if ((source_lstat.st_mode & mode_mask) != mode_reg
+                or (getattr(source_lstat, "st_file_attributes", 0) & reparse_flag)):
+            raise GeneratedAudioError("External TTS audio source must be a regular file.")
+        if source_lstat.st_size == 0:
+            raise GeneratedAudioError("External TTS returned an empty audio file.")
+        if source_lstat.st_size > max_audio_bytes:
+            raise GeneratedAudioError(
+                f"External TTS audio file exceeds maximum size of {max_audio_bytes} bytes."
+            )
+
+        staging_dir = os.path.dirname(output_path) or "."
+        open_flags = (os.O_RDONLY
+                      | getattr(os, "O_NOFOLLOW", 0)
+                      | getattr(os, "O_NONBLOCK", 0)
+                      | getattr(os, "O_BINARY", 0))
+        staging_path = None
+        src_fd = None
+        dst_fd = None
+        try:
+            src_fd = os.open(source_path, open_flags)
+            src_info = os.fstat(src_fd)
+            if ((src_info.st_mode & mode_mask) != mode_reg
+                    or (getattr(src_info, "st_file_attributes", 0) & reparse_flag)
+                    or (src_info.st_dev, src_info.st_ino) != (source_lstat.st_dev, source_lstat.st_ino)):
+                raise GeneratedAudioError("External TTS audio source changed or is not a regular file.")
+            if src_info.st_size == 0:
+                raise GeneratedAudioError("External TTS returned an empty audio file.")
+            if src_info.st_size > max_audio_bytes:
+                raise GeneratedAudioError(
+                    f"External TTS audio file exceeds maximum size of {max_audio_bytes} bytes."
+                )
+            if src_info.st_ino == 0 and src_info.st_size != source_lstat.st_size:
+                raise GeneratedAudioError("External TTS audio source changed or is not a regular file.")
+
+            if cancelled and cancelled.is_set():
+                return False
+
+            # Short fixed prefix keeps staging names well below POSIX 255-byte and Windows path limits.
+            dst_fd, staging_path = tempfile.mkstemp(
+                prefix=".ext-audio.", suffix=".tmp", dir=staging_dir
+            )
+            src_file = os.fdopen(src_fd, "rb")
+            src_fd = None
+            with src_file:
+                dst_file = os.fdopen(dst_fd, "wb")
+                dst_fd = None
+                with dst_file:
+                    copied_bytes = 0
+                    while True:
+                        if cancelled and cancelled.is_set():
+                            return False
+                        chunk = src_file.read(chunk_bytes)
+                        if not chunk:
+                            break
+                        copied_bytes += len(chunk)
+                        if copied_bytes > max_audio_bytes:
+                            raise GeneratedAudioError(
+                                f"External TTS audio file exceeds maximum size of {max_audio_bytes} bytes."
+                            )
+                        dst_file.write(chunk)
+                    if copied_bytes == 0:
+                        raise GeneratedAudioError("External TTS returned an empty audio file.")
+                    dst_file.flush()
+                    os.fsync(dst_file.fileno())
+
             validate_generated_audio(staging_path, "external TTS")
             if cancelled and cancelled.is_set():
                 return False
+            try:
+                dst_before_publish = os.lstat(output_path)
+            except FileNotFoundError:
+                dst_before_publish = None
+            if dst_before_publish is not None and (
+                (dst_before_publish.st_mode & mode_mask) != mode_reg
+                or (getattr(dst_before_publish, "st_file_attributes", 0) & reparse_flag)
+            ):
+                raise ValueError("External TTS output path must not be a symlink or non-regular file.")
+
             published = publish_audio_output(staging_path, output_path, cancelled)
             if published:
                 record_tts_audio(output_path)
             return published
         finally:
-            if os.path.exists(staging_path):
-                os.remove(staging_path)
+            if dst_fd is not None:
+                try:
+                    os.close(dst_fd)
+                except OSError as close_error:
+                    logging.getLogger(__name__).warning(
+                        "External audio staging descriptor close failed: %s",
+                        type(close_error).__name__,
+                    )
+            if src_fd is not None:
+                try:
+                    os.close(src_fd)
+                except OSError as close_error:
+                    logging.getLogger(__name__).warning(
+                        "External audio source descriptor close failed: %s",
+                        type(close_error).__name__,
+                    )
+            if staging_path is not None:
+                try:
+                    os.remove(staging_path)
+                except FileNotFoundError:
+                    pass
+                except OSError as cleanup_error:
+                    logging.getLogger(__name__).warning(
+                        "External audio staging cleanup failed at %s: %s",
+                        get_safe_file_name(staging_path),
+                        type(cleanup_error).__name__,
+                    )
 
     def _save_external_prediction(self, result, output_path, cancelled, text):
         """Consume a provider result while its client is still serialized."""
+        text_len = len(text) if isinstance(text, str) else 0
         try:
+            if (not isinstance(result, (list, tuple))
+                    or len(result) < 1
+                    or not isinstance(result[0], str)
+                    or not result[0]
+                    or "\x00" in result[0]):
+                print(f"Error: No audio file generated for {text_len} chars")
+                apply_tts_failure("External TTS returned no audio file.", "invalid_audio",
+                                  "Check the TTS server logs before retrying.")
+                return False
             generated_audio_filepath = result[0]
-            if not generated_audio_filepath or not os.path.exists(generated_audio_filepath):
-                print(f"Error: No audio file generated for {len(text)} chars")
+            try:
+                source_info = os.lstat(generated_audio_filepath)
+            except (OSError, ValueError):
+                print(f"Error: No audio file generated for {text_len} chars")
                 apply_tts_failure("External TTS returned no audio file.", "invalid_audio",
                                   "Check the TTS server logs before retrying.")
                 return False
 
-            if os.path.getsize(generated_audio_filepath) == 0:
-                print(f"Error: Generated audio file is empty for {len(text)} chars")
+            if ((source_info.st_mode & 0o170000) == 0o100000
+                    and not (getattr(source_info, "st_file_attributes", 0) & 0x400)
+                    and source_info.st_size == 0):
+                print(f"Error: Generated audio file is empty for {text_len} chars")
                 apply_tts_failure("External TTS returned an empty audio file.", "invalid_audio",
                                   "Check the TTS server logs before retrying.")
                 return False

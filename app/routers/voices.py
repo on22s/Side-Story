@@ -3,6 +3,7 @@ from book_state_transaction import (JOURNAL, ensure_book_state, get_admitted_boo
 from chunk_status_journal import capture_chunk_state_file, get_chunk_status_journal_path
 import copy
 import asyncio
+import errno
 import gc
 import json
 import logging
@@ -13,7 +14,7 @@ import signal
 import sys
 import time
 from collections import defaultdict, deque
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Annotated, Callable, Dict, List, Optional, Literal
@@ -60,18 +61,21 @@ from core import (
     get_cast_adapter_usage,
     get_cast_member_key,
     get_cast_storage_pool,
+    get_library_pool,
     get_stored_member_key,
     get_trait_assignment_metadata,
-    process_state,
+    process_state, set_running_task_flag,
     project_manager,
+    require_readable_cast,
     run_process,
 )
 from lmstudio_settings import get_active_llm_config, get_current_status, get_effective_max_tokens
 from voice_storage import _lock_voice_library, translate_book_storage_errors, translate_voice_storage_errors
 from voice_manifest import get_adapter_id_alias_map, get_adapter_manifest_rows, get_resolved_adapter_id_mapping, validate_adapter_name
 from tts import (VERSION_OVERLAY_EXCLUDED, get_style_timeline_index, get_version_fields,
-                 get_voice_alias, get_voice_config_for_version, resolve_narrator_voice_config,
-                 validate_ensemble_members, voice_category, voice_is_set)
+                 get_voice_alias, get_voice_config_for_version,
+                 resolve_narrator_voice_config, validate_ensemble_members, voice_category, voice_is_set)
+from replaced_voice_lines import get_speaking_card, get_speaking_name, get_voice_card_entry, is_same_person_card
 from delivery_clips import (DELIVERY_CLIP_NAMES, MAX_DELIVERY_LINES, DeliveryClipRecordError,
                             get_delivery_clip_record, get_delivery_line_index,
                             get_validated_delivery_lines, is_delivery_version_id, is_orphaned_delivery_line)
@@ -100,11 +104,18 @@ from utils import (
 from generate_personas import get_selected_speakers
 from persona_validation import DESIGN_COUNT_MAX, get_design_text_range, get_selectable_design_texts, validate_persona_payload
 from repair_voice_config import get_unseeded_voice_seed_changes, apply_unseeded_voice_seeds
-from voice_collisions import get_timed_voices, require_one_voice_per_person
+from voice_collisions import get_person_key, get_timed_voices, require_one_voice_per_person
 from voice_candidates import (
     CANDIDATE_CONTROL,
+    get_card_with_seeds,
     get_entry_using_candidate,
     get_entry_with_current_candidate,
+    get_narrator_selection,
+    get_played_seed,
+    get_version_seed,
+    has_voice_to_save,
+    is_same_voice,
+    is_valid_voice_seed,
     record_candidate_transitions,
     reserve_candidate_event_seqs,
 )
@@ -236,6 +247,46 @@ class SuggestVoicesRequest(StateRequestScope):
     cast: Optional[str] = None
     characters: Optional[List[str]] = None
 
+_SUGGESTION_STRING_FIELDS = (
+    "state_version",
+    "book_token",
+    "book_id",
+    "adapter_id",
+    "character_style",
+    "reason",
+    "character_gender",
+    "character_age_group",
+    "voice_gender",
+    "voice_age_group",
+    "trait_evidence",
+    "local_trait_evidence",
+    "llm_trait_evidence",
+    "gender_confidence",
+    "age_confidence",
+)
+
+_SUGGESTION_BOOL_FIELDS = (
+    "gender_fallback",
+    "existing_trait_mismatch",
+)
+
+
+def _validate_suggestion_payload(suggestion: Dict, *, context: str | None = None) -> Dict:
+    """Validate every suggestion field read by `_apply_voice_suggestions` (#4077)."""
+    prefix = f"suggestions[{context!r}]" if context is not None else "suggestion"
+    for field in _SUGGESTION_STRING_FIELDS:
+        if field in suggestion:
+            val = suggestion[field]
+            if val is not None and not isinstance(val, str):
+                raise ValueError(f"{prefix}.{field} must be a string or null")
+    for field in _SUGGESTION_BOOL_FIELDS:
+        if field in suggestion:
+            val = suggestion[field]
+            if val is not None and not isinstance(val, bool):
+                raise ValueError(f"{prefix}.{field} must be a boolean or null")
+    return suggestion
+
+
 class VoiceSuggestionApplyRequest(BaseModel):
     character: str
     cast: Optional[str] = None
@@ -245,10 +296,22 @@ class VoiceSuggestionApplyRequest(BaseModel):
     # (#1800, #2015).
     clear_overrides: bool = False
 
+    @field_validator("suggestion")
+    @classmethod
+    def validate_suggestion(cls, value: Dict) -> Dict:
+        return _validate_suggestion_payload(value)
+
 class VoiceSuggestionApplyBulkRequest(BaseModel):
     cast: Optional[str] = None
     suggestions: Dict[str, Dict]
     clear_overrides: bool = False
+
+    @field_validator("suggestions")
+    @classmethod
+    def validate_suggestions(cls, value: Dict[str, Dict]) -> Dict[str, Dict]:
+        for character, suggestion in value.items():
+            _validate_suggestion_payload(suggestion, context=character)
+        return value
 
 
 class VoiceTargetScope(BaseModel):
@@ -349,7 +412,8 @@ def _get_book_voice_manager(config_path, *, read_only=False):
 
 
 def _apply_book_voice_update(transform, expected_revision=None, config_path=None, *,
-                             publish=None, timeline_edit=False):
+                             publish=None, timeline_edit=False,
+                             clear_damaged_speaker=None, backup_holder=None):
     """Publish voice changes while fencing affected renders under chunk locks.
 
     Timeline transforms receive the saved rows and may assign a missing UID
@@ -360,8 +424,15 @@ def _apply_book_voice_update(transform, expected_revision=None, config_path=None
     from take_retention import admit_take_history_edit
     with admit_take_history_edit(manager.root_dir), manager._chunks_lock, file_lock(manager.chunks_path):
         def update(current):
+            damaged_clear = False
             if timeline_edit:
-                _validate_editable_timeline_document(current)
+                if (clear_damaged_speaker is not None
+                        and _is_damaged_version_timeline(current.get(clear_damaged_speaker))):
+                    _validate_editable_timeline_document(
+                        current, skip_version_timeline_for=clear_damaged_speaker)
+                    damaged_clear = True
+                else:
+                    _validate_editable_timeline_document(current)
                 chunks = _get_authoritative_chunks_locked(manager)
                 old_uids = [row.get("uid") for row in chunks or []]
                 updated = transform(current, chunks)
@@ -378,11 +449,46 @@ def _apply_book_voice_update(transform, expected_revision=None, config_path=None
             # (which re-validates before writing), preserving
             # conservative fencing on publication I/O failure.
             ensure_voice_config_storable(updated)
+            if damaged_clear and backup_holder is not None and os.path.exists(config_path):
+                backup_path = f"{config_path}.bak-{time.time_ns()}"
+                try:
+                    if os.path.lexists(backup_path):
+                        raise FileExistsError(f"Voice config backup already exists: {backup_path}")
+                    shutil.copy2(config_path, backup_path)
+                except OSError as exc:
+                    if not isinstance(exc, FileExistsError):
+                        with suppress(OSError):
+                            os.unlink(backup_path)  # half a copy must not look like a backup
+                    if exc.errno == errno.ENOSPC:
+                        raise
+                    raise AppError(
+                        409,
+                        "Could not save a backup of voice_config.json before clearing voice changes. "
+                        "Check folder permissions and disk space, then try again.",
+                        key="error.voice.timeline_backup_failed",
+                    ) from exc
+                backup_holder["path"] = backup_path
+            # A new card for another spelling starts as a copy of the card that speaks for the name.
+            # The lines keep their audio unless the copy sounds different.
+            copies = {name: card for name in updated if name not in current
+                      and isinstance((card := get_voice_card_entry(current, name)[1]), dict)}
+            before_for_invalidation = {**copies, **current}
+            for name, card in current.items():
+                # A saved link to the new card led to no voice until now, so the lines with that link sound different.
+                if isinstance(card, dict) and get_voice_alias(card) in copies and get_speaking_name(name, current) is None:
+                    before_for_invalidation[name] = {**card, "alias_of": "(no card)"}
+            if damaged_clear and isinstance(current.get(clear_damaged_speaker), dict):
+                # Damaged version_timeline entries (e.g. non-integer from_index) raise
+                # ValueError inside active_version_id during invalidation; replace with a
+                # sentinel so chunks voiced by this speaker (and aliases/ensembles) reset safely.
+                before_for_invalidation = copy.deepcopy(before_for_invalidation)
+                before_for_invalidation[clear_damaged_speaker].pop("version_timeline", None)
+                before_for_invalidation[clear_damaged_speaker]["seed"] = f"__damaged_timeline_cleared_{time.time_ns()}__"
             if not timeline_edit:
-                manager._apply_voice_timeline_audio_invalidation_locked(current, updated)
+                manager._apply_voice_timeline_audio_invalidation_locked(before_for_invalidation, updated)
             elif chunks is not None:
                 manager._apply_voice_timeline_audio_invalidation_locked(
-                    current, updated, chunks=chunks,
+                    before_for_invalidation, updated, chunks=chunks,
                     uids_added=old_uids != [row.get("uid") for row in chunks])
             return updated
         try:
@@ -407,6 +513,7 @@ class _TimelineMutation:
     apply: Callable
     expected_book_token: Optional[str] = None
     replay_unconfigured: bool = False
+    clear_damaged_version_timeline: bool = False
 
     def __call__(self, entry, chunks=None):
         self.apply(entry, chunks)
@@ -422,7 +529,8 @@ def _require_book_token(root, book_token):
             raise AppError(409, 'Active book changed; reload voices before saving', key='safety.voice.book_changed_before_save')
 
 
-def _mutate_book_voice_entry(speaker, mutator, book_token=None, *, include_seed_changes=False, publish=None):
+def _mutate_book_voice_entry(speaker, mutator, book_token=None, *, include_seed_changes=False, publish=None,
+                             backup_holder=None):
     timeline_edit = isinstance(mutator, _TimelineMutation)
     root = os.path.dirname(VOICE_CONFIG_PATH)
     with translate_voice_storage_errors(book=True), ensure_book_state(root):
@@ -441,7 +549,9 @@ def _mutate_book_voice_entry(speaker, mutator, book_token=None, *, include_seed_
             # clearly (422) instead of crashing on None or fabricating
             # defaults. Absent keys keep the existing create-{} behavior;
             # explicit ordinary/bulk assignment never reaches this seam.
-            _stored_entry = _get_timeline_voice_entry(config, speaker) if timeline_edit else config.get(speaker)
+            _stored_key, _stored_entry = get_voice_card_entry(config, speaker)
+            if timeline_edit and _stored_entry is not None and not isinstance(_stored_entry, dict):
+                _refuse_invalid_timeline_voice_document()
             if speaker in config and _stored_entry is None:
                 if timeline_edit and mutator.replay_unconfigured:
                     # An empty State replay checks its fences but cannot initialize a voice.
@@ -454,9 +564,14 @@ def _mutate_book_voice_entry(speaker, mutator, book_token=None, *, include_seed_
                 raise HTTPException(status_code=422, detail=(
                     f"Speaker '{speaker}' has a malformed voice entry (not an object). "
                     "Restore the saved voice configuration before continuing."))
-            mutator(config.setdefault(speaker, {}), *args)
+            if speaker not in config:
+                config[speaker] = copy.deepcopy(_stored_entry) if isinstance(_stored_entry, dict) else {}
+            mutator(config[speaker], *args)
             return config
-        config = _apply_book_voice_update(update, publish=publish, timeline_edit=timeline_edit)
+        clear_damaged_speaker = speaker if (timeline_edit and mutator.clear_damaged_version_timeline) else None
+        config = _apply_book_voice_update(
+            update, publish=publish, timeline_edit=timeline_edit,
+            clear_damaged_speaker=clear_damaged_speaker, backup_holder=backup_holder)
         revision = get_voice_config_revision(config)
         if include_seed_changes:
             return config[speaker], revision, get_unseeded_voice_seed_changes(config)
@@ -576,9 +691,10 @@ def get_validated_voice_changes(speaker, before, after, *, check_timeline=False,
                                          for version_id, version in versions.items()]
     for config, previous in seed_configs:
         if isinstance(config, dict) and "seed" in config and (
-                "seed" not in (previous or {}) or config["seed"] != previous["seed"]):
-            value = config["seed"]
-            if isinstance(value, bool) or not re.fullmatch(r"-?\d+", str(value)):
+                not isinstance(previous, dict) or "seed" not in previous
+                or type(config["seed"]) is not type(previous["seed"])
+                or config["seed"] != previous["seed"]):
+            if not is_valid_voice_seed(config["seed"]):
                 raise HTTPException(status_code=422, detail="Voice seed must be an integer or -1")
     # Only member collections this save writes are validated: an already
     # persisted partial collection keeps the runtime normalization policy so
@@ -652,11 +768,13 @@ def get_validated_voice_target(entry, speaker, version_id, book_token):
     return version
 
 
-def _mutate_voice_target(speaker, mutator, version_id=None, book_token=None, *, publish=None):
-    """Apply a card action to exactly one book-bound voice version."""
+def _mutate_voice_target(speaker, mutator, version_id=None, book_token=None, *, publish=None, with_card=False):
+    """Apply a card action to exactly one book-bound voice version.
+
+    `with_card` also gives the mutator the whole card, which it only reads."""
     def apply(entry):
         target = get_validated_voice_target(entry, speaker, version_id, book_token) if version_id else entry
-        mutator(target)
+        mutator(target, entry) if with_card else mutator(target)
     entry, _revision = _mutate_book_voice_entry(speaker, apply, book_token, publish=publish)
     return entry["versions"][version_id] if version_id else entry
 
@@ -784,18 +902,22 @@ def get_voice_rows(script_data, voice_config):
     # here, and are never touched by this read. Domain ValueError (not
     # HTTPException) so compound callers can map it to their
     # unavailable/partial contract; HTTP facades map it to 400.
+    resolved = {name: get_voice_card_entry(voice_config, name) for name in roster}
     for name in roster:
-        if name in voice_config and voice_config[name] is not None and not isinstance(voice_config[name], dict):
+        active_key, active_entry = resolved[name]
+        if active_key == name and active_entry is not None and not isinstance(active_entry, dict):
             raise ValueError(
                 f"Speaker '{name}' has a malformed voice entry (not an object); "
                 "restore the saved voice configuration before continuing.")
-        if name in voice_config and isinstance(voice_config[name], dict):
-            _validate_consumed_description(name, voice_config[name])
+        if isinstance(active_entry, dict):
+            _validate_consumed_description(name, active_entry)
     rows = []
     for name in roster:
-        entry = voice_config.get(name, {})
+        active_key, active_entry = resolved[name]
+        entry = active_entry if active_key == name else (active_entry if isinstance(active_entry, dict) else {})
         row = {"name": name, "config": entry, "line_count": line_counts.get(name, 0),
-               "persona_pending": not voice_is_set(entry)}
+               # ANN ABELL speaks with the card of ANNA BELL until she has one, and still needs a voice (#3699).
+               "persona_pending": not voice_is_set(entry) or (active_key is not None and not is_same_person_card(name, active_key))}
         # A speaker voicing the book's System bracket paragraphs (#2838). The
         # page shows it as a label; the voice resolves like any character.
         if name == SYSTEM_SPEAKER and any(is_bracket_system_row(line) for line in lines[name]):
@@ -915,7 +1037,8 @@ async def save_voice_version(speaker: str, request: VoiceVersionRequest):
     def save_version(current):
         _versions = _require_versions_dict(speaker, current)
         config = dict(request.config or {key: value for key, value in current.items()
-                                         if key not in VERSION_OVERLAY_EXCLUDED and key != "delivery_lines"})
+                                         if key not in VERSION_OVERLAY_EXCLUDED
+                                         and key not in ("delivery_lines", "alias_of", "alias")})
         if config.get("type") not in {None, "custom", "clone", "design", "lora", "builtin_lora", "ensemble"}:
             raise HTTPException(status_code=422, detail="Unsupported voice version type")
         previous = _versions.get(request.version_id) or {}
@@ -980,10 +1103,16 @@ async def select_voice_version(speaker: str, version_id: str, request: VoiceBook
             "config": entry, "revision": revision}
 
 
-def _get_candidate_kept_fields(version_id):
-    """Fields a candidate never replaces: a state version keeps its own identity."""
-    return ({"persona_state", "description", "age_group", "gender", "versions", "version_timeline"}
-            if version_id else set())
+def _get_candidate_kept_fields(version_id, entry, candidate):
+    """Fields a candidate never replaces: a state version keeps its own identity.
+
+    A described voice is its description, so that comes with it, and the text it
+    replaces comes back with the voice that had it (#3680)."""
+    if not version_id:
+        return set()
+    kept = {"persona_state", "age_group", "gender", "versions", "version_timeline"}
+    is_described = "design" in (voice_category(entry), voice_category(candidate))
+    return kept if is_described and candidate.get("description") else kept | {"description"}
 
 
 def _validate_candidate_use(speaker, entry, selected):
@@ -1002,9 +1131,9 @@ def _mutate_candidate(speaker, mutator, version_id, book_token):
     transitions = []
     seq_start = [None]
 
-    def apply(entry):
+    def apply(entry, card):
         before = dict(entry)
-        stage, archived = mutator(entry)
+        stage, archived = mutator(entry, card)
         if archived is not None:
             transitions.append(("select_archive_previous", before, archived))
             before = archived
@@ -1014,7 +1143,7 @@ def _mutate_candidate(speaker, mutator, version_id, book_token):
         atomic_json_write(updated, path, allow_nonatomic_fallback=False)
         seq_start[0] = reserve_candidate_event_seqs(root, len(transitions))
 
-    result = _mutate_voice_target(speaker, apply, version_id, book_token, publish=publish)
+    result = _mutate_voice_target(speaker, apply, version_id, book_token, publish=publish, with_card=True)
     record_candidate_transitions(
         root,
         [(stage, before, after, bool(version_id), None,
@@ -1033,10 +1162,10 @@ async def add_voice_candidate(speaker: str, request: VoiceCandidateRequest):
     if control:
         raise HTTPException(status_code=422, detail=(
             "A voice candidate holds a voice only; remove the character fields: " + ", ".join(control)))
-    def add(entry):
+    def add(entry, _card):
         candidate = {**request.config, "candidate_id": request.candidate_id}
         _validate_candidate_use(speaker, entry, get_entry_using_candidate(
-            entry, candidate, _get_candidate_kept_fields(request.version_id)))
+            entry, candidate, _get_candidate_kept_fields(request.version_id, entry, candidate)))
         candidates = [c for c in entry.get("candidates", [])
                       if isinstance(c, dict) and c.get("candidate_id") != request.candidate_id]
         candidates.append(candidate)
@@ -1049,19 +1178,30 @@ async def add_voice_candidate(speaker: str, request: VoiceCandidateRequest):
 @router.post("/api/voices/{speaker}/candidates/{candidate_id}/select", responses=_VOICE_RESPONSES)
 async def select_voice_candidate(speaker: str, candidate_id: str, request: VoiceTargetScope = VoiceTargetScope()):
     await asyncio.to_thread(_require_script_speaker, speaker)
-    def select(entry):
+    def select(entry, card):
         candidate = next((c for c in entry.get("candidates", [])
                           if isinstance(c, dict) and c.get("candidate_id") == candidate_id), None)
         if candidate is None:
             raise HTTPException(status_code=404, detail="Voice candidate not found")
         # Save the voice being replaced first, so "Use" can never lose it -
-        # including voices made before every voice was saved (#1297).
-        entry["candidates"] = get_entry_with_current_candidate(entry).get(
+        # including voices made before every voice was saved (#1297). The voices
+        # that play with the seed in use keep it when the new voice has its own.
+        seed = get_version_seed(speaker, card, request.version_id) if request.version_id else get_played_seed(entry)
+        entry["candidates"] = get_entry_with_current_candidate(entry, any_preset=has_voice_to_save(entry)).get(
             "candidates", entry.get("candidates", []))
+        next_seed = get_played_seed(candidate) if "seed" in candidate else seed
+        entry.update(get_card_with_seeds(
+            speaker, entry, next_seed, get_narrator_selection(speaker, entry), seed))
         # The card takes exactly the candidate's voice (no fields left over from
         # the previous one); a state version keeps its own identity fields.
         archived = dict(entry)
-        selected = get_entry_using_candidate(entry, candidate, _get_candidate_kept_fields(request.version_id))
+        selected = get_entry_using_candidate(entry, candidate, _get_candidate_kept_fields(request.version_id, entry, candidate))
+        if "seed" in candidate or ("seed" in selected and not is_valid_voice_seed(selected["seed"])):
+            selected["seed"] = next_seed
+        if selected.get("type") == "lora" and not selected.get("adapter_path"):
+            adapter_id = _get_lora_adapter_id(selected)
+            if adapter_id:
+                selected["adapter_path"] = f"lora_models/{adapter_id}"
         _validate_candidate_use(speaker, entry, selected)
         entry.clear()
         entry.update(selected)
@@ -1075,11 +1215,11 @@ async def select_voice_candidate(speaker: str, candidate_id: str, request: Voice
 @router.delete("/api/voices/{speaker}/candidates/{candidate_id}", responses=_VOICE_RESPONSES)
 async def delete_voice_candidate(speaker: str, candidate_id: str, version_id: Optional[str] = None, book_token: Optional[str] = None):
     await asyncio.to_thread(_require_script_speaker, speaker)
-    def remove(entry):
+    def remove(entry, _card):
         candidates = entry.get("candidates") or []
         if not any(isinstance(c, dict) and c.get("candidate_id") == candidate_id for c in candidates):
             raise HTTPException(status_code=404, detail="Voice candidate not found")
-        entry["candidates"] = [c for c in candidates if c.get("candidate_id") != candidate_id]
+        entry["candidates"] = [c for c in candidates if not isinstance(c, dict) or c.get("candidate_id") != candidate_id]
         if entry.get("active_candidate") == candidate_id:
             entry.pop("active_candidate", None)
         return "delete", None
@@ -1100,7 +1240,7 @@ async def favorite_voice_candidate(speaker: str, candidate_id: str,
     entry = await asyncio.to_thread(_mutate_voice_target, speaker, update, request.version_id, request.book_token)
     return {"status": "saved", "speaker": speaker, "candidate_id": candidate_id,
             "favorite": next(c.get("favorite", False) for c in entry.get("candidates", [])
-                              if c.get("candidate_id") == candidate_id)}
+                              if isinstance(c, dict) and c.get("candidate_id") == candidate_id)}
 
 
 @router.post("/api/narrator/strategy", responses=_VOICE_RESPONSES)
@@ -1124,7 +1264,8 @@ async def save_narrator_strategy(request: NarratorStrategyRequest):
 async def preview_narrator(request: NarratorPreviewRequest):
     speaker = await asyncio.to_thread(get_script_narrator_speaker)
     config = await asyncio.to_thread(_get_voice_json_or_default, VOICE_CONFIG_PATH, {})
-    narrator = dict(config.get(speaker) or {})
+    _, narrator_entry = get_voice_card_entry(config, speaker)
+    narrator = dict(narrator_entry) if isinstance(narrator_entry, dict) else {}
     narrator["narrator_strategy"] = request.strategy
     config["NARRATOR"] = narrator
     resolved = resolve_narrator_voice_config("NARRATOR", config, {
@@ -1359,7 +1500,8 @@ def require_chosen_design_line(request):
         raise HTTPException(status_code=422, detail="Designing from a chosen line needs one character and no other options")
     if request.ref_text not in get_speaker_design_texts(request.speaker, request.state_version, request.book_token):
         raise HTTPException(status_code=422, detail="The chosen line is not one of this character's lines; reload Voices")
-    entry = _get_voice_json_or_default(VOICE_CONFIG_PATH, {}).get(request.speaker)
+    _, entry = get_voice_card_entry(
+        _get_voice_json_or_default(VOICE_CONFIG_PATH, {}), request.speaker, same_person_only=True)
     if request.state_version and isinstance(entry, dict):
         entry = (entry.get("versions") or {}).get(request.state_version)
     if not isinstance(entry, dict) or not str(entry.get("description") or "").strip():
@@ -1407,9 +1549,18 @@ async def get_voice_state_timeline(speaker: str):
                 _refuse_invalid_timeline_voice_document(exc)
             except VoiceConfigReadError as exc:
                 _refuse_timeline_voice_read(exc)
-            _validate_editable_timeline_document(voice_config)
+            _validate_timeline_voice_document(voice_config)
             entry = _get_timeline_voice_entry(voice_config, name) or {}
-            _get_replayable_version_timeline(entry)
+            try:
+                _get_replayable_version_timeline(entry)
+            except AppError as exc:
+                # When only this speaker's version_timeline is damaged, verify the rest
+                # of voice_config and attach timeline_revision + can_clear so the page can
+                # offer Clear via DELETE /api/voices/{speaker}/version_timeline (#3731).
+                _validate_editable_timeline_document(voice_config, skip_version_timeline_for=name)
+                exc.data = {**exc.data, "timeline_revision": _get_version_timeline_revision(entry), "can_clear": True}
+                raise
+            _validate_editable_timeline_document(voice_config)
             chunks = _get_authoritative_chunks_locked(manager) or []
             applied = _with_display_index(entry.get("version_timeline", []), build_uid_index(chunks))
             if before != get_input_versions(manager):
@@ -1559,11 +1710,18 @@ async def clear_version_timeline(
         if "version_timeline" not in current:
             raise _NoOpEcho()
         current.pop("version_timeline", None)
+    backup_holder = {}
     try:
-        await asyncio.to_thread(_mutate_book_voice_entry, speaker, _TimelineMutation(clear), book_token)
+        await asyncio.to_thread(
+            _mutate_book_voice_entry, speaker,
+            _TimelineMutation(clear, clear_damaged_version_timeline=True), book_token,
+            backup_holder=backup_holder)
     except _NoOpEcho:
         pass
-    return {"status": "cleared", "speaker": speaker}
+    response = {"status": "cleared", "speaker": speaker}
+    if backup_holder.get("path"):
+        response["backup"] = os.path.basename(backup_holder["path"])
+    return response
 
 
 DeliveryClipName = Literal[DELIVERY_CLIP_NAMES]
@@ -1789,7 +1947,7 @@ def _get_delivery_design(speaker, clip, request):
         if speaker == "NARRATOR":
             speaker = get_script_narrator_speaker()
         _require_script_speaker(speaker)
-        entry = read_voice_config(VOICE_CONFIG_PATH).get(speaker)
+        _, entry = get_voice_card_entry(read_voice_config(VOICE_CONFIG_PATH), speaker, same_person_only=True)
     target, voice = _get_delivery_clip_target(speaker, entry if isinstance(entry, dict) else {},
                                               request.version_id)
     row = get_designed_row(voice, _load_manifest(DESIGNED_VOICES_MANIFEST), get_clone_reference_path)
@@ -2117,9 +2275,14 @@ async def update_persona_voice_audit(speaker: str, request: PersonaVoiceAuditReq
              if key not in VoiceTargetScope.model_fields and value is not None and value.strip()}
     if not audit:
         raise HTTPException(status_code=422, detail="At least one audit field is required")
-    entry = await asyncio.to_thread(_mutate_voice_target, speaker, lambda current: current.update({
-        "persona_voice_audit": {**(current.get("persona_voice_audit") or {}), **audit}
-    }), request.version_id, request.book_token)
+    def update_audit(current):
+        note = {**(current.get("persona_voice_audit") or {}), **audit}
+        # The saved copy of this voice gets the note too, so it comes back with the voice.
+        saved = current["candidates"] if isinstance(current.get("candidates"), list) else []
+        for item in [item for item in saved if isinstance(item, dict) and is_same_voice(item, current)]:
+            item["persona_voice_audit"] = dict(note)
+        current["persona_voice_audit"] = note
+    entry = await asyncio.to_thread(_mutate_voice_target, speaker, update_audit, request.version_id, request.book_token)
     return {"status": "saved", "speaker": speaker,
             "persona_voice_audit": entry.get("persona_voice_audit", {})}
 
@@ -2165,14 +2328,6 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
     await asyncio.to_thread(_refuse_split_persona_run, request)
     check_global_gpu_lock("persona")
 
-    process_state["persona"]["cancel"] = False
-
-    # Unload TTS engine to free GPU for the subprocess
-    if project_manager.engine is not None:
-        logger.info("Unloading TTS engine for persona generation...")
-        project_manager.engine = None
-        gc.collect()
-
     command = [sys.executable, "-u", "generate_personas.py",
                "--context-lines", str(request.context_lines)]
     if request.speaker:
@@ -2191,9 +2346,27 @@ async def generate_personas(background_tasks: BackgroundTasks, request: Generate
         command.append("--ref-text=" + request.ref_text)
         if (request.design_count or 1) > 1:
             command.extend(["--design-count", str(request.design_count)])
-    schedule_claimed_background_task(background_tasks, "persona", run_process, command, "persona")
-    # Chosen-line design skips the LLM, including any unrelated manual request.
-    process_state["persona"]["accepts_manual_requests"] = request.ref_text is None
+    # Claim the GPU task before unloading the TTS engine; claim_gpu_task
+    # resets process_state["persona"]["cancel"] atomically under _gpu_lock (#4082).
+    claim_id = schedule_claimed_background_task(background_tasks, "persona", run_process, command, "persona")
+    persona_state = process_state["persona"]
+    had_manual_flag = "accepts_manual_requests" in persona_state
+    prior_manual_flag = persona_state.get("accepts_manual_requests")
+    try:
+        # Chosen-line design skips the LLM, including any unrelated manual request.
+        persona_state["accepts_manual_requests"] = request.ref_text is None
+        # Unload TTS engine to free GPU for the subprocess
+        if project_manager.engine is not None:
+            logger.info("Unloading TTS engine for persona generation...")
+            project_manager.engine = None
+            gc.collect()
+    except BaseException:
+        if isinstance(claim_id, str) and release_gpu_task_claim("persona", claim_id, pending_only=True):
+            if had_manual_flag:
+                persona_state["accepts_manual_requests"] = prior_manual_flag
+            else:
+                persona_state.pop("accepts_manual_requests", None)
+        raise
     return {"status": "started", "advanced": bool((request.advanced or request.state_version) and request.ref_text is None)}
 
 
@@ -2202,7 +2375,8 @@ async def cancel_persona():
     if not process_state["persona"]["running"]:
         return {"status": "idle"}
 
-    process_state["persona"]["cancel"] = True
+    if not set_running_task_flag(process_state["persona"], "cancel"):
+        return {"status": "idle"}
     process_state["persona"]["logs"].append("[CANCEL] Cancellation requested")
 
     proc = process_state["persona"].get("process")
@@ -2274,7 +2448,7 @@ async def recover_persona(background_tasks: BackgroundTasks, request: PersonaRec
                 # Same canonical-null/malformed-entry seam as the shared
                 # mutator: explicit null is unconfigured (clear 422, no
                 # crash/fabrication); absent keys keep create-{} behavior.
-                _stored_base = config.get(request.speaker)
+                _stored_key, _stored_base = get_voice_card_entry(config, request.speaker)
                 if request.speaker in config and _stored_base is None:
                     raise HTTPException(status_code=422, detail=(
                         f"Speaker '{request.speaker}' has no voice configured; "
@@ -2283,7 +2457,10 @@ async def recover_persona(background_tasks: BackgroundTasks, request: PersonaRec
                     raise HTTPException(status_code=422, detail=(
                         f"Speaker '{request.speaker}' has a malformed voice entry (not an object). "
                         "Restore the saved voice configuration before continuing."))
-                base = config.get(request.speaker, {})
+                if request.speaker in config:
+                    base = config[request.speaker]
+                else:
+                    base = copy.deepcopy(get_speaking_card(_stored_key, config)) if _stored_key is not None else {}
                 _require_versions_dict(request.speaker, base)
                 before = copy.deepcopy(base)
                 if request.state_version:
@@ -2422,7 +2599,7 @@ def _validate_timeline_voice_document(data):
         _refuse_invalid_timeline_voice_document(exc)
 
 
-def _validate_editable_timeline_document(data):
+def _validate_editable_timeline_document(data, *, skip_version_timeline_for=None):
     _validate_timeline_voice_document(data)
     for name, entry in data.items():
         versions = _require_versions_dict(name, entry)
@@ -2432,11 +2609,24 @@ def _validate_editable_timeline_document(data):
                 if isinstance(version, dict):
                     _get_lora_adapter_id(get_voice_config_for_version(entry, version_id), status_code=400)
             for key in TIMELINE_KEYS:
+                if key == "version_timeline" and name == skip_version_timeline_for:
+                    continue
                 _get_stored_timeline(entry, key)
 
 
+def _is_damaged_version_timeline(entry):
+    """Whether a speaker entry holds a version_timeline that fails replay validation."""
+    if not isinstance(entry, dict) or "version_timeline" not in entry:
+        return False
+    try:
+        _get_replayable_version_timeline(entry)
+    except AppError:
+        return True
+    return False
+
+
 def _get_timeline_voice_entry(data, speaker):
-    entry = data.get(speaker)
+    _, entry = get_voice_card_entry(data, speaker)
     if entry is not None and not isinstance(entry, dict):
         _refuse_invalid_timeline_voice_document()
     return entry
@@ -2685,6 +2875,34 @@ def _normalize_submitted_timeline(points, kind, stored, chunks, uid_index, ambig
     return result
 
 
+def _has_damaged_candidates(entry):
+    """Whether a card's saved candidates hold something that is not a list."""
+    return isinstance(entry, dict) and not isinstance(entry.get("candidates") or [], list)
+
+
+def _is_unchanged_voice_echo(metadata: dict, fields: dict) -> bool:
+    """True when a save payload for an alternate spelling echoes its resolved card unchanged."""
+    for key, value in fields.items():
+        match key:
+            case "alias_of":
+                if value != get_voice_alias(metadata):
+                    return False
+            case "ready":
+                if bool(value) != bool(metadata.get("ready")):
+                    return False
+            case "voice_presentation" | "character_style" | "default_style" | "description":
+                if (value or "") != (metadata.get(key) or ""):
+                    return False
+            case "seed":
+                saved_seed = metadata.get("seed")
+                if str(-1 if saved_seed is None else saved_seed) != str(-1 if value is None else value):
+                    return False
+            case _:
+                if value != metadata.get(key):
+                    return False
+    return True
+
+
 def _apply_voice_save(config_data, expected_revision=None, book_token=None):
     with translate_voice_storage_errors(book=True), ensure_book_state(os.path.dirname(VOICE_CONFIG_PATH)):
         if book_token is not None:
@@ -2702,7 +2920,8 @@ def _apply_voice_save(config_data, expected_revision=None, book_token=None):
                         raise AppError(400, 'Only an already unconfigured speaker can be saved as null.',
                                        key='error.voice.timeline_null_speaker')
                     continue
-                existing = current_config.get(voice_name)
+                resolved_key, existing = get_voice_card_entry(current_config, voice_name)
+                resolved_alternate = resolved_key is not None and resolved_key != voice_name
                 # A present-but-non-object saved entry is malformed data:
                 # refuse instead of silently replacing it with {}. The
                 # canonical null (unconfigured) entry is the exception:
@@ -2719,6 +2938,14 @@ def _apply_voice_save(config_data, expected_revision=None, book_token=None):
                 # proposals still initialize every field they set.
                 fields = config.model_dump(exclude_unset=isinstance(existing, dict)
                                            or (existing is None and voice_name in current_config))
+                # A list in the request would replace the damaged saved voices. A save
+                # that sends none (one voice for the whole book) keeps them.
+                if "candidates" in fields and _has_damaged_candidates(existing):
+                    file = os.path.basename(VOICE_CONFIG_PATH)
+                    raise AppError(409, f'The saved voices of "{voice_name}" are damaged, so your edits were not saved. '
+                                        f"Undo the edits of this character to save the others, or restore {file} "
+                                        "from a backup and make the edits again.",
+                                   key="error.voice.candidates_damaged_save", values={"character": voice_name, "file": file})
                 for key in TIMELINE_KEYS:
                     if key in fields:
                         points = getattr(config, key)
@@ -2729,6 +2956,8 @@ def _apply_voice_save(config_data, expected_revision=None, book_token=None):
                             [point.model_dump(exclude_unset=True) if point is not None else None
                              for point in points] if points is not None else None,
                             key, metadata.get(key), chunks, uid_index, ambiguous)
+                if resolved_alternate and _is_unchanged_voice_echo(metadata, fields):
+                    continue  # after the timelines, because the page sends them in its own form
                 candidate = {**metadata, **fields}
                 # One canonical seam for the legacy alias key (#1724 C020):
                 # whenever alias_of is explicitly provided (set or cleared),
@@ -3185,7 +3414,7 @@ def build_single_voice_proposal(voices, script, source_speaker):
     names = [row["name"] for row in rows]
     if source_speaker not in names:
         raise HTTPException(status_code=404, detail=f"Speaker '{source_speaker}' is not in the active script.")
-    source_config = voices.get(source_speaker)
+    _, source_config = get_voice_card_entry(voices, source_speaker)
     if source_config is None:
         source_config = {}
     asset = _direct_source_asset(source_speaker, source_config)
@@ -3230,7 +3459,7 @@ def build_single_voice_proposal(voices, script, source_speaker):
     after_summary = _voice_asset_summary(patch_template)
     for row in rows:
         name = row["name"]
-        before = voices.get(name)
+        _, before = get_voice_card_entry(voices, name)
         patch = dict(patch_template)
         changes = []
         before_summary = _voice_asset_summary(before)
@@ -3720,7 +3949,8 @@ def _suggest_voices_impl(request: SuggestVoicesRequest):
             speaker = request.characters[0]
             target = require_current_state_target(speaker, request.state_version, request.book_token,
                                                   script=script, snapshot_token=book_token)
-            version = voice_config.get(speaker, {}).get("versions", {}).get(request.state_version)
+            _, speaker_entry = get_voice_card_entry(voice_config, speaker, same_person_only=True)
+            version = (speaker_entry if isinstance(speaker_entry, dict) else {}).get("versions", {}).get(request.state_version)
             if not is_state_version_current(version, target):
                 raise HTTPException(status_code=409, detail="Generate the current state persona before suggesting voices")
             script = get_persona_state_entries(script, target)
@@ -3761,6 +3991,9 @@ def _suggest_voices_impl(request: SuggestVoicesRequest):
     cast_name = (request.cast or "").strip() or None
     if cast_name and cast_name not in lib["casts"]:
         raise HTTPException(status_code=404, detail=f"Cast '{cast_name}' not found.")
+    if cast_name:
+        require_readable_cast(lib, cast_name)
+    cast_pools = [get_library_pool(lib, cast_name)[0], get_library_pool(lib)[0]] if cast_name else []
     usage = get_cast_adapter_usage(lib, cast_name, identities)
 
     # Build profiles in importance order: narrator, then most dialogue lines.
@@ -3779,11 +4012,12 @@ def _suggest_voices_impl(request: SuggestVoicesRequest):
         {name: len(lines) for name, lines in samples.items()})
     for speaker in ordered_names:
         lines = samples[speaker]
+        resolved_key, resolved_cfg = get_voice_card_entry(voice_config, speaker, same_person_only=True)
         if request.only_unset:
-            existing = voice_config.get(speaker, {})
+            existing = get_speaking_card(resolved_key, voice_config) if resolved_key is not None else {}
             if voice_category(existing) == "lora" and existing.get("adapter_id"):
                 continue
-        cfg = voice_config.get(speaker, {})
+        cfg = resolved_cfg if isinstance(resolved_cfg, dict) else {}
         persona_bits = [cfg.get("description") or "", cfg.get("character_style") or "", cfg.get("default_style") or ""]
         profile = " ".join(b for b in persona_bits if b)
         traits = _infer_character_traits(speaker, profile, lines)
@@ -3793,7 +4027,7 @@ def _suggest_voices_impl(request: SuggestVoicesRequest):
         except ValueError:
             member_key = None
         if member_key and cast_name:
-            for pool in (lib["casts"][cast_name].get("members", {}), lib.get("shared", {})):
+            for pool in cast_pools:
                 if get_stored_member_key(pool, member_key) in pool:
                     member_key = get_stored_member_key(pool, member_key)
                     break
@@ -3814,8 +4048,7 @@ def _suggest_voices_impl(request: SuggestVoicesRequest):
     # fixed assignments and must contribute to reuse pressure unless the same
     # identity is already represented in the selected cast.
     if request.only_unset:
-        cast_members = (lib.get("casts", {}).get(cast_name, {}).get("members", {})
-                        if cast_name else {})
+        cast_members = cast_pools[0] if cast_name else {}
         for name, cfg in voice_config.items():
             adapter_id = (cfg or {}).get("adapter_id")
             if not adapter_id or voice_category(cfg) != "lora":
@@ -3998,6 +4231,7 @@ def _suggest_voices_impl(request: SuggestVoicesRequest):
 
     # Fill missing rankings/styles deterministically, then allocate in priority
     # order while updating reuse counts after every new distinct character.
+    person_adapters: dict[tuple, str] = {}
     for name, info in characters.items():
         profile_text = " ".join([name, info["profile"]] + info["lines"])
         if not rankings.get(name):
@@ -4012,15 +4246,19 @@ def _suggest_voices_impl(request: SuggestVoicesRequest):
 
         existing_member = None
         if cast_name and info["member_key"]:
-            existing_member = (lib["casts"][cast_name].get("members", {}).get(info["member_key"])
-                               or lib.get("shared", {}).get(info["member_key"]))
+            existing_member = next((pool[info["member_key"]] for pool in cast_pools if pool.get(info["member_key"])), None)
         existing_adapter = ((existing_member or {}).get("config") or {}).get("adapter_id")
         if existing_adapter:
             existing_adapter = identities.get(os.path.normcase(existing_adapter), existing_adapter)
+        person_key = get_person_key(name)
+        if not existing_adapter and person_key and person_key in person_adapters:
+            existing_adapter = person_adapters[person_key]
         (chosen_id, ranked, is_new_identity, gender_fallback,
          existing_trait_mismatch) = get_voice_allocation(
             profile_text, candidates, rankings[name], info, existing_adapter,
             usage, info["priority"])
+        if person_key:
+            person_adapters.setdefault(person_key, chosen_id)
         before = usage.get(chosen_id, {}).get("character_count", 0)
         if is_new_identity:
             usage.setdefault(chosen_id, {"character_count": 0, "total_lines": 0, "characters": []})
@@ -4079,12 +4317,16 @@ def _apply_voice_suggestions(suggestions: Dict[str, dict], cast_name: Optional[s
             lib = _load_voice_library(for_update=bool(cast_name))
             if cast_name and cast_name not in lib["casts"]:
                 raise HTTPException(status_code=404, detail=f"Cast '{cast_name}' not found.")
+            if cast_name:
+                require_readable_cast(lib, cast_name)
             applied = []
             blocked = []
             cleared = []
+            left_out = []
             def update(current_config):
                 voice_config = copy.deepcopy(current_config)
-                usage = get_cast_adapter_usage(lib, cast_name, identities)
+                pools = (get_library_pool(lib)[0], get_library_pool(lib, cast_name)[0]) if cast_name else None
+                usage = get_cast_adapter_usage(lib, cast_name, identities, pools)
                 for character, suggestion in suggestions.items():
                     if character not in counts:
                         continue
@@ -4101,12 +4343,36 @@ def _apply_voice_suggestions(suggestions: Dict[str, dict], cast_name: Optional[s
                     if not candidate:
                         raise HTTPException(status_code=400, detail=f"Unknown or unavailable LoRA adapter: {adapter_id}")
                     style = (suggestion.get("character_style") or "").strip()[:500]
-                    cfg = dict(voice_config.get(character) or {})
+                    _, existing_cfg = get_voice_card_entry(voice_config, character, same_person_only=True)
+                    cfg = copy.deepcopy(existing_cfg) if isinstance(existing_cfg, dict) else {}
                     override = get_masking_voice_overrides(character, cfg)
-                    if override:
-                        if not clear_overrides:
-                            blocked.append(override)
+                    if override and not clear_overrides:
+                        blocked.append(override)
+                        continue
+                    # Stable per character, so a voice is one draw for the
+                    # whole book rather than a fresh draw per line.
+                    seed = str(character_voice_seed(character))
+                    # Save the voice being replaced, as "Use" does (#3745). Those
+                    # that play with its seed keep it (#3746).
+                    storable = True
+                    try:
+                        ensure_voice_config_storable(cfg)  # the saved copy keeps every field
+                        damaged = _has_damaged_candidates(cfg)
+                    except ValueError:
+                        damaged, storable = True, False
+                    if damaged:
+                        file = os.path.basename(VOICE_CONFIG_PATH)
+                        # One damaged card never stops the others, unless the file can't be written with it.
+                        if storable and len(suggestions) > 1:
+                            left_out.append(f'The voice of "{character}" stays, because its saved voices are damaged. '
+                                            f"Restore {file} from a backup, then apply the suggestion again.")
                             continue
+                        raise AppError(409, f'The saved voices of "{character}" are damaged, so no voice was changed. '
+                                            f"Restore {file} from a backup, then apply the suggestion again.",
+                                       key="error.voice.candidates_damaged", values={"character": character, "file": file})
+                    cfg = get_card_with_seeds(character, get_entry_with_current_candidate(
+                        cfg, any_preset=has_voice_to_save(cfg)), seed, "global")
+                    if override:
                         # Confirmed: make the suggestion effective. Saved
                         # versions stay as history; only what selects
                         # another voice is cleared (the one shared verdict
@@ -4133,9 +4399,7 @@ def _apply_voice_suggestions(suggestions: Dict[str, dict], cast_name: Optional[s
                         "adapter_path": (f"builtin_lora/{adapter_id}" if candidate["type"] == "builtin_lora"
                                          else f"lora_models/{adapter_id}"),
                         "character_style": style,
-                        # Stable per character, so a voice is one draw for the
-                        # whole book rather than a fresh draw per line.
-                        "seed": str(character_voice_seed(character)),
+                        "seed": seed,
                         **get_trait_assignment_metadata(suggestion),
                     })
                     cfg["persona_voice_audit"] = {
@@ -4161,7 +4425,8 @@ def _apply_voice_suggestions(suggestions: Dict[str, dict], cast_name: Optional[s
                         }
                         members[key] = _make_library_entry(
                             character, cfg, counts[character], book_id, casting, members.get(key))
-                        usage = get_cast_adapter_usage(lib, cast_name, identities)
+                        pools[0 if members is lib["shared"] else 1][key] = members[key]
+                        usage = get_cast_adapter_usage(lib, cast_name, identities, pools)
                     applied.append(character)
                 # Validate the FINAL proposed library INSIDE the
                 # transform, after lib-only values (e.g. an untyped
@@ -4191,7 +4456,7 @@ def _apply_voice_suggestions(suggestions: Dict[str, dict], cast_name: Optional[s
                 atomic_json_write_pair(updated, path, lib, VOICE_LIBRARY_PATH)
 
             _apply_book_voice_update(update, publish=publish_pair if cast_name else None)
-    return {"applied": applied, "count": len(applied), "cleared_overrides": cleared,
+    return {"applied": applied, "count": len(applied), "cleared_overrides": cleared, "warnings": left_out,
             "cast": cast_name, "book_id": book_id,
             "adapter_usage": get_cast_adapter_usage(lib, cast_name, identities)}
 

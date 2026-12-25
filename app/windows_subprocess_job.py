@@ -104,8 +104,12 @@ def _with_open_job(method):
 
 
 class WindowsSubprocessJob:
-    """Own one command tree without permitting ordinary CreateProcess breakaway."""
-    def __init__(self):
+    """Own one command tree without permitting ordinary CreateProcess breakaway.
+
+    ``memory_limit`` is the most that each process may commit, in bytes. A crash of
+    such a process shows no window.
+    """
+    def __init__(self, memory_limit=None):
         self._close_lock = threading.RLock()
         self.api = get_windows_job_api()
         self.handle = self.api.CreateJobObjectW(None, None)
@@ -113,8 +117,11 @@ class WindowsSubprocessJob:
             raise_windows_job_error('CreateJobObjectW')
         try:
             limits = _ExtendedLimits()
-            # No breakaway, resource caps, or changes to existing termination grace.
+            # No breakaway, or changes to existing termination grace.
             limits.BasicLimitInformation.LimitFlags = 0x2000  # KILL_ON_JOB_CLOSE
+            if memory_limit is not None:
+                limits.BasicLimitInformation.LimitFlags |= 0x100 | 0x400  # PROCESS_MEMORY, DIE_ON_UNHANDLED_EXCEPTION
+                limits.ProcessMemoryLimit = memory_limit
             if not self.api.SetInformationJobObject(
                     self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
                 raise_windows_job_error('SetInformationJobObject')
@@ -177,8 +184,9 @@ class WindowsSubprocessJob:
                     if remaining <= 0:
                         raise OSError('Windows job termination request timed out')
                     try:
-                        subprocess.run(['taskkill', '/PID', str(pid)], check=True,
-                                       capture_output=True, text=True, timeout=remaining)
+                        # taskkill writes in the console code page, not the ANSI one (#3818).
+                        subprocess.run(['taskkill', '/PID', str(pid)], check=True, capture_output=True,
+                                       encoding='oem', errors='replace', timeout=remaining)
                     except subprocess.CalledProcessError as error:
                         raise WindowsGracefulTerminationRefused(pid, error.returncode, error.stderr) from error
                     except subprocess.TimeoutExpired as error:

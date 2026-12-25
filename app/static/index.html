@@ -593,6 +593,11 @@
         .status-cluster #sys-status-error {
             max-width: 16rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
         }
+        /* The badge for an old Python is under the build number and takes no width from the bar: contain keeps
+           its text from widening the block, and it may use half of the gap beside it. A longer text gets a second line. */
+        .navbar-brand-block { display: flex; flex-direction: column; align-items: flex-start; }
+        #unsupported-python-badge { align-self: stretch; contain: inline-size; margin-right: -.5rem; border: 0; padding: 0; background: none; font-size: 1rem; line-height: 1.2; text-align: start; }
+        #unsupported-python-badge .badge { max-width: 100%; line-height: 1.2; text-align: start; white-space: normal; text-wrap: balance; }
         /* Compact the metric badges and warning first, then the theme caption
            and link spacing. The cluster wraps internally; build information
            stays available in this cluster and the existing brand badge. */
@@ -1185,23 +1190,12 @@
             --pc98-fill-ink:         #000000;
         }
 
-        /* ── Textured progress bars (#2042) ────────────────────────────────
-           One component for every progress bar in the app (Rule 15).
-           The track is this theme's ink, dimmed and masked by a per-texture
-           pattern; the fill is solid ink; the fill-edge transition is the
-           `.tp-lead`/`.tp-lead2` siblings that the flex row keeps glued to the
-           fill's right edge. Every colour is a theme token, so switching
-           `html[data-theme]` recolours the bars with no re-render.
-
-           Texture per bar (one texture, one meaning):
-             ticks    - Script Review, script generation, casting review
-             dither   - rendering audio (whole book and the per-line bars)
-             halftone - LoRA training and the Voice Lab pipeline
-             hatch    - dataset builder and dataset preparer
-
-           Sizes: 28px tall with square corners; `.tp-sm` (20px) is the in-row
-           variant. Bars that know a fraction get a `.tp-head` row with the
-           label and the tabular percentage in the theme heading colour. */
+        /* ── Textured progress bars (#2042, upgraded in #4002) ─────────────
+           Core layout tokens and base bar rules live here so every theme
+           exposes `--tp-ink` / `--tp-ink-text` and tab-hidden pause rules work
+           even before external sheets load. The 7 bespoke Hybrid Craft designs
+           and crisp compact `tp-sm` inline shuttle live in
+           `app/static/css/progress-bars.css`. */
         :root, html[data-theme="light"] {
             --tp-ink: var(--accent);
             --tp-ink-text: #ffffff;
@@ -1270,24 +1264,18 @@
             background-color: transparent;
             border-radius: 0;
         }
-        /* The track texture. Painted below the fill; the two use the same ink,
-           so the dimmed track over the solid fill composites to the fill's own
-           colour and needs no card-coloured cover band. */
         .tp::before {
             content: "";
             position: absolute;
             inset: 0;
-            background-color: var(--tp-ink);
-            opacity: var(--tp-dim);
-            -webkit-mask: var(--tp-tex);
-            mask: var(--tp-tex);
+            pointer-events: none;
         }
         .tp-fill {
             position: relative;
             flex: 0 0 auto;
             width: 0;
             height: 100%;
-            padding-left: .5rem;
+            padding-left: 0;
             overflow: hidden;
             white-space: nowrap;
             background-color: var(--tp-ink);
@@ -1295,21 +1283,15 @@
             font-size: .8rem;
             font-weight: 500;
             line-height: 28px;
-            transition: width .45s cubic-bezier(.2, .7, .2, 1);
+            transition: width .25s steps(8);
         }
-        .tp-lead, .tp-lead2 { position: relative; flex: 0 0 auto; height: 100%; }
         .tp-sm { height: 20px; }
-        .tp-sm .tp-fill { font-size: .7rem; line-height: 20px; padding-left: .35rem; }
-        /* Indeterminate: no fill and no edge transition, the track texture slides. */
-        .tp-indeterminate .tp-fill,
-        .tp-indeterminate .tp-lead,
-        .tp-indeterminate .tp-lead2 { display: none; }
-        .tp-indeterminate::before { animation: tp-track-slide 3.2s linear infinite; }
+        .tp-sm .tp-fill { font-size: .7rem; line-height: 20px; padding-left: 0; }
+        .tp-indeterminate::before { animation: tp-track-slide 3.2s steps(16) infinite; }
         @keyframes tp-track-slide {
-            from { -webkit-mask-position: 0 0; mask-position: 0 0; }
-            to { -webkit-mask-position: 64px 0; mask-position: 64px 0; }
+            from { opacity: 0.99; }
+            to { opacity: 1; }
         }
-        /* The visible label of a bar that has no fraction to report. */
         .tp > .tp-label {
             position: absolute;
             inset: 0;
@@ -1320,83 +1302,6 @@
             font-weight: 500;
             color: var(--text-heading);
             pointer-events: none;
-        }
-
-        /* ticks: 2px ticks every 8px, hard edge then one thick lead tick. */
-        .tp-ticks { --tp-tex: repeating-linear-gradient(90deg, #000 0 2px, transparent 2px 8px); }
-        .tp-ticks .tp-lead { width: 4px; margin-left: 3px; background-color: var(--tp-ink); }
-
-        /* dither: irregular scattered 2px pixels, a 1px-column fray at the edge. */
-        .tp-dither { --tp-tex: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='28' shape-rendering='crispEdges'%3E%3Cg fill='%23000'%3E%3Crect x='1' y='1' width='2' height='2'/%3E%3Crect x='9' y='3' width='2' height='2'/%3E%3Crect x='17' y='1' width='2' height='2'/%3E%3Crect x='5' y='7' width='2' height='2'/%3E%3Crect x='13' y='9' width='2' height='2'/%3E%3Crect x='21' y='7' width='2' height='2'/%3E%3Crect x='2' y='13' width='2' height='2'/%3E%3Crect x='10' y='15' width='2' height='2'/%3E%3Crect x='18' y='13' width='2' height='2'/%3E%3Crect x='6' y='19' width='2' height='2'/%3E%3Crect x='14' y='21' width='2' height='2'/%3E%3Crect x='22' y='19' width='2' height='2'/%3E%3Crect x='1' y='25' width='2' height='2'/%3E%3Crect x='9' y='25' width='2' height='2'/%3E%3Crect x='17' y='24' width='2' height='2'/%3E%3C/g%3E%3C/svg%3E") 0 0 / 24px 28px; }
-        .tp-dither .tp-lead {
-            width: 10px;
-            background-color: var(--tp-ink);
-            -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='28' shape-rendering='crispEdges'%3E%3Cg fill='%23000'%3E%3Crect x='0' y='0' width='2' height='28'/%3E%3Crect x='2' y='0' width='2' height='2'/%3E%3Crect x='2' y='4' width='2' height='2'/%3E%3Crect x='2' y='8' width='2' height='2'/%3E%3Crect x='2' y='12' width='2' height='2'/%3E%3Crect x='2' y='16' width='2' height='2'/%3E%3Crect x='2' y='20' width='2' height='2'/%3E%3Crect x='2' y='24' width='2' height='2'/%3E%3Crect x='5' y='2' width='3' height='3'/%3E%3Crect x='5' y='11' width='3' height='3'/%3E%3Crect x='5' y='20' width='3' height='3'/%3E%3C/g%3E%3C/svg%3E") 0 0 / 10px 28px;
-            mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='28' shape-rendering='crispEdges'%3E%3Cg fill='%23000'%3E%3Crect x='0' y='0' width='2' height='28'/%3E%3Crect x='2' y='0' width='2' height='2'/%3E%3Crect x='2' y='4' width='2' height='2'/%3E%3Crect x='2' y='8' width='2' height='2'/%3E%3Crect x='2' y='12' width='2' height='2'/%3E%3Crect x='2' y='16' width='2' height='2'/%3E%3Crect x='2' y='20' width='2' height='2'/%3E%3Crect x='2' y='24' width='2' height='2'/%3E%3Crect x='5' y='2' width='3' height='3'/%3E%3Crect x='5' y='11' width='3' height='3'/%3E%3Crect x='5' y='20' width='3' height='3'/%3E%3C/g%3E%3C/svg%3E") 0 0 / 10px 28px;
-        }
-
-        /* halftone: round dots on the offset 6px lattice. Off the fill edge the
-           texture stops and a 9px fade hands over to a dot ramp: six radii,
-           each held for exactly one lattice period (6px) and stepping down to
-           the track's own dot, so the edge reads as a halftone gradient. The
-           band's two lattice layers are 3px apart on both axes -- never the
-           same column twice, which is what turns the ramp into stripes. The
-           steps stop at 1.85px because on this lattice neighbouring dots are
-           4.24px apart: anything above ~1.9px touches its neighbour, and the
-           merged pair renders as a solid 6-12px slab with pinholes that reads
-           as a bar at full size (2.6/2.2/2.0px all did).
-
-           The ramp overlaps the fade by one lattice period and fades out at
-           its far end, so both hand-overs are continuous: the first big dots
-           sit ON the fade (a ramp that starts after it leaves a pale column),
-           and the last small dots dim into the track's dimmed dots (ending on
-           a full-ink dot against them reads as a darker column). */
-        .tp-halftone {
-            --tp-dim: var(--tp-dim-halftone);
-            --tp-tex: radial-gradient(circle, #000 1.15px, transparent 1.5px) 0 0 / 6px 6px,
-                      radial-gradient(circle, #000 1.15px, transparent 1.5px) 3px 3px / 6px 6px;
-        }
-        .tp-halftone .tp-lead {
-            width: 9px;
-            background-color: transparent;
-            background-image: linear-gradient(90deg, var(--tp-ink), transparent);
-        }
-        .tp-halftone .tp-lead2 {
-            /* One whole 6px period back over the lead's fade, so the ramp keeps
-               its own offset lattice and the reach is unchanged (9 + 45 - 6 = 48).
-               It cannot share the track's phase at every fill position; the
-               fade-out mask below is what blends it into the track. */
-            width: 45px;
-            margin-left: -6px;
-            background-color: transparent;
-            background-image:
-                radial-gradient(circle, var(--tp-ink) 1.85px, transparent 2.1px),
-                radial-gradient(circle, var(--tp-ink) 1.85px, transparent 2.1px),
-                radial-gradient(circle, var(--tp-ink) 1.71px, transparent 1.96px),
-                radial-gradient(circle, var(--tp-ink) 1.71px, transparent 1.96px),
-                radial-gradient(circle, var(--tp-ink) 1.57px, transparent 1.82px),
-                radial-gradient(circle, var(--tp-ink) 1.57px, transparent 1.82px),
-                radial-gradient(circle, var(--tp-ink) 1.43px, transparent 1.68px),
-                radial-gradient(circle, var(--tp-ink) 1.43px, transparent 1.68px),
-                radial-gradient(circle, var(--tp-ink) 1.29px, transparent 1.54px),
-                radial-gradient(circle, var(--tp-ink) 1.29px, transparent 1.54px),
-                radial-gradient(circle, var(--tp-ink) 1.15px, transparent 1.4px),
-                radial-gradient(circle, var(--tp-ink) 1.15px, transparent 1.4px);
-            background-size: 6px 6px;
-            background-repeat: repeat-y;
-            background-position: 0 0, 3px 3px, 6px 0, 9px 3px, 12px 0, 15px 3px,
-                                 18px 0, 21px 3px, 24px 0, 27px 3px, 30px 0, 33px 3px;
-            -webkit-mask: linear-gradient(90deg, #000 0 18px, rgba(0, 0, 0, .75) 28px, rgba(0, 0, 0, 0) 39px);
-            mask: linear-gradient(90deg, #000 0 18px, rgba(0, 0, 0, .75) 28px, rgba(0, 0, 0, 0) 39px);
-        }
-
-        /* hatch: 1.6px lines at about 55 degrees, a short dithered fray. */
-        .tp-hatch { --tp-tex: repeating-linear-gradient(-55deg, #000 0 1.6px, transparent 1.6px 7px); }
-        .tp-hatch .tp-lead {
-            width: 8px;
-            background-color: var(--tp-ink);
-            -webkit-mask: conic-gradient(#000 25%, transparent 0 50%, #000 0 75%, transparent 0) 0 0 / 4px 4px;
-            mask: conic-gradient(#000 25%, transparent 0 50%, #000 0 75%, transparent 0) 0 0 / 4px 4px;
         }
 
         @media (prefers-reduced-motion: reduce) {
@@ -1605,6 +1510,9 @@
     <link rel="stylesheet" href="/static/css/phone-layout.css?v=__APP_BUILD__">
     <link rel="stylesheet" href="/static/css/advanced-intros.css?v=__APP_BUILD__">
     <link rel="stylesheet" href="/static/css/pc98-theme.css?v=__APP_BUILD__">
+    <link rel="stylesheet" href="/static/css/progress-bars.css?v=__APP_BUILD__">
+    <link rel="stylesheet" href="/static/css/pixel-art.css?v=__APP_BUILD__">
+    <link rel="stylesheet" href="/static/css/micro-interactions.css?v=__APP_BUILD__">
 </head>
 <body>
     <a id="skip-main-link" class="visually-hidden-focusable position-fixed top-0 start-0 btn btn-primary" style="z-index:1100;" href="#app-main" data-i18n="shell.skip-content">Skip to main content</a>
@@ -1614,9 +1522,18 @@
         <i class="fas fa-rotate me-1"></i><span data-i18n="safety.shell.new_build_available">A newer version of Alexandria is available. Save your work before reloading; reloading this page may discard unsaved changes.</span> <button type="button" class="btn btn-sm btn-warning ms-2" onclick="reloadPageAfterConfirmation()"><i class="fas fa-rotate-right me-1"></i><span data-i18n="shell.stale-build-banner.reload">Reload page</span></button>
         <button data-i18n-attr="aria-label:shell.stale-build-banner.aria-label" type="button" class="btn-close" onclick="document.getElementById('stale-build-banner').style.display='none'" aria-label="Dismiss"></button>
     </div>
+    <!-- Shown if the backend runs on a Python that is no longer supported. The system poll fills it. -->
+    <div id="unsupported-python-banner" class="alert alert-warning alert-dismissible mb-0 rounded-0 text-center" style="display:none;" role="alert">
+        <i class="fas fa-triangle-exclamation me-1"></i><span id="unsupported-python-text"></span> <a class="fw-bold text-reset" href="https://github.com/on22s/Side-Story#windows-without-pinokio-move-to-python-314" target="_blank" rel="noopener" data-i18n="shell.unsupported-python-banner.steps">Open the steps</a>
+        <button data-i18n-attr="aria-label:shell.unsupported-python-banner.aria-label" type="button" class="btn-close" onclick="document.getElementById('unsupported-python-banner').style.display='none'" aria-label="Dismiss"></button>
+    </div>
     <nav data-i18n-attr="aria-label:shell.main.aria-label" class="navbar navbar-expand-lg navbar-dark bg-dark mb-4" aria-label="Main navigation">
         <div class="container">
-            <a data-i18n-skip class="navbar-brand" href="#"><i class="fas fa-book-open me-2"></i>Alexandria <span data-i18n-attr="title:shell.app-build-badge.app-build-badge.title" id="app-build-badge" class="badge bg-secondary fw-normal ms-1" style="font-size: 0.6em;" title="Running build"></span></a>
+            <div class="navbar-brand-block me-3">
+                <a data-i18n-skip class="navbar-brand me-0" href="#"><i class="fas fa-book-open me-2"></i>Alexandria <span data-i18n-attr="title:shell.app-build-badge.app-build-badge.title" id="app-build-badge" class="badge bg-secondary fw-normal ms-1" style="font-size: 0.6em;" title="Running build"></span></a>
+                <!-- Stays when the user closes the notice above. renderUnsupportedPython fills it. -->
+                <button id="unsupported-python-badge" type="button" onclick="openUnsupportedPythonNotice()" hidden><span class="badge bg-warning text-dark fw-normal"><i class="fas fa-triangle-exclamation me-1" aria-hidden="true"></i><span id="unsupported-python-badge-text"></span></span></button>
+            </div>
             <button data-i18n-attr="aria-label:shell.main.aria-label.toggle-navigation" class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarNav" aria-controls="navbarNav" aria-expanded="false" aria-label="Toggle navigation">
                 <span class="navbar-toggler-icon"></span>
             </button>
@@ -1716,6 +1633,7 @@
                         <button type="button" class="btn btn-primary" id="workspace-continue" onclick="continueBookWorkspace()" disabled data-i18n="home.workspace.continue">Continue</button>
                     </div>
                     <div id="workspace-empty" class="mb-3" hidden>
+                        <span class="pixel-art" data-pixel-art="home" aria-hidden="true"></span>
                         <p data-i18n="home.workspace.no-book">Choose a source to begin, or open Script to review the workflow.</p>
                         <button type="button" class="btn btn-sm btn-outline-primary" data-help-key="scriptIngestUpload" onclick="activateTab('script'); document.getElementById('file-upload').click()" data-i18n="home.workspace.choose-source">Choose a source</button>
                         <button type="button" class="btn btn-sm btn-outline-secondary" data-help-key="openScriptWorkspace" onclick="activateTab('script')" data-i18n="home.workspace.open-script">Open Script</button>
@@ -2732,6 +2650,7 @@
                             </ol>
                         </div>
                         <p class="small" id="script-ingest-metadata"></p>
+                        <span class="pixel-art" data-pixel-art="upload" aria-hidden="true"></span>
                         <p class="small" data-i18n="script.ingest.analysis-help">Build and review the character roster here, then generate the script for scene context. There is no separate scene-analysis job. Source statistics describe the accepted text; chapter headings and reading time are estimates, not an audio plan.</p>
                         <p class="small" id="script-ingest-feedback" role="status" aria-live="polite"></p>
                         <div class="d-flex flex-wrap gap-2 mb-3">
@@ -3200,8 +3119,9 @@
                 </div>
                 <div class="card-body p-0">
                     <div id="script-progress" class="tp-wrap px-2 pt-2" hidden>
+                        <span class="pixel-art" data-pixel-art="script" aria-hidden="true"></span>
                         <div class="tp-head"><span class="tp-label" id="script-progress-label"></span><b class="tp-value" id="script-progress-value"></b></div>
-                        <div id="script-progress-bar" class="tp tp-ticks" role="progressbar" aria-labelledby="script-progress-label" aria-valuemin="0" aria-valuemax="100" aria-busy="true"><div class="tp-fill"></div><span class="tp-lead" aria-hidden="true"></span></div>
+                        <div id="script-progress-bar" class="tp tp-ticks tp-craft-guilloche" role="progressbar" aria-labelledby="script-progress-label" aria-valuemin="0" aria-valuemax="100" aria-busy="true"><div class="tp-fill"><span class="tp-layer tp-l0" aria-hidden="true"></span><span class="tp-layer tp-l1" aria-hidden="true"></span><span class="tp-layer tp-l2" aria-hidden="true"></span><span class="tp-layer tp-l3" aria-hidden="true"></span><span class="tp-frontier" aria-hidden="true"></span></div></div>
                     </div>
                     <div id="script-activity" class="small text-muted px-2 py-1 border-bottom" hidden></div>
                     <div id="script-logs" class="log-window" tabindex="0" role="region" data-i18n-attr="aria-label:script.logs.title" aria-label="Script generation logs"></div>
@@ -3237,6 +3157,7 @@
                     </div>
                 </div>
                 <div class="card-body">
+                    <span class="pixel-art" data-pixel-art="voices" aria-hidden="true"></span>
                     <p data-i18n="voices.intro">Voices are detected from the generated script. Changes are saved automatically.</p>
                     <div id="voice-save-drafts" aria-live="polite"></div>
                     <p class="small" id="voice-essential-help" data-i18n="voices.essential.help">Pick a voice, listen to a sample, then explicitly mark Ready. Persona and voice approvals remain separate; Ready does not approve either.</p>
@@ -3392,6 +3313,7 @@
                 </div>
                 <div class="card-body">
                     <section data-advanced-intro="designer"></section>
+                    <span class="pixel-art" data-pixel-art="designer" aria-hidden="true"></span>
                     <p data-i18n="designer.intro">Design new voices from text descriptions. Generated voices can be saved and used as clone sources in the Voices tab.</p>
 
                     <div class="row g-3 mb-3">
@@ -3481,6 +3403,7 @@
                         <span id="casting-playback-status" class="small" role="status" aria-live="polite"></span>
 
                     </div>
+                    <span class="pixel-art" data-pixel-art="casting" aria-hidden="true"></span>
                     <div id="casting-results"><p class="text-muted mb-0" data-i18n="casting.results.empty">Open this tab to load the casting library.</p></div>
                     <div id="casting-pagination" class="mt-3" data-i18n-attr="aria-label:casting.pagination.aria" aria-label="Results navigation"></div>
                     <div class="text-center mt-3"><button type="button" class="btn btn-sm btn-outline-secondary" id="casting-more" hidden data-i18n="casting.more">Load more</button></div>
@@ -3573,7 +3496,7 @@
                             <button type="button" class="btn-close" data-bs-dismiss="modal" data-i18n-attr="aria-label:casting.review.close" aria-label="Close"></button>
                         </div>
                         <div class="modal-body">
-                            <div id="casting-review-progress" class="tp tp-ticks mb-3" role="progressbar" data-i18n-attr="aria-label:casting.review.progress" aria-label="Review progress" aria-valuemin="0" aria-valuemax="100"><div class="tp-fill" style="width:0%"></div><span class="tp-lead" aria-hidden="true"></span></div>
+                            <div id="casting-review-progress" class="tp tp-ticks tp-craft-playbill mb-3" role="progressbar" data-i18n-attr="aria-label:casting.review.progress" aria-label="Review progress" aria-valuemin="0" aria-valuemax="100"><div class="tp-fill" style="width:0%"><span class="tp-layer tp-l0" aria-hidden="true"></span><span class="tp-layer tp-l1" aria-hidden="true"></span><span class="tp-layer tp-l2" aria-hidden="true"></span><span class="tp-frontier" aria-hidden="true"></span></div></div>
                             <div id="casting-review-body"></div>
                             <label class="form-label fw-bold mt-3" for="casting-review-notes" data-i18n="casting.review.notes">Notes</label>
                             <textarea class="form-control" id="casting-review-notes" rows="3" maxlength="2000" data-i18n-attr="placeholder:casting.review.notes-placeholder" placeholder="Pronunciation, casting instinct, next action"></textarea>
@@ -3621,6 +3544,31 @@
                             </div>
                         </div>
 
+                    </div>
+
+                    <!-- Batch Mode -->
+                    <div id="prep-batch-area" style="display:none;">
+                        <div class="alert alert-info py-2 small mb-3">
+                            <i class="fas fa-info-circle me-1"></i><strong data-i18n="preparer.batch.badge">Batch Mode:</strong>
+                            <span data-i18n="preparer.batch.intro">Select multiple audio files you have the rights to process. Each will be transcribed and packaged into a separate training dataset ZIP. The settings below apply to every book.</span>
+                        </div>
+                        <div class="mb-3">
+                            <label class="form-label" for="prep-batch-files" data-i18n="preparer.batch.audio.label">Select Audio Files (WAV/MP3)</label>
+                            <input type="file" class="form-control" id="prep-batch-files" accept=".wav,.mp3" multiple onchange="onPrepBatchFilesChange()">
+                        </div>
+                        <div id="prep-batch-queue-container" class="mb-4" style="display:none;">
+                            <h6 data-i18n="preparer.batch.queue.title">Processing Queue</h6>
+                            <div class="table-responsive border rounded bg-white">
+                                <table class="table table-sm table-hover mb-0" style="font-size:0.85rem;">
+                                    <thead class="table-light">
+                                        <tr><th data-i18n="preparer.batch.queue.audio">Audio File</th><th data-i18n="preparer.batch.queue.status">Status</th></tr>
+                                    </thead>
+                                    <tbody id="prep-batch-queue-body"></tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </div>
+
                         <div class="accordion mb-3" id="prep-advanced-acc">
                             <div class="accordion-item">
                                 <h2 class="accordion-header">
@@ -3633,7 +3581,7 @@
                                     <div class="accordion-body">
                                         <div class="row g-3 mb-3">
                                             <div class="col-md-6">
-                                                <label class="form-label" for="prep-model" data-i18n="preparer.model.label">Primary GGUF Model (optional, default from Setup)</label>
+                                                <label class="form-label" for="prep-model" data-i18n="preparer.model.label">Primary GGUF Model (required)</label>
                                                 <input type="text" class="form-control" id="prep-model" data-i18n-attr="placeholder:preparer.model.placeholder" placeholder="Path to primary GGUF model for annotation">
                                             </div>
                                             <div class="col-md-6">
@@ -3641,7 +3589,7 @@
                                                 <input type="text" class="form-control" id="prep-fallback-model" data-i18n-attr="placeholder:preparer.fallback-model.placeholder" placeholder="Path to fallback GGUF model">
                                             </div>
                                         </div>
-                                        <div class="row g-3 mb-3">
+                                        <div class="row g-3 mb-3 prep-single-only">
                                             <div class="col-md-6">
                                                 <label class="form-label" for="prep-source-file" data-i18n="preparer.source.label">Source Text (EPUB/TXT, optional)</label>
                                                 <input type="file" class="form-control" id="prep-source-file" accept=".epub,.txt">
@@ -3659,7 +3607,7 @@
                                                 </div>
                                             </div>
                                         </div>
-                                        <div class="row g-3 mb-3">
+                                        <div class="row g-3 mb-3 prep-single-only">
                                             <div class="col-md-3">
                                                 <label class="form-label" for="prep-source-start" data-i18n="preparer.source-start.label">Source Start Word</label>
                                                 <input type="number" class="form-control" id="prep-source-start" min="0">
@@ -3690,8 +3638,12 @@
                                             </div>
                                             <div class="col-md-4 d-flex align-items-end">
                                                 <div class="form-check">
-                                                    <input class="form-check-input" type="checkbox" id="prep-resume">
+                                                    <input class="form-check-input" type="checkbox" id="prep-resume" onchange="if (this.checked) { document.getElementById('prep-force').checked = false; }">
                                                     <label class="form-check-label" for="prep-resume" data-i18n="preparer.resume.label">Resume from dataset_temp/</label>
+                                                </div>
+                                                <div class="form-check ms-3">
+                                                    <input class="form-check-input" type="checkbox" id="prep-force" onchange="if (this.checked) { document.getElementById('prep-resume').checked = false; }">
+                                                    <label class="form-check-label" for="prep-force" data-i18n="preparer.force.label">Start over</label>
                                                 </div>
                                             </div>
                                         </div>
@@ -3733,34 +3685,10 @@
                                 </div>
                             </div>
                         </div>
-                    </div>
-
-                    <!-- Batch Mode -->
-                    <div id="prep-batch-area" style="display:none;">
-                        <div class="alert alert-info py-2 small mb-3">
-                            <i class="fas fa-info-circle me-1"></i><strong data-i18n="preparer.batch.badge">Batch Mode:</strong>
-                            <span data-i18n="preparer.batch.intro">Select multiple audio files you have the rights to process. Each will be transcribed and packaged into a separate training dataset ZIP.</span>
-                        </div>
-                        <div class="mb-3">
-                            <label class="form-label" for="prep-batch-files" data-i18n="preparer.batch.audio.label">Select Audio Files (WAV/MP3)</label>
-                            <input type="file" class="form-control" id="prep-batch-files" accept=".wav,.mp3" multiple onchange="onPrepBatchFilesChange()">
-                        </div>
-                        <div id="prep-batch-queue-container" class="mb-4" style="display:none;">
-                            <h6 data-i18n="preparer.batch.queue.title">Processing Queue</h6>
-                            <div class="table-responsive border rounded bg-white">
-                                <table class="table table-sm table-hover mb-0" style="font-size:0.85rem;">
-                                    <thead class="table-light">
-                                        <tr><th data-i18n="preparer.batch.queue.audio">Audio File</th><th data-i18n="preparer.batch.queue.status">Status</th></tr>
-                                    </thead>
-                                    <tbody id="prep-batch-queue-body"></tbody>
-                                </table>
-                            </div>
-                        </div>
-                    </div>
 
                     <h5 class="mb-3" data-i18n="preparer.config.title">Configuration</h5>
                     <div class="row g-3 mb-4">
-                        <div class="col-md-3">
+                        <div class="col-md-3 prep-single-only">
                             <label class="form-label" for="prep-output" data-i18n="preparer.output.label">Output Filename</label>
                             <input type="text" class="form-control" id="prep-output" value="my_dataset.zip">
                         </div>
@@ -3793,6 +3721,7 @@
                                 <option value="auto" data-i18n="preparer.diarization.auto">Auto-detect multiple speakers</option>
                                 <option value="full" data-i18n="preparer.diarization.full">Always diarize</option>
                             </select>
+                            <div class="form-text" id="prep-diarization-missing" hidden data-i18n="error.preparer.missing_speaker_packages">Speaker detection is not available: the Preparer does not have all the packages for it (pyannote.audio and intervaltree). On Linux with an AMD card, click Update in Pinokio to add them. On other computers, the installer cannot add them yet. Leave Speaker Diarization off.</div>
                         </div>
                         <div class="col-md-6">
                             <label class="form-label" for="prep-hf-token" data-i18n="preparer.hf.label">Hugging Face Token</label>
@@ -3815,8 +3744,9 @@
                     <div id="preparer-progress-section" class="mt-4" style="display:none;">
                         <hr>
                         <div class="tp-wrap mb-3">
+                            <span class="pixel-art" data-pixel-art="preparer" aria-hidden="true"></span>
                             <div class="tp-head"><span class="tp-label" id="preparer-progress-label" data-i18n="core.task-label.preparer">Dataset preparer</span><b class="tp-value" id="preparer-progress-value"></b></div>
-                            <div id="preparer-progress-bar" class="tp tp-hatch" role="progressbar" aria-labelledby="preparer-progress-label" aria-valuemin="0" aria-valuemax="100" aria-busy="true"><div class="tp-fill"></div><span class="tp-lead" aria-hidden="true"></span></div>
+                            <div id="preparer-progress-bar" class="tp tp-hatch tp-craft-atlas" role="progressbar" aria-labelledby="preparer-progress-label" aria-valuemin="0" aria-valuemax="100" aria-busy="true"><div class="tp-fill"><span class="tp-layer tp-l0" aria-hidden="true"></span><span class="tp-layer tp-l1" aria-hidden="true"></span><span class="tp-layer tp-l2" aria-hidden="true"></span><span class="tp-layer tp-l3" aria-hidden="true"></span><span class="tp-frontier" aria-hidden="true"></span></div></div>
                         </div>
                         <h5 class="mb-2" data-i18n="preparer.logs.title">Execution Logs</h5>
                         <div id="preparer-logs" class="log-window" style="height:300px;overflow-y:auto;background:var(--log-bg);color:var(--log-color);padding:10px;font-family:monospace;font-size:0.8rem;border-radius:4px;" tabindex="0" role="region" data-i18n-attr="aria-label:preparer.logs.title" aria-label="Execution Logs"></div>
@@ -3916,13 +3846,32 @@
                         <div class="col-md-5">
                             <div class="fw-bold small mb-1" data-i18n="voicelab.stages.title">Stages to run</div>
                             <div class="form-check"><input class="form-check-input vl-stage" type="checkbox" id="vl-stage-quality" value="quality" checked><label class="form-check-label small" for="vl-stage-quality"><strong data-i18n="voicelab.stage.quality">Quality</strong> <span data-i18n="voicelab.stage.quality.help">— warning-only clip health and duplicate audit</span></label></div>
-                            <div class="form-check"><input class="form-check-input vl-stage" type="checkbox" id="vl-stage-dedup" value="dedup" checked><label class="form-check-label small" for="vl-stage-dedup"><strong data-i18n="voicelab.stage.dedup">Dedup</strong> <span data-i18n="voicelab.stage.dedup.help">— cluster voices, merge confirmed matches, and remove exact duplicate clips</span></label></div>
+                            <div class="form-check"><input class="form-check-input vl-stage" type="checkbox" id="vl-stage-dedup" value="dedup" checked onchange="voicelabInspect()"><label class="form-check-label small" for="vl-stage-dedup"><strong data-i18n="voicelab.stage.dedup">Dedup</strong> <span data-i18n="voicelab.stage.dedup.help">— cluster voices, merge confirmed matches, and remove exact duplicate clips</span></label></div>
                             <div class="form-check"><input class="form-check-input vl-stage" type="checkbox" id="vl-stage-train" value="train" checked><label class="form-check-label small" for="vl-stage-train"><strong data-i18n="voicelab.stage.train">Train</strong> <span data-i18n="voicelab.stage.train.help">— train a LoRA per deduped voice</span></label></div>
                             <div class="form-check"><input class="form-check-input vl-stage" type="checkbox" id="vl-stage-evaluate" value="evaluate" checked><label class="form-check-label small" for="vl-stage-evaluate"><strong data-i18n="voicelab.stage.evaluate">Evaluate</strong> <span data-i18n="voicelab.stage.evaluate.help">— fixed probes, speaker similarity, silence, and clipping warnings</span></label></div>
                             <div class="form-check"><input class="form-check-input vl-stage" type="checkbox" id="vl-stage-profile" value="profile" checked><label class="form-check-label small" for="vl-stage-profile"><strong data-i18n="voicelab.stage.profile">Profile</strong> <span data-i18n="voicelab.stage.profile.help">— acoustic + LLM voice descriptions</span></label></div>
                             <div class="form-check"><input class="form-check-input vl-stage" type="checkbox" id="vl-stage-name" value="name" checked><label class="form-check-label small" for="vl-stage-name"><strong data-i18n="voicelab.stage.name">Name</strong> <span data-i18n="voicelab.stage.name.help">— descriptive slug + rename adapters</span></label></div>
                         </div>
                         <div class="col-md-7">
+                            <div class="mb-2">
+                                <label class="form-label small mb-0" for="vl-language" data-i18n="voicelab.language.label">Language for unrecognized datasets</label>
+                                <select class="form-select form-select-sm" id="vl-language" onchange="onVoicelabLanguage()">
+                                    <option value="" selected data-i18n="voicelab.language.ask">Ask me for each one (recommended)</option>
+                                    <option value="english" data-i18n="language.english">English</option>
+                                    <option value="chinese" data-i18n="language.chinese">Chinese</option>
+                                    <option value="french" data-i18n="language.french">French</option>
+                                    <option value="german" data-i18n="language.german">German</option>
+                                    <option value="italian" data-i18n="language.italian">Italian</option>
+                                    <option value="japanese" data-i18n="language.japanese">Japanese</option>
+                                    <option value="korean" data-i18n="language.korean">Korean</option>
+                                    <option value="portuguese" data-i18n="language.portuguese">Portuguese</option>
+                                    <option value="russian" data-i18n="language.russian">Russian</option>
+                                    <option value="spanish" data-i18n="language.spanish">Spanish</option>
+                                    <option value="auto" data-i18n="language.auto">Auto (no language token)</option>
+                                </select>
+                                <div id="vl-language-hint" class="form-text small" role="status" aria-live="polite"></div>
+                                <details id="vl-language-datasets" class="workflow-disclosure mt-1" hidden><summary data-i18n="voicelab.language.list">Language of each dataset</summary><ul id="vl-language-list" class="list-unstyled small text-break mt-2 mb-0"></ul></details>
+                            </div>
                             <details id="voicelab-tuning" class="workflow-disclosure mb-2"><summary data-i18n="voicelab.tuning.title">Training &amp; evaluation tuning</summary><p class="small mt-2" data-i18n="voicelab.tuning.intro">These values apply to the selected stages even when collapsed.</p>
                             <div class="row g-2">
                                 <div class="col-6 col-lg-3">
@@ -3966,8 +3915,9 @@
 
                     <!-- Stage progress -->
                     <div id="vl-progress" class="tp-wrap mb-2" style="display:none;">
+                        <span class="pixel-art" data-pixel-art="voicelab" aria-hidden="true"></span>
                         <div class="tp-head"><span class="tp-label" id="vl-progress-label" data-i18n="core.task-label.voicelab">Voice Lab pipeline</span><b class="tp-value" id="vl-progress-value"></b></div>
-                        <div id="vl-progress-bar" class="tp tp-halftone" role="progressbar" aria-labelledby="vl-progress-label" aria-valuemin="0" aria-valuemax="100" aria-busy="true"><div class="tp-fill"></div><span class="tp-lead" aria-hidden="true"></span><span class="tp-lead2" aria-hidden="true"></span></div>
+                        <div id="vl-progress-bar" class="tp tp-halftone tp-craft-risograph" role="progressbar" aria-labelledby="vl-progress-label" aria-valuemin="0" aria-valuemax="100" aria-busy="true"><div class="tp-fill"><span class="tp-layer tp-l0" aria-hidden="true"></span><span class="tp-layer tp-l1" aria-hidden="true"></span><span class="tp-layer tp-l2" aria-hidden="true"></span><span class="tp-layer tp-l3" aria-hidden="true"></span><span class="tp-frontier" aria-hidden="true"></span></div></div>
                     </div>
                     <div id="vl-stage-progress" class="d-flex gap-2 flex-wrap mb-2" style="display:none;"></div>
                 </div>
@@ -4048,7 +3998,8 @@
                         <div class="col-md-2">
                             <label class="form-label" for="lora-language" data-i18n="training.language.label">Language</label>
                             <select class="form-select" id="lora-language">
-                                <option value="english" selected data-i18n="language.english">English</option>
+                                <option value="" selected data-i18n="training.language.from-dataset">From the dataset</option>
+                                <option value="english" data-i18n="language.english">English</option>
                                 <option value="chinese" data-i18n="language.chinese">Chinese</option>
                                 <option value="german" data-i18n="language.german">German</option>
                                 <option value="italian" data-i18n="language.italian">Italian</option>
@@ -4058,7 +4009,9 @@
                                 <option value="korean" data-i18n="language.korean">Korean</option>
                                 <option value="french" data-i18n="language.french">French</option>
                                 <option value="russian" data-i18n="language.russian">Russian</option>
+                                <option value="auto" data-i18n="language.auto">Auto (no language token)</option>
                             </select>
+                            <div id="lora-language-hint" class="form-text small" role="status" aria-live="polite"></div>
                         </div>
                     </div>
                     <details id="training-tuning" class="workflow-disclosure mb-3">
@@ -4137,10 +4090,11 @@
                                 </div>
                                 <div class="tp-wrap mt-1">
                                     <div class="tp-head"><span class="tp-label"></span><b class="tp-value" id="lora-progress-value"></b></div>
-                                    <div id="lora-progress-bar" class="tp tp-halftone" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="Training not started" data-i18n-attr="aria-valuetext:training.progress.not-started, aria-label:core.task-label.lora-training" aria-label="LoRA training" aria-busy="true" role="progressbar">
-                                        <div class="tp-fill"></div><span class="tp-lead" aria-hidden="true"></span><span class="tp-lead2" aria-hidden="true"></span>
+                                    <div id="lora-progress-bar" class="tp tp-halftone tp-craft-phosphor" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="Training not started" data-i18n-attr="aria-valuetext:training.progress.not-started, aria-label:core.task-label.lora-training" aria-label="LoRA training" aria-busy="true" role="progressbar">
+                                        <div class="tp-fill"><span class="tp-layer tp-l0" aria-hidden="true"></span><span class="tp-layer tp-l1" aria-hidden="true"></span><span class="tp-layer tp-l2" aria-hidden="true"></span><span class="tp-frontier" aria-hidden="true"></span></div>
                                     </div>
                                 </div>
+                                <span class="pixel-art" data-pixel-art="training" aria-hidden="true"></span>
                             </div>
                             <div class="col-md-8">
                                 <div id="lora-train-logs" class="log-window" style="height: 200px;" tabindex="0" role="region" data-i18n-attr="aria-label:training.logs.title" aria-label="Training Logs"></div>
@@ -4240,9 +4194,10 @@
 
                     <!-- Progress bar -->
                     <div class="tp-wrap mb-3" id="dsb-progress-wrap" style="display: none;">
+                        <span class="pixel-art" data-pixel-art="dataset" aria-hidden="true"></span>
                         <div class="tp-head"><span class="tp-label"></span><b class="tp-value"></b></div>
-                        <div id="dsb-progress-bar" class="tp tp-hatch" role="progressbar" data-i18n-attr="aria-label:core.task-label.dataset-builder" aria-label="Dataset builder batch" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-                            <div class="tp-fill"></div><span class="tp-lead" aria-hidden="true"></span>
+                        <div id="dsb-progress-bar" class="tp tp-hatch tp-craft-blueprint" role="progressbar" data-i18n-attr="aria-label:core.task-label.dataset-builder" aria-label="Dataset builder batch" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                            <div class="tp-fill"><span class="tp-layer tp-l0" aria-hidden="true"></span><span class="tp-layer tp-l1" aria-hidden="true"></span><span class="tp-layer tp-l2" aria-hidden="true"></span><span class="tp-frontier" aria-hidden="true"></span></div>
                         </div>
                     </div>
 
@@ -4318,9 +4273,12 @@
                      <div id="chunk-load-status" class="small mb-2" role="status" aria-live="polite"></div>
                      <!-- Full Progress Bar -->
                      <div class="tp-wrap mb-3">
+                         <span class="pixel-art" data-pixel-art="editor" aria-hidden="true"></span>
                          <div class="tp-head"><span class="tp-label" id="full-progress-label" data-i18n="editor.render.progress-loading">Loading rendering progress…</span><b class="tp-value" id="full-progress-value"></b></div>
-                         <div id="full-progress-bar" class="tp tp-dither" role="progressbar" data-i18n-attr="aria-label:editor.render.progress" aria-label="Audio rendering progress" aria-valuemin="0" aria-valuemax="100" aria-busy="true">
-                             <div class="tp-fill"></div><span class="tp-lead" aria-hidden="true"></span>
+                         <div id="full-progress-bar" class="tp tp-dither tp-craft-vfd" role="progressbar" data-i18n-attr="aria-label:editor.render.progress" aria-label="Audio rendering progress" aria-valuemin="0" aria-valuemax="100" aria-busy="true">
+                             <div class="tp-vfd-well"><div class="tp-fill"><span class="tp-layer tp-l0" aria-hidden="true"></span><span class="tp-layer tp-l1" aria-hidden="true"></span><span class="tp-layer tp-l2" aria-hidden="true"></span><span class="tp-layer tp-l3" aria-hidden="true"></span><span class="tp-peak" aria-hidden="true"></span><span class="tp-frontier" aria-hidden="true"></span></div></div>
+                             <div class="tp-vfd-bay" aria-hidden="true"><span class="tp-vfd-led"></span><span class="tp-vfd-code"></span></div>
+                             <div class="tp-vfd-ruler" aria-hidden="true"><span>0</span><span>25</span><span>50</span><span>75</span><span>100</span></div>
                          </div>
                      </div>
                      <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
@@ -4588,6 +4546,7 @@
                     <h4><span class="step-indicator step-active">5</span><span data-i18n="audio.header.title">Final Result</span></h4>
                 </div>
                 <div class="card-body">
+                    <span class="pixel-art" data-pixel-art="result" aria-hidden="true"></span>
                     <p id="audio-empty-state" class="text-muted text-center" role="status" data-i18n="audio.empty">No final audiobook is loaded here yet. In Editor, choose Merge All to build the MP3.</p>
                     <div id="audio-player-container" class="text-center" style="display:none;">
                         <h5 data-i18n="audio.player.title">Your Audiobook</h5>
@@ -4956,6 +4915,7 @@
             </div>
         </div>
 
+        <span class="pixel-art" data-pixel-art="mascot" aria-hidden="true"></span>
     </main>
 
     <!-- Toast container -->
@@ -5092,8 +5052,8 @@
     </div>
 
     <script src="/static/vendor/bootstrap-5.3.0/bootstrap.bundle.min.js" integrity="sha384-ONWp+8Lk6Ptrwq4R/Ntd1LG+8lzGbwWO2UUjJ/yiGNLXZqzu/v1pP7ZQj47+ae8S" crossorigin="anonymous"></script>
-    <script src="/static/vendor/marked-12.0.2/marked.umd.min.js" integrity="sha384-dtN1dfjaRWzuK+5SU9280jRAmCKbalJTmz/Zu9zpdLNKf4I06Zkfd6mni3BT4vYC" crossorigin="anonymous"></script>
-    <script src="/static/vendor/dompurify-3.4.16/purify.min.js" integrity="sha384-a/Pq38xPj+MNDC/q6/2UZz/s1EDeRyzrih4ysqlpUMh7hELW35bKynyicZxfyRcJ" crossorigin="anonymous"></script>
+    <script src="/static/vendor/marked-18.4.4/marked.umd.js" integrity="sha384-jNEnTuqSGgoM4cVRjeXME34uTqvv20hwdAqBzDjqmbTZwzOIJeKLFnuBpgC8yIYU" crossorigin="anonymous"></script>
+    <script src="/static/vendor/dompurify-3.5.2/purify.min.js" integrity="sha384-Zde7GXYEqivtf6MDEdlJYlSvFw8HvMuFNe97MxA/ZaALvsMNSB/+vUheqcIZyTlL" crossorigin="anonymous"></script>
     <button data-i18n="shell.task-guide-return.button" data-i18n-attr="title:shell.task-guide-return.task-guide-return.title" id="task-guide-return" type="button" class="btn btn-secondary shadow" onclick="returnToTaskGuide()" title="Return to the same guide step without changing your selected book" hidden>Return to guide</button>
     <script src="/static/js/app-i18n.js?v=__APP_BUILD__"></script>
     <script src="/static/js/app-advanced-intros.js?v=__APP_BUILD__"></script>
@@ -5141,5 +5101,6 @@
     <script src="/static/js/app-help.js?v=__APP_BUILD__"></script>
     <script src="/static/js/app-settings.js?v=__APP_BUILD__"></script>
     <script src="/static/js/app-tts-diagnostics.js?v=__APP_BUILD__"></script>
+    <script src="/static/js/app-micro-interactions.js?v=__APP_BUILD__"></script>
 </body>
 </html>

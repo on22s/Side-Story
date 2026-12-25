@@ -9,7 +9,8 @@ import subprocess
 import sys
 import datetime
 import time
-from typing import List, Literal, Optional
+import zipfile
+from typing import Dict, List, Literal, Optional
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from pydantic import BaseModel, Field
@@ -31,6 +32,7 @@ from core import (
     VOICELAB_DEFAULTS,
     _batch_cancel_helper,
     _compute_eta,
+    _get_safe_voicelab_path_label,
     _init_batch_state,
     _init_task_log,
     _load_manifest,
@@ -49,7 +51,14 @@ from device_utils import get_cuda_device_index, normalize_device
 from review_startup import get_exception_evidence, get_path_free_text, get_safe_error
 from training_preflight import get_training_vram_error, get_training_disk_error
 from utils import atomic_json_write, file_lock, safe_load_json
-from voicelab_settings import get_profiler_paths, get_voice_lab_script_path
+from voicelab_language import (
+    QWEN_TRAINING_LANGUAGES,
+    get_merged_source_labels,
+    resolve_dataset_language,
+    validate_dataset_language_choices,
+    validate_training_language_override,
+)
+from voicelab_settings import get_deduped_zip_name, get_profiler_paths, get_voice_lab_script_path
 from run_history import list_runs, update_run
 from runtime_info import get_runtime_info
 from routers.lora import list_adapters_needing_recovery
@@ -104,14 +113,28 @@ def _run_profiler_preflight(command: list[str], env: dict) -> dict:
     except subprocess.TimeoutExpired:
         raise HTTPException(status_code=400, detail="Voice profiler preflight timed out after 30 seconds.")
     except OSError as e:
-        raise HTTPException(status_code=400, detail=f"Voice profiler preflight could not start: {e}")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Voice profiler preflight could not start: {get_safe_error(e)}",
+        ) from e
     lines = [line for line in result.stdout.splitlines() if line.strip()]
-    try:
-        report = json.loads(lines[-1]) if lines else {}
-    except json.JSONDecodeError:
-        report = {}
+    report = {}
+    for line in reversed(lines):
+        try:
+            candidate = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(candidate, dict) and "status" in candidate:
+            report = candidate
+            break
     if result.returncode or report.get("status") != "passed":
-        detail = "; ".join(report.get("errors", [])) or result.stderr.strip() or "unknown preflight failure"
+        exit_hint = (
+            f"process crashed with signal {-result.returncode}" if result.returncode < 0
+            else f"process exited with code {result.returncode}" if result.returncode > 0
+            else "unknown preflight failure"
+        )
+        raw_detail = "; ".join(str(item) for item in (report.get("errors") or [])) or result.stderr.strip() or exit_hint
+        detail = get_path_free_text(raw_detail)
         raise HTTPException(status_code=400, detail=f"Voice profiler is not ready: {detail}")
     return report
 
@@ -141,6 +164,8 @@ class VoiceLabRequest(BaseModel):
     zips_dir: Optional[str] = None                 # narrator-subfolder root; default from config
     stages: List[str] = Field(default=list(VOICELAB_STAGES), max_length=6)
     device: Optional[Literal["auto", "cpu", "cuda", "mps", "rocm", "hip"]] = None
+    language: Optional[str] = None                 # used only for datasets whose own language is unknown
+    dataset_languages: Dict[str, str] = Field(default_factory=dict)  # dataset name on the page -> language
     target_loss: float = Field(4.15, gt=0, le=100)
     max_epochs: int = Field(6, ge=1, le=100)
     lora_r: int = Field(64, ge=1, le=1024)
@@ -155,8 +180,40 @@ class VoiceLabRequest(BaseModel):
     def normalize_requested_device(cls, value):
         return normalize_device(value) if value is not None else None
 
+    @field_validator("language", mode="before")
+    @classmethod
+    def normalize_requested_language(cls, value):
+        return validate_training_language_override(value)
 
-def _probe_voicelab_interpreter(rocm_python: str, device: str = "auto") -> dict:
+    @field_validator("dataset_languages")
+    @classmethod
+    def normalize_dataset_languages(cls, value):
+        return validate_dataset_language_choices(value)
+
+
+def _probe_llama_cpp(rocm_python: str) -> tuple[bool, str | None]:
+    """Load llama_cpp in a child of its own so crashes/hangs never hide Torch."""
+    try:
+        result = subprocess.run(
+            [rocm_python, "-c", "import llama_cpp"],
+            capture_output=True, text=True, timeout=20, check=False,
+            env=_rocm_env(rocm_python),
+        )
+    except subprocess.TimeoutExpired:
+        return False, "import timed out after 20s"
+    except OSError as error:
+        return False, f"check could not start: {get_safe_error(error)}"
+    if result.returncode == 0:
+        return True, None
+    if result.returncode < 0:
+        return False, f"crashed with signal {-result.returncode}"
+    stderr_lines = [line.strip() for line in (result.stderr or "").splitlines() if line.strip()]
+    detail = get_path_free_text(stderr_lines[-1]) if stderr_lines else f"exited with code {result.returncode}"
+    return False, detail
+
+
+def _probe_voicelab_interpreter(rocm_python: str, device: str = "auto", *,
+                                check_llama_cpp: bool = True) -> dict:
     """Read Torch/device/dependency state from the interpreter that will run ML stages.
 
     An explicit cuda:N is passed to the subprocess as a validated integer argv
@@ -192,7 +249,13 @@ def _probe_voicelab_interpreter(rocm_python: str, device: str = "auto") -> dict:
             record_failure('voicelab_probe_unavailable', task='voicelab', resource=rocm_python,
                            exit_code=result.returncode, level=logging.WARNING)
             return {}
-        return json.loads(lines[-1])
+        report = json.loads(lines[-1])
+        if check_llama_cpp and report.get("deps", {}).get("llama_cpp"):
+            llama_ok, llama_err = _probe_llama_cpp(rocm_python)
+            report["deps"]["llama_cpp"] = llama_ok
+            if llama_err:
+                report["llama_cpp_error"] = llama_err
+        return report
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as error:
         record_failure('voicelab_probe_failed', error, task='voicelab', resource=rocm_python,
                        level=logging.WARNING)
@@ -236,6 +299,74 @@ def get_voicelab_zip_files(folder: str) -> list[str]:
     """List regular dataset archives for inspection and stage admission."""
     return [name for name in os.listdir(folder)
             if name.lower().endswith(".zip") and os.path.isfile(os.path.join(folder, name))]
+
+
+def _get_voicelab_language_targets(zips_dir: str, prefer_deduped: bool) -> list[tuple[str, str, str]]:
+    """List (name on the page, ZIP to read, deduplicated ZIP the voice is trained from)."""
+    deduped = os.path.join(zips_dir, "_deduped")
+    deduped_zips = sorted(get_voicelab_zip_files(deduped)) if os.path.isdir(deduped) else []
+    outputs = [(name, os.path.join(deduped, name), os.path.join(deduped, name)) for name in deduped_zips]
+    if prefer_deduped and outputs:
+        return outputs
+    merged = {}
+    for _name, path, _output in outputs:
+        try:
+            merged.update(dict.fromkeys(get_merged_source_labels(path), path))
+        except (OSError, zipfile.BadZipFile, ValueError):
+            continue  # reported by the archive preflight
+    targets = []
+    for folder_name in sorted(os.listdir(zips_dir)):
+        folder = os.path.join(zips_dir, folder_name)
+        if folder_name.startswith("_") or not os.path.isdir(folder):
+            continue
+        for name in sorted(get_voicelab_zip_files(folder)):
+            label = f"{folder_name}/{name}"
+            output = os.path.join(deduped, get_deduped_zip_name(folder_name, name))
+            targets.append((label, os.path.join(folder, name), merged.get(label, output)))
+    return targets or outputs
+
+
+def _inspect_voicelab_languages(zips_dir: str, *, prefer_deduped: bool = True, fallback: Optional[str] = None,
+                                choices: Optional[Dict[str, str]] = None) -> dict:
+    """Say for every dataset of one Voice Lab root in which language its voice is, or will be, trained."""
+    # The train stage decides with the same functions.
+    from tools.voice_lab.batch_train_lora import get_trained_voice_language, sanitize
+    manifest = _load_manifest(LORA_MODELS_MANIFEST)
+    has_voices = os.path.isdir(LORA_MODELS_DIR)
+    datasets, uncertain, retrained = [], [], []
+    summary: dict[str, int] = {}
+    choices = choices or {}
+    targets = _get_voicelab_language_targets(zips_dir, prefer_deduped) if zips_dir and os.path.isdir(zips_dir) else []
+    for label, path, output in targets:
+        trained = None
+        try:
+            wanted = resolve_dataset_language(path, name=label, fallback=fallback, choices=choices)
+        except (OSError, zipfile.BadZipFile, ValueError):
+            # Non-ZIP or unreadable archives are reported by archive preflight.
+            continue
+        if has_voices:
+            try:
+                trained = get_trained_voice_language(LORA_MODELS_DIR, sanitize(output), output, manifest)
+            except (OSError, ValueError) as error:
+                logger.warning("Could not check for a finished voice: %s", get_safe_error(error))
+        item = {"dataset": label, **(trained or wanted).to_dict()}
+        datasets.append(item)
+        if trained and label in choices and choices[label] != trained.training_language:
+            retrained.append(item)
+        if item["training_language"]:
+            key = item["dataset_language"] or item["training_language"]
+            summary[key] = summary.get(key, 0) + 1
+        else:
+            uncertain.append(item)
+    return {
+        "fallback": fallback,
+        "supported": list(QWEN_TRAINING_LANGUAGES),
+        "datasets": datasets,
+        "summary": summary,
+        "uncertain": uncertain,
+        "retrained": retrained,
+        "unknown_choices": sorted(set(choices) - {item["dataset"] for item in datasets}),
+    }
 
 
 def get_voicelab_file_identity(path: str):
@@ -300,7 +431,8 @@ def _build_voicelab_preflight(request: VoiceLabRequest, cfg: dict) -> dict:
     rocm = cfg.get("rocm_python") or ""
     interpreter_ok = bool(rocm and os.path.isfile(rocm) and os.access(rocm, os.X_OK))
     requested_device = request.device or "auto"
-    probe = (_probe_voicelab_interpreter(rocm, requested_device)
+    probe = (_probe_voicelab_interpreter(rocm, requested_device,
+                                         check_llama_cpp="profile" in stages)
              if needs_rocm and interpreter_ok else {})
     if needs_rocm and not interpreter_ok:
         finding(blockers, "interpreter_missing", "Configure an executable ROCm Python interpreter.")
@@ -316,7 +448,12 @@ def _build_voicelab_preflight(request: VoiceLabRequest, cfg: dict) -> dict:
         required_deps.add("llama_cpp")
     missing_deps = sorted(name for name in required_deps if not deps.get(name))
     if missing_deps:
-        finding(blockers, "dependencies_missing", "Missing stage dependencies: " + ", ".join(missing_deps) + ".")
+        llama_err = probe.get("llama_cpp_error")
+        labels = [
+            f"llama_cpp ({llama_err})" if name == "llama_cpp" and llama_err else name
+            for name in missing_deps
+        ]
+        finding(blockers, "dependencies_missing", "Missing stage dependencies: " + ", ".join(labels) + ".")
 
     profiler_model = (request.profiler_model or cfg.get("profiler_model") or "").strip()
     if "profile" in stages and profiler_model and not os.path.isfile(profiler_model):
@@ -363,6 +500,34 @@ def _build_voicelab_preflight(request: VoiceLabRequest, cfg: dict) -> dict:
     if request.candidate_checkpoints and request.max_epochs == 1:
         finding(warnings, "candidate_duplicate", "A one-epoch candidate will match production and be discarded.")
 
+    language_info = (
+        _inspect_voicelab_languages(
+            zips_dir,
+            prefer_deduped="dedup" not in stages,
+            fallback=request.language,
+            choices=request.dataset_languages,
+        )
+        if ("train" in stages and os.path.isdir(zips_dir))
+        else {"fallback": request.language, "supported": list(QWEN_TRAINING_LANGUAGES),
+              "datasets": [], "summary": {}, "uncertain": [], "retrained": [], "unknown_choices": []}
+    )
+    if language_info["unknown_choices"]:
+        finding(blockers, "language_choice_unknown",
+                "A language was chosen for a dataset that is not in this folder: "
+                f"{', '.join(language_info['unknown_choices'][:3])}. Inspect the folder again.")
+    for item in language_info["retrained"][:3]:
+        finding(blockers, "language_choice_trained",
+                f"{item['dataset']} already has a voice, trained as {item['training_language']}. "
+                f"Delete that voice first to train it as {request.dataset_languages[item['dataset']]}.")
+    if language_info["uncertain"]:
+        names = ", ".join(item["dataset"] for item in language_info["uncertain"][:3])
+        extra = f" (+{len(language_info['uncertain']) - 3} more)" if len(language_info["uncertain"]) > 3 else ""
+        finding(
+            blockers,
+            "language_uncertain",
+            f"Could not determine language for {names}{extra}. Choose a language on the Voice Lab page before starting.",
+        )
+
     stable = {"stages": stages, "zips_dir": zips_dir, "narrators": narrator_count,
               "rocm_python": rocm if needs_rocm else None,
               "zips": zip_count, "deduped": deduped_count, "interpreter_ok": interpreter_ok,
@@ -376,12 +541,16 @@ def _build_voicelab_preflight(request: VoiceLabRequest, cfg: dict) -> dict:
               "profiler_command": (_build_profiler_command(
                   rocm, profiler_model, cfg.get("epub_dirs") or [], request.device)
                   if "profile" in stages else None),
+              "language": request.language,
+              "dataset_languages": [(item["dataset"], item["dataset_language"], item["training_language"], item["source"])
+                                    for item in language_info["datasets"]],
               "settings": [requested_device, request.target_loss, request.max_epochs,
                            request.lora_r, request.candidate_checkpoints, request.name_apply,
                            request.name_overwrite]}
     preflight_id = hashlib.sha256(json.dumps(stable, sort_keys=True).encode()).hexdigest()[:20]
     return {"preflight_id": preflight_id, "ready": not blockers, "stages": stages,
             "blockers": blockers, "warnings": warnings,
+            "languages": language_info,
             "dataset": {"narrator_count": narrator_count, "zip_count": zip_count,
                         "deduped_count": deduped_count},
             "runtime": {"interpreter_configured": interpreter_ok, "python": probe.get("python"),
@@ -673,12 +842,14 @@ async def voicelab_save_config(request: VoiceLabConfig):
             if updates.get("rocm_python"):
                 path = updates["rocm_python"]
                 if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+                    label = _get_safe_voicelab_path_label(path, "rocm_python")
                     raise HTTPException(status_code=400,
-                                        detail=f"rocm_python must be an existing, executable file: {path}")
+                                        detail=f"rocm_python must be an existing, executable file: {label}")
             if updates.get("profiler_model"):
                 if not os.path.isfile(updates["profiler_model"]):
+                    label = _get_safe_voicelab_path_label(updates["profiler_model"], "profiler_model")
                     raise HTTPException(status_code=400,
-                                        detail=f"profiler_model must be an existing file: {updates['profiler_model']}")
+                                        detail=f"profiler_model must be an existing file: {label}")
             if "epub_dirs" in updates:
                 updates["epub_dirs"] = [path.strip() for path in updates["epub_dirs"] if path.strip()]
 
@@ -705,14 +876,16 @@ def _resolve_zips_dir(raw: str) -> str:
 
 
 @router.get("/api/voicelab/inspect")
-async def voicelab_inspect(zips_dir: Optional[str] = None):
-    """Preview what a dedup input folder contains so the UI can show readiness."""
+async def voicelab_inspect(zips_dir: Optional[str] = None, dedup: bool = False):
+    """Preview what a dedup input folder contains so the UI can show readiness.
+
+    ``dedup`` says that the run will deduplicate first: the datasets are then the source ZIPs."""
     cfg = _load_voicelab_config()
-    root = (zips_dir or cfg["zips_dir"]).strip()
-    if not root:
+    raw_root = (zips_dir or cfg["zips_dir"]).strip()
+    if not raw_root:
         with mark_expected_probe_response(expected=zips_dir is None):
             raise HTTPException(status_code=400, detail="zips_dir is not configured. Set it in Voice Lab settings.")
-    root = _resolve_zips_dir(root)
+    root = _resolve_zips_dir(raw_root)
     # Don't enumerate the app's own upload/generated dirs (consistent with the
     # exec-path guard); an external operator-chosen dataset folder is expected.
     _validate_voicelab_path(root, "zips_dir")
@@ -726,8 +899,9 @@ async def voicelab_inspect(zips_dir: Optional[str] = None):
                 missing_default = True
             except OSError:
                 pass  # An inaccessible default is still a diagnostic failure.
+        folder_label = _get_safe_voicelab_path_label(raw_root, "zips_dir")
         with mark_expected_probe_response(expected=missing_default):
-            raise HTTPException(status_code=400, detail=f"Folder not found: {root}")
+            raise HTTPException(status_code=400, detail=f"Folder not found: {folder_label}")
 
     narrators = []
     for name in sorted(os.listdir(root)):
@@ -752,12 +926,15 @@ async def voicelab_inspect(zips_dir: Optional[str] = None):
                   if e.get("zip_source") and e.get("dataset_id") and not is_adapter_named(e))
     profiled = sum(1 for e in manifest if e.get("voice_profile"))
 
+    language_info = await asyncio.to_thread(_inspect_voicelab_languages, root, prefer_deduped=not dedup)
+
     return {
         "zips_dir": root,
         "narrator_count": len(narrators),
         "narrators": narrators,
         "deduped_exists": os.path.isdir(deduped_dir),
         "deduped_count": len(deduped_zips),
+        "languages": language_info,
         "quality": {"zip_count": quality_summary.get("zip_count", 0),
                     "warning_clip_count": quality_summary.get("warning_clip_count", 0)},
         "manifest": {"trained": trained, "evaluated": evaluated,
@@ -808,6 +985,9 @@ def _voicelab_build_commands(req: VoiceLabRequest, cfg: dict, zips_dir: str):
                "--max_epochs", str(req.max_epochs),
                "--lora_r", str(req.lora_r)]
         cmd += ["--candidate_checkpoints", str(req.candidate_checkpoints)]
+        if req.language:
+            cmd += ["--fallback_language", req.language]
+        cmd += [f"--language_for={name}={language}" for name, language in sorted(req.dataset_languages.items())]
         if req.device:
             cmd += ["--device", req.device]
         steps.append(("train", cmd, ROOT_DIR, rocm_env))
@@ -849,17 +1029,21 @@ def _revalidate_voicelab_runtime(zips_dir: str, rocm_python: str,
         return error
     if any(stage in stages for stage in ("quality", "dedup", "train", "evaluate", "profile")) and not (
             os.path.isfile(rocm_python) and os.access(rocm_python, os.X_OK)):
+        label = _get_safe_voicelab_path_label(rocm_python, "rocm_python")
         return HTTPException(status_code=400,
-                             detail=f"ROCm interpreter not found or not executable: {rocm_python}")
+                             detail=f"ROCm interpreter not found or not executable: {label}")
     if "profile" in stages and not os.path.isfile(profiler_model):
+        label = _get_safe_voicelab_path_label(profiler_model, "profiler_model")
         return HTTPException(status_code=400,
-                             detail=f"profiler_model not found: {profiler_model}")
+                             detail=f"profiler_model not found: {label}")
     if "dedup" in stages and not os.path.isdir(zips_dir):
-        return HTTPException(status_code=400, detail=f"Input folder not found: {zips_dir}")
+        label = _get_safe_voicelab_path_label(zips_dir, "zips_dir")
+        return HTTPException(status_code=400, detail=f"Input folder not found: {label}")
     if "train" in stages and "dedup" not in stages and not os.path.isdir(
             os.path.join(zips_dir, "_deduped")):
+        label = _get_safe_voicelab_path_label(zips_dir, "zips_dir")
         return HTTPException(status_code=400,
-                             detail=f"No _deduped folder in {zips_dir}; run dedup first.")
+                             detail=f"No _deduped folder in {label}; run dedup first.")
     return None
 
 
@@ -909,9 +1093,11 @@ async def voicelab_start(request: VoiceLabRequest, background_tasks: BackgroundT
         state["pid"] = None
 
         log_path = _init_task_log("voicelab")
+        # The run record goes into the diagnostics bundle: counts per language, no dataset names.
         sanitized_preflight = {key: value for key, value in preflight.items()
                                if not key.startswith("_")}
-        request_summary = request.model_dump(exclude={"preflight_id", "zips_dir"})
+        sanitized_preflight["languages"] = preflight.get("languages", {}).get("summary", {})
+        request_summary = request.model_dump(exclude={"preflight_id", "zips_dir", "dataset_languages"})
         stage_records = [{"name": stage, "status": "pending", "started_at": None,
                           "finished_at": None, "duration_seconds": None,
                           "exit_status": None, "failure": None}

@@ -5,6 +5,7 @@ import io
 import logging
 import re
 import os
+from pathlib import PureWindowsPath
 import posixpath
 from core import llm_timeout_seconds
 import time
@@ -25,10 +26,14 @@ from benchmark_worker_protocol import (get_benchmark_worker_result,
 from benchmark_core import (get_benchmark_llm_config, get_thunder_worker_base_url,
                             get_thunder_worker_profile, load_resumable_benchmark_report,
                             save_benchmark_report)
+from benchmark_environment import validate_local_python
 from benchmark_fixtures import _hash_entries, get_normalized_source_chunks
 from benchmark_validation import (validate_persona_speakers, get_benchmark_file_path,
                                   get_benchmark_directory_path, get_adapter_artifact_path,
-                                  get_benchmark_verified_file_path, get_benchmark_training_audio_path)
+                                  get_benchmark_verified_file_path, get_benchmark_training_audio_path,
+                                  get_remote_staging_path, validate_benchmark_relative_path,
+                                  validate_benchmark_ssh_alias, validate_remote_digest_token,
+                                  validate_remote_posix_path, _has_control_or_nul)
 from chunk_quality import validate_chunk_quality
 from config_settings import load_app_config, get_review_labels_only
 from generate_script import LLMGenParams, process_chunk
@@ -47,9 +52,48 @@ from find_nicknames import find_nicknames
 from speaker_identity import get_case_folded
 
 
+def _validate_remote_path_setting(value, description):
+    """Reject empty, non-string, traversal, backslash, or control-character remote settings."""
+    if (not isinstance(value, str) or not value
+            or _has_control_or_nul(value)
+            or "\\" in value or ".." in value.split("/")):
+        raise ValueError(f"Invalid {description}")
+    return value
+
+
 def get_remote_benchmark_command(ssh_alias, arguments):
     """Pass one shell-quoted command string through SSH's remote shell."""
-    return ["ssh", ssh_alias, shlex.join(arguments)]
+    alias = validate_benchmark_ssh_alias(ssh_alias)
+    if (not isinstance(arguments, (list, tuple)) or not arguments
+            or any(not isinstance(arg, str) or "\x00" in arg for arg in arguments)):
+        raise ValueError("Remote benchmark command arguments must be non-empty strings without NUL bytes")
+    return ["ssh", "--", alias, shlex.join(arguments)]
+
+
+def get_remote_copy_command(local_path, ssh_alias, remote_path):
+    """Build an option-injection-safe scp command targeting a clean POSIX remote path."""
+    alias = validate_benchmark_ssh_alias(ssh_alias)
+    if (not isinstance(local_path, str) or not local_path
+            or _has_control_or_nul(local_path)):
+        raise ValueError("Invalid local path for remote copy")
+    validate_remote_posix_path(remote_path, description="remote copy path")
+    local_source = local_path
+    win_path = PureWindowsPath(local_source)
+    is_windows = os.path.sep == "\\"
+    is_windows_drive_path = is_windows and bool(win_path.drive)
+    if (not local_source.startswith("/")
+            and not (is_windows and local_source.startswith("\\"))
+            and not is_windows_drive_path):
+        colon_index = local_source.find(":")
+        if is_windows:
+            sep_positions = [pos for pos in (local_source.find("/"), local_source.find("\\")) if pos != -1]
+            first_sep = min(sep_positions) if sep_positions else len(local_source)
+        else:
+            slash_index = local_source.find("/")
+            first_sep = slash_index if slash_index != -1 else len(local_source)
+        if local_source.startswith("-") or (colon_index != -1 and colon_index < first_sep):
+            local_source = "./" + local_source
+    return ["scp", "--", local_source, f"{alias}:{remote_path}"]
 
 
 def get_benchmark_worker_command(arguments, target, ssh_alias):
@@ -208,6 +252,16 @@ def _run_tts_worker(payload, target, settings, root_dir, output_dir, ssh_alias):
     if target == "local":
         worker_payload = payload
     else:
+        remote_root = settings.get("remote_root")
+        remote_python = settings.get("remote_python")
+        if not remote_root or not remote_python or not ssh_alias:
+            raise ValueError("Thunder TTS requires remote_root, remote_python, and SSH alias")
+        _validate_remote_path_setting(remote_root, "remote_root")
+        _validate_remote_path_setting(remote_python, "remote_python")
+        _validate_remote_path_setting(output_dir, "remote_output_dir")
+        if output_dir.startswith("-"):
+            raise ValueError("Invalid remote_output_dir")
+        validate_benchmark_ssh_alias(ssh_alias)
         worker_payload = _stage_remote_tts_assets(payload, root_dir, ssh_alias)
     asset_root = worker_payload.pop("_asset_root", None) if target != "local" else None
     try:
@@ -217,10 +271,6 @@ def _run_tts_worker(payload, target, settings, root_dir, output_dir, ssh_alias):
                 [sys.executable, os.path.join(root_dir, "app", "tts_benchmark.py"),
                  "--payload-stdin", "--output-dir", output_dir], target, ssh_alias)
         else:
-            remote_root = settings.get("remote_root")
-            remote_python = settings.get("remote_python")
-            if not remote_root or not remote_python or not ssh_alias:
-                raise ValueError("Thunder TTS requires remote_root, remote_python, and SSH alias")
             arguments = [remote_python, posixpath.join(remote_root, "app", "tts_benchmark.py"),
                          "--payload-stdin", "--output-dir", output_dir]
             if asset_root is not None:
@@ -266,7 +316,7 @@ def apply_remote_benchmark_asset_cleanup(ssh_alias, path, asset_kind):
     primary_failure = sys.exc_info()[1]
     try:
         result = subprocess.run(get_remote_benchmark_command(ssh_alias, ["rm", "-rf", "--", path]),
-                                capture_output=True, text=True, timeout=30, check=False)
+                                capture_output=True, encoding="utf-8", errors="replace", timeout=30, check=False)
         if result.returncode:
             raise RuntimeError("remote cleanup command failed")
     except (OSError, subprocess.TimeoutExpired, RuntimeError) as exc:
@@ -283,6 +333,7 @@ def _stage_remote_tts_assets(payload, root_dir, ssh_alias):
     """Copy runtime assets to a newly created private remote temp directory."""
     if not ssh_alias:
         raise ValueError("Thunder SSH alias is required to stage TTS assets")
+    validate_benchmark_ssh_alias(ssh_alias)
     staged = copy.deepcopy(payload)
     staged.pop("_asset_root", None)
     fixtures = staged.get("fixtures", [])
@@ -292,13 +343,15 @@ def _stage_remote_tts_assets(payload, root_dir, ssh_alias):
         return staged
     for fixture in clone_fixtures:
         get_benchmark_file_path(root_dir, fixture["ref_audio"])
+        validate_remote_digest_token(fixture["ref_audio_sha256"], "clone reference audio digest")
     for fixture in lora_fixtures:
         local_adapter = get_benchmark_directory_path(root_dir, fixture["adapter_path"])
         for filename in fixture["adapter_artifact_sha256"]:
             get_adapter_artifact_path(local_adapter, filename)
     command = "umask 077; mktemp -d /tmp/alexandria-tts-benchmark-assets.XXXXXXXXXX"
-    mkdir = run_benchmark_subprocess(["ssh", ssh_alias, "bash -lc " + shlex.quote(command)],
-                           capture_output=True, text=True, timeout=30, check=False)
+    mkdir = run_benchmark_subprocess(
+        get_remote_benchmark_command(ssh_alias, ["bash", "-lc", command]),
+        capture_output=True, text=True, timeout=30, check=False)
     if mkdir.returncode:
         raise RuntimeError(mkdir.stderr.strip() or "could not create remote asset directory")
     lines = [line.strip() for line in mkdir.stdout.splitlines() if line.strip()]
@@ -311,12 +364,14 @@ def _stage_remote_tts_assets(payload, root_dir, ssh_alias):
     try:
         copied = set()
         for fixture in clone_fixtures:
-            digest = fixture["ref_audio_sha256"]
+            digest = validate_remote_digest_token(
+                fixture["ref_audio_sha256"], "clone reference audio digest"
+            )
             source = get_benchmark_file_path(root_dir, fixture["ref_audio"])
-            remote_path = f"{remote_dir}/{digest}.wav"
+            remote_path = get_remote_staging_path(remote_dir, f"{digest}.wav")
             if digest not in copied:
                 transfer = run_benchmark_subprocess(
-                    ["scp", source, f"{ssh_alias}:{remote_path}"], capture_output=True,
+                    get_remote_copy_command(source, ssh_alias, remote_path), capture_output=True,
                     text=True, timeout=120, check=False)
                 if transfer.returncode:
                     raise RuntimeError(transfer.stderr.strip() or "clone reference transfer failed")
@@ -326,17 +381,21 @@ def _stage_remote_tts_assets(payload, root_dir, ssh_alias):
         for fixture in lora_fixtures:
             hashes = fixture["adapter_artifact_sha256"]
             adapter_digest = _hash_entries(hashes)
-            remote_adapter = f"{remote_dir}/lora-{adapter_digest}"
+            remote_adapter = get_remote_staging_path(remote_dir, f"lora-{adapter_digest}")
             if adapter_digest not in staged_adapters:
                 mkdir = run_benchmark_subprocess(get_remote_benchmark_command(ssh_alias, ["mkdir", "-p", "--", remote_adapter]),
                                        capture_output=True, text=True, timeout=30, check=False)
                 if mkdir.returncode:
                     raise RuntimeError(mkdir.stderr.strip() or "could not create remote adapter directory")
-                local_adapter = os.path.abspath(os.path.join(root_dir, fixture["adapter_path"]))
+                local_adapter = get_benchmark_directory_path(root_dir, fixture["adapter_path"])
                 for filename in hashes:
+                    remote_artifact = get_remote_staging_path(remote_adapter, filename)
                     transfer = run_benchmark_subprocess(
-                        ["scp", get_adapter_artifact_path(local_adapter, filename),
-                         f"{ssh_alias}:{remote_adapter}/{filename}"], capture_output=True,
+                        get_remote_copy_command(
+                            get_adapter_artifact_path(local_adapter, filename),
+                            ssh_alias,
+                            remote_artifact,
+                        ), capture_output=True,
                         text=True, timeout=300, check=False)
                     if transfer.returncode:
                         raise RuntimeError(transfer.stderr.strip() or "LoRA adapter transfer failed")
@@ -398,16 +457,28 @@ def _run_lora_training_worker(fixture, target, settings, root_dir, ssh_alias):
             python_executable = settings.get("remote_python")
             if not remote_root or not python_executable or not ssh_alias:
                 raise ValueError("Thunder training requires remote_root, remote_python, and SSH alias")
-            remote_source = create_remote_benchmark_dataset_directory(ssh_alias, "training")
-            source_dir = os.path.join(root_dir, fixture["dataset_path"])
+            _validate_remote_path_setting(remote_root, "remote_root")
+            _validate_remote_path_setting(python_executable, "remote_python")
+            validate_benchmark_ssh_alias(ssh_alias)
+            dataset_rel = validate_benchmark_relative_path(
+                fixture["dataset_path"], allow_dot=True, allow_backslash=True,
+                description="training dataset_path",
+            )
             files = ["metadata.jsonl", *fixture["audio_sha256"].keys()]
             for relative_path in files:
-                remote_path = posixpath.join(remote_source, relative_path)
+                validate_benchmark_relative_path(
+                    relative_path, allow_dot=False, allow_backslash=False,
+                    description="training staging path",
+                )
+            remote_source = create_remote_benchmark_dataset_directory(ssh_alias, "training")
+            source_dir = os.path.join(root_dir, dataset_rel)
+            for relative_path in files:
+                remote_path = get_remote_staging_path(remote_source, relative_path)
                 run_benchmark_subprocess(get_remote_benchmark_command(ssh_alias, ["mkdir", "-p", "--", posixpath.dirname(remote_path)]),
                                capture_output=True, text=True, timeout=30, check=True)
-                transfer = run_benchmark_subprocess(["scp", os.path.join(source_dir, relative_path),
-                                           f"{ssh_alias}:{remote_path}"], capture_output=True,
-                                          text=True, timeout=300, check=False)
+                transfer = run_benchmark_subprocess(
+                    get_remote_copy_command(os.path.join(source_dir, relative_path), ssh_alias, remote_path),
+                    capture_output=True, text=True, timeout=300, check=False)
                 if transfer.returncode:
                     raise RuntimeError(transfer.stderr.strip() or "training fixture transfer failed")
             worker_fixture.update({"root_dir": "/tmp", "dataset_path": posixpath.basename(remote_source)})
@@ -674,9 +745,12 @@ def run_lora_training_benchmark(manifest, environment, report_path, state,
 def _run_preparer_worker(fixture, target, settings, root_dir, ssh_alias):
     worker_fixture = copy.deepcopy(fixture)
     if target == "local":
-        python_executable = settings.get("local_python")
-        if not python_executable:
-            raise ValueError("local preparer benchmark requires local_python")
+        python_executable = validate_local_python(
+            settings.get("local_python"),
+            root_dir=root_dir,
+            required=True,
+            missing_message="local preparer benchmark requires local_python",
+        )
         worker_fixture["root_dir"] = root_dir
         preparer_script = os.path.join(root_dir, "alexandria_preparer_rocm_compatible.py")
         worker_script = os.path.join(root_dir, "app", "preparer_benchmark.py")
@@ -685,11 +759,20 @@ def _run_preparer_worker(fixture, target, settings, root_dir, ssh_alias):
         python_executable = settings.get("remote_python")
         if not remote_root or not python_executable or not ssh_alias:
             raise ValueError("Thunder preparer requires remote_root, remote_python, and SSH alias")
-        remote_audio = f"/tmp/alexandria-preparer-{fixture['audio_sha256']}.wav"
+        _validate_remote_path_setting(remote_root, "remote_root")
+        _validate_remote_path_setting(python_executable, "remote_python")
+        validate_benchmark_ssh_alias(ssh_alias)
+        audio_rel = validate_benchmark_relative_path(
+            fixture["audio_path"], allow_dot=False, allow_backslash=True,
+            description="preparer audio_path",
+        )
+        audio_digest = validate_remote_digest_token(
+            fixture["audio_sha256"], "preparer audio digest"
+        )
+        remote_audio = get_remote_staging_path("/tmp", f"alexandria-preparer-{audio_digest}.wav")
         transfer = run_benchmark_subprocess(
-            ["scp", os.path.join(root_dir, fixture["audio_path"]),
-             f"{ssh_alias}:{remote_audio}"], capture_output=True, text=True,
-            timeout=300, check=False)
+            get_remote_copy_command(os.path.join(root_dir, audio_rel), ssh_alias, remote_audio),
+            capture_output=True, text=True, timeout=300, check=False)
         if transfer.returncode:
             raise RuntimeError(transfer.stderr.strip() or "preparer audio transfer failed")
         worker_fixture.update({"root_dir": "/", "audio_path": remote_audio.lstrip("/")})
@@ -720,9 +803,12 @@ def _run_dedup_worker(fixture, target, settings, root_dir, ssh_alias):
     try:
         worker_fixture = copy.deepcopy(fixture)
         if target == "local":
-            python_executable = settings.get("local_python")
-            if not python_executable:
-                raise ValueError("local dedup benchmark requires local_python")
+            python_executable = validate_local_python(
+                settings.get("local_python"),
+                root_dir=root_dir,
+                required=True,
+                missing_message="local dedup benchmark requires local_python",
+            )
             worker_fixture["root_dir"] = root_dir
             analysis_script = get_voice_lab_script_path(root_dir, "voice_analysis.py")
             worker_script = os.path.join(root_dir, "app", "dedup_benchmark.py")
@@ -731,19 +817,31 @@ def _run_dedup_worker(fixture, target, settings, root_dir, ssh_alias):
             python_executable = settings.get("remote_python")
             if not remote_root or not python_executable or not ssh_alias:
                 raise ValueError("Thunder dedup requires remote_root, remote_python, and SSH alias")
-            remote_source = create_remote_benchmark_dataset_directory(ssh_alias, "dedup")
-            source_dir = os.path.join(root_dir, fixture["dataset_path"])
+            _validate_remote_path_setting(remote_root, "remote_root")
+            _validate_remote_path_setting(python_executable, "remote_python")
+            validate_benchmark_ssh_alias(ssh_alias)
+            dataset_rel = validate_benchmark_relative_path(
+                fixture["dataset_path"], allow_dot=True, allow_backslash=True,
+                description="dedup dataset_path",
+            )
             files = ["metadata.jsonl", *fixture["audio_sha256"].keys()]
             for relative_path in files:
-                remote_path = posixpath.join(remote_source, relative_path)
+                validate_benchmark_relative_path(
+                    relative_path, allow_dot=False, allow_backslash=False,
+                    description="dedup staging path",
+                )
+            remote_source = create_remote_benchmark_dataset_directory(ssh_alias, "dedup")
+            source_dir = os.path.join(root_dir, dataset_rel)
+            for relative_path in files:
+                remote_path = get_remote_staging_path(remote_source, relative_path)
                 mkdir = run_benchmark_subprocess(get_remote_benchmark_command(ssh_alias, ["mkdir", "-p", "--",
                                         posixpath.dirname(remote_path)]), capture_output=True,
                                        text=True, timeout=30, check=False)
                 if mkdir.returncode:
                     raise RuntimeError(mkdir.stderr.strip() or "could not create remote dedup fixture")
-                transfer = run_benchmark_subprocess(["scp", os.path.join(source_dir, relative_path),
-                                           f"{ssh_alias}:{remote_path}"], capture_output=True,
-                                          text=True, timeout=300, check=False)
+                transfer = run_benchmark_subprocess(
+                    get_remote_copy_command(os.path.join(source_dir, relative_path), ssh_alias, remote_path),
+                    capture_output=True, text=True, timeout=300, check=False)
                 if transfer.returncode:
                     raise RuntimeError(transfer.stderr.strip() or "dedup fixture transfer failed")
             worker_fixture.update({"root_dir": "/tmp", "dataset_path": posixpath.basename(remote_source)})
@@ -775,7 +873,12 @@ def run_dedup_benchmark(manifest, environment, report_path, state,
 def _run_profiling_worker(fixture, target, settings, root_dir, ssh_alias):
     zip_path = os.path.join(root_dir, fixture["zip_path"])
     if target == "local":
-        python_executable = settings.get("local_python")
+        python_executable = validate_local_python(
+            settings.get("local_python"),
+            root_dir=root_dir,
+            required=True,
+            missing_message="profiling benchmark requires a Python executable",
+        )
         worker_root = root_dir
         worker_zip = zip_path
         model_path = os.path.join(root_dir, fixture["model_path"])
@@ -786,10 +889,22 @@ def _run_profiling_worker(fixture, target, settings, root_dir, ssh_alias):
         model_path = settings.get("remote_model_path")
         if not remote_root or not python_executable or not model_path or not ssh_alias:
             raise ValueError("Thunder profiling requires remote_root, remote_python, remote_model_path, and SSH alias")
+        _validate_remote_path_setting(remote_root, "remote_root")
+        _validate_remote_path_setting(python_executable, "remote_python")
+        _validate_remote_path_setting(model_path, "remote_model_path")
+        validate_benchmark_ssh_alias(ssh_alias)
+        validate_benchmark_relative_path(
+            fixture["zip_path"], allow_dot=False, allow_backslash=True,
+            description="profiling zip_path",
+        )
+        zip_digest = validate_remote_digest_token(
+            fixture["zip_sha256"], "profiling zip digest"
+        )
         worker_root = remote_root
-        worker_zip = f"/tmp/alexandria-profiling-{fixture['zip_sha256']}.zip"
-        transfer = run_benchmark_subprocess(["scp", zip_path, f"{ssh_alias}:{worker_zip}"],
-                                  capture_output=True, text=True, timeout=300, check=False)
+        worker_zip = get_remote_staging_path("/tmp", f"alexandria-profiling-{zip_digest}.zip")
+        transfer = run_benchmark_subprocess(
+            get_remote_copy_command(zip_path, ssh_alias, worker_zip),
+            capture_output=True, text=True, timeout=300, check=False)
         if transfer.returncode:
             raise RuntimeError(transfer.stderr.strip() or "profiling fixture transfer failed")
         verify = run_benchmark_subprocess(get_remote_benchmark_command(ssh_alias, ["sha256sum", "--", model_path]),
@@ -825,7 +940,10 @@ def _run_naming_worker(fixture, target, settings, root_dir, ssh_alias):
     if _hash_entries({"entries": fixture["entries"]}) != fixture.get("sha256"):
         raise ValueError(f"fixture {fixture.get('id')} hash changed")
     if target == "local":
-        python_executable = settings.get("local_python") or sys.executable
+        python_executable = validate_local_python(
+            settings.get("local_python"),
+            root_dir=root_dir,
+        )
         script = get_voice_lab_script_path(root_dir, "name_voices.py")
         worker = os.path.join(root_dir, "app", "naming_benchmark.py")
     else:
@@ -833,6 +951,9 @@ def _run_naming_worker(fixture, target, settings, root_dir, ssh_alias):
         python_executable = settings.get("remote_python") or "python3"
         if not remote_root or not ssh_alias:
             raise ValueError("Thunder naming requires remote_root and SSH alias")
+        _validate_remote_path_setting(remote_root, "remote_root")
+        _validate_remote_path_setting(python_executable, "remote_python")
+        validate_benchmark_ssh_alias(ssh_alias)
         script = get_voice_lab_script_path(remote_root, "name_voices.py", remote=True)
         worker = posixpath.join(remote_root, "app", "naming_benchmark.py")
     payload = {"fixture": fixture, "python": python_executable, "script": script}
@@ -1026,7 +1147,10 @@ def _validate_export_fixture(fixture, root_dir):
 def _run_export_worker(stage, fixture, target, settings, root_dir, ssh_alias):
     _validate_export_fixture(fixture, root_dir)
     if target == "local":
-        python_executable = settings.get("local_python") or sys.executable
+        python_executable = validate_local_python(
+            settings.get("local_python"),
+            root_dir=root_dir,
+        )
         source_root = root_dir
         worker = os.path.join(root_dir, "app", "export_benchmark.py")
     else:
@@ -1034,14 +1158,23 @@ def _run_export_worker(stage, fixture, target, settings, root_dir, ssh_alias):
         python_executable = settings.get("remote_python")
         if not remote_root or not python_executable or not ssh_alias:
             raise ValueError("Thunder export requires remote_root, remote_python, and SSH alias")
-        source_root = f"/tmp/alexandria-export-{fixture['sha256']}"
-        for relative_path in fixture["audio_sha256"]:
-            remote_path = posixpath.join(source_root, relative_path)
+        _validate_remote_path_setting(remote_root, "remote_root")
+        _validate_remote_path_setting(python_executable, "remote_python")
+        validate_benchmark_ssh_alias(ssh_alias)
+        fixture_digest = validate_remote_digest_token(
+            fixture["sha256"], "export fixture digest"
+        )
+        source_root = get_remote_staging_path("/tmp", f"alexandria-export-{fixture_digest}")
+        staged_files = [
+            (relative_path, get_remote_staging_path(source_root, relative_path))
+            for relative_path in fixture["audio_sha256"]
+        ]
+        for relative_path, remote_path in staged_files:
             run_benchmark_subprocess(get_remote_benchmark_command(ssh_alias, ["mkdir", "-p", "--", posixpath.dirname(remote_path)]),
                            capture_output=True, text=True, timeout=30, check=True)
-            run_benchmark_subprocess(["scp", os.path.join(root_dir, relative_path),
-                            f"{ssh_alias}:{remote_path}"], capture_output=True,
-                           text=True, timeout=300, check=True)
+            run_benchmark_subprocess(
+                get_remote_copy_command(os.path.join(root_dir, relative_path), ssh_alias, remote_path),
+                capture_output=True, text=True, timeout=300, check=True)
         worker = posixpath.join(remote_root, "app", "export_benchmark.py")
     payload = {"stage": stage, "fixture": fixture, "source_root": source_root}
     worker_command = [python_executable, worker, "--payload-stdin"]
@@ -1067,13 +1200,19 @@ def _run_dataset_builder_worker(fixture, target, settings, root_dir, ssh_alias,
     if _hash_entries(content) != fixture.get("sha256"):
         raise ValueError(f"fixture {fixture.get('id')} hash changed")
     if target == "local":
-        python_executable = settings.get("local_python") or sys.executable
+        python_executable = validate_local_python(
+            settings.get("local_python"),
+            root_dir=root_dir,
+        )
         worker = os.path.join(root_dir, "app", "dataset_builder_benchmark.py")
     else:
         remote_root = settings.get("remote_root")
         python_executable = settings.get("remote_python")
         if not remote_root or not python_executable or not ssh_alias:
             raise ValueError("Thunder Dataset Builder requires remote_root, remote_python, and SSH alias")
+        _validate_remote_path_setting(remote_root, "remote_root")
+        _validate_remote_path_setting(python_executable, "remote_python")
+        validate_benchmark_ssh_alias(ssh_alias)
         worker = posixpath.join(remote_root, "app", "dataset_builder_benchmark.py")
     payload = {"fixture": fixture, "tts": tts_config}
     worker_command = [python_executable, worker, "--payload-stdin"]
@@ -1255,6 +1394,9 @@ def _run_llm_worker(stage, payload, settings, ssh_alias):
     remote_python = settings.get("remote_python")
     if not remote_root or not remote_python or not ssh_alias:
         raise ValueError(f"Thunder {stage} requires remote_root, remote_python, and SSH alias")
+    _validate_remote_path_setting(remote_root, "remote_root")
+    _validate_remote_path_setting(remote_python, "remote_python")
+    validate_benchmark_ssh_alias(ssh_alias)
     command = get_remote_benchmark_command(ssh_alias, [
         remote_python, posixpath.join(remote_root, "app", "llm_benchmark_worker.py"),
         "--stage", stage, "--payload-stdin"])

@@ -6,7 +6,7 @@ import math
 import os
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from typing import Any, Optional
 from urllib.parse import urlparse
 
@@ -16,9 +16,10 @@ from pydantic import BaseModel, Field, StrictBool, StrictInt, ValidationError
 from starlette.requests import ClientDisconnect
 
 from config_settings import (AppConfig, GenerationConfig, LLMConfig, PromptConfig, PromptVariant,
-                             TTSConfig, backup_damaged_app_config, load_app_config,
-                             load_app_config_result)
+                             TTSConfig, _MAX_CONFIG_JSON_DEPTH, backup_damaged_app_config,
+                             load_app_config, load_app_config_result)
 from export_limits import MAX_PAUSE_MS
+import file_access
 from external_tts_client import (ExternalTTSClient, get_clone_delivery_state, get_external_tts_urls,
                                  get_external_tts_settings)
 from external_tts_capabilities import make_unknown_capability_report, UNAVAILABLE_ERROR
@@ -29,7 +30,7 @@ from llm_provider import (get_effective_authorization, is_api_key_reference,
 from device_utils import get_available_gpu_device, normalize_device
 from review_prompts import load_review_prompts
 from diagnostics import redact_text
-from review_startup import get_path_free_text, record_failure, redact_known_tokens
+from review_startup import get_path_free_text, get_safe_error, record_failure, redact_known_tokens
 from persona_prompts import load_persona_prompts
 from lmstudio_settings import (get_lmstudio_status, apply_lmstudio_settings, is_remote_llm,
                                get_failover_llm_config,
@@ -81,10 +82,12 @@ from utils import (atomic_json_write, file_lock,
                    run_rocm_smi_json, system_has_gpu)
 from run_history import get_run, list_runs
 from runtime_info import get_runtime_info
-from book_state_transaction import ensure_book_state
+from book_state_transaction import allow_damaged_export_records, ensure_book_state
+from voice_storage import raise_book_record_fault
 from chunk_status_journal import get_chunk_status_journal_path
 from lora_evidence import get_tts_model_settings
 from pronunciation import get_pronunciation_model_context, is_pronunciation_settings_dependent
+from python_support import get_unsupported_python
 from synthesis_settings import (get_enabled_synthesis_window_settings, get_enabled_synthesis_recovery_settings,
                                 get_synthesis_execution_policy)
 from project import ProjectManager
@@ -713,6 +716,7 @@ def get_system_stats():
 
     return {
         "runtime": get_runtime_info(ROOT_DIR),
+        "unsupported_python": get_unsupported_python(),
         "gpu": gpu,
         "gpu_name": gpu_name,
         "gpu_mismatch": gpu_mismatch,
@@ -1116,6 +1120,9 @@ async def get_config():
     # unusable. The shared loader returns safe data plus warnings; merging here
     # supplies required sections without rewriting the damaged file during GET.
     load_result = load_app_config_result(CONFIG_PATH)
+    if load_result.read_error is not None:
+        # Defaults on the page would replace the real settings at the next save.
+        raise_unreadable_settings(load_result.read_error)
     loaded_config = load_result.data
     config = {**default_config, **loaded_config}
     configured_presets = config.get("prompt_presets") or []
@@ -1505,7 +1512,7 @@ def get_config_to_save(config: AppConfig, existing: dict) -> AppConfig:
         variant, texts, _ = resolve_attribution_preset(normalized_config.model_dump())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    problem = validate_preset_texts(variant, texts)
+    problem = validate_preset_texts(variant, texts, check_braces=False)
     if problem:
         raise HTTPException(status_code=400, detail=problem)
     generation = normalized_config.generation or GenerationConfig()
@@ -1515,7 +1522,7 @@ def get_config_to_save(config: AppConfig, existing: dict) -> AppConfig:
 
 
 # Leave room for the config model and profile around a nested provider body.
-_MAX_SETTINGS_JSON_DEPTH = 250
+_MAX_SETTINGS_JSON_DEPTH = _MAX_CONFIG_JSON_DEPTH
 
 
 def _validate_settings_json(value, depth=0):
@@ -1525,9 +1532,13 @@ def _validate_settings_json(value, depth=0):
     if isinstance(value, float) and not math.isfinite(value):
         raise HTTPException(status_code=400, detail="Settings contain a non-finite JSON number; use finite values only.")
     if isinstance(value, dict):
+        if depth + 1 > _MAX_SETTINGS_JSON_DEPTH:
+            refuse_invalid_request_body()
         for item in value.values():
             _validate_settings_json(item, depth + 1)
     elif isinstance(value, (list, tuple)):
+        if depth + 1 > _MAX_SETTINGS_JSON_DEPTH:
+            refuse_invalid_request_body()
         for item in value:
             _validate_settings_json(item, depth + 1)
 
@@ -1574,6 +1585,8 @@ async def preview_config(proposed: Any = Body(...)):
     try:
         config = AppConfig.model_validate(proposed)
         return await asyncio.to_thread(_get_config_preview_sync, config)
+    except AppError:
+        raise   # the saved settings could not be read; the form is not at fault
     except (ValidationError, HTTPException) as error:
         # Validation errors can include submitted credentials or URL text.
         raise HTTPException(status_code=400, detail=(
@@ -1585,21 +1598,77 @@ def _get_config_preview_sync(config):
     from config_change_preview import get_config_change_preview
     with file_lock(CONFIG_PATH):
         existing = load_app_config_result(CONFIG_PATH)
+        if existing.read_error is not None:
+            raise_unreadable_settings(existing.read_error)
         proposal = get_config_to_save(config, existing.data)
         return get_config_change_preview(existing, proposal, get_config_local_profile,
                                          exists=os.path.isfile(CONFIG_PATH))
 
 
+def raise_unreadable_settings(error):
+    """Report settings that could not be read, without calling them damaged."""
+    refusal = file_access.get_file_refusal(error, CONFIG_PATH)
+    if refusal is not None:
+        failure = AppError(409, refusal.message, key=refusal.key, values=refusal.values)
+        raise failure from error
+    name = os.path.basename(CONFIG_PATH)
+    raise AppError(409, f"The settings file {name} could not be read. Check its permissions, then try again.",
+                   key="error.settings.unreadable", values={"name": name}) from error
+
+
+def raise_settings_not_saved(problem, error=None):
+    """Say why the settings file could not be read or replaced, and that nothing was saved."""
+    name = os.path.basename(CONFIG_PATH)
+    if problem.kind == file_access.IN_USE:
+        raise AppError(409, f"The settings were not saved, because another program has the settings file {name} open. "
+                       "Close that program, then save again.",
+                       key="error.settings.file_in_use", values={"name": name}) from error
+    if problem.kind == file_access.READ_ONLY:
+        raise AppError(409, f"The settings were not saved, because the settings file {name} is read-only. "
+                       'Clear "Read-only" in the properties of the file, then save again.',
+                       key="error.settings.file_read_only", values={"name": name}) from error
+    raise AppError(409, "The settings were not saved, because the system did not let the app read or change the "
+                   f"settings file {name}. Check the permissions of the file and its folder, then save again.",
+                   key="error.settings.file_denied", values={"name": name}) from error
+
+
+@contextmanager
+def translate_settings_file_errors():
+    """Only a file problem becomes a refusal; a full disk and other faults stay as they are."""
+    try:
+        yield
+    except OSError as error:
+        problem = file_access.get_file_problem(error, CONFIG_PATH)
+        if problem is None:
+            raise
+        raise_settings_not_saved(problem, error)
+
+
+def load_config_for_save():
+    """The saved settings, for a save. The caller holds the config lock.
+
+    Unreadable settings refuse the save: a replacement would lose them.
+    """
+    existing = load_app_config_result(CONFIG_PATH)
+    if existing.read_error is not None:
+        with translate_settings_file_errors():
+            raise existing.read_error
+    return existing
+
+
 def apply_config_save(existing, normalized_config):
     """The caller holds the config lock; preserve existing damaged-file backup policy."""
-    if existing.needs_backup:
-        try:
-            backup_damaged_app_config(CONFIG_PATH)
-        except OSError as exc:
-            raise HTTPException(status_code=500,
-                                detail=f"Could not preserve damaged config before saving: {exc}") from exc
-    document = get_document_with_retained_cache(normalized_config.model_dump(), existing.data)
-    atomic_json_write(document, CONFIG_PATH, allow_nonatomic_fallback=False)
+    with translate_settings_file_errors():
+        if existing.needs_backup:
+            try:
+                backup_damaged_app_config(CONFIG_PATH)
+            except OSError as exc:
+                if file_access.get_file_problem(exc, CONFIG_PATH) is not None:
+                    raise
+                raise HTTPException(status_code=500, detail=(
+                    f"Could not preserve damaged config before saving: {get_safe_error(exc)}")) from exc
+        document = get_document_with_retained_cache(normalized_config.model_dump(), existing.data)
+        atomic_json_write(document, CONFIG_PATH, allow_nonatomic_fallback=False)
 
 
 def is_pronunciation_config_change(before, after):
@@ -1630,7 +1699,7 @@ def save_config_document(config):
     bound = (isinstance(manager, ProjectManager) and
              os.path.abspath(manager.config_path) == os.path.abspath(CONFIG_PATH))
     with file_lock(CONFIG_PATH):
-        existing = load_app_config_result(CONFIG_PATH)
+        existing = load_config_for_save()
         normalized = get_config_to_save(config, existing.data)
         if not bound:
             apply_config_save(existing, normalized)
@@ -1639,6 +1708,7 @@ def save_config_document(config):
     try:
         return apply_pronunciation_config_change(config, manager)
     except ValueError as error:
+        raise_book_record_fault(error)
         raise HTTPException(status_code=409, detail=(
             "Settings could not be applied safely. Check saved book/config files and retry; "
             "affected lines may require regeneration.")) from error
@@ -1650,9 +1720,9 @@ def apply_pronunciation_config_change(config, manager):
     # Inspect rules before consulting the engine: legacy saves must reach
     # reset even while a constructor holds its lock. Book ownership keeps rule
     # approval from racing the configuration write and reset.
-    with ensure_book_state(root, recover=False):
+    with allow_damaged_export_records(), ensure_book_state(root, recover=False):
         with manager._chunks_lock, file_lock(manager.chunks_path), file_lock(CONFIG_PATH):
-            existing = load_app_config_result(CONFIG_PATH)
+            existing = load_config_for_save()
             normalized = get_config_to_save(config, existing.data)
             rows = []
             if (os.path.exists(manager.chunks_path) or
@@ -1671,7 +1741,7 @@ def apply_pronunciation_config_change(config, manager):
                 isinstance(active_policy, dict) and active_policy.get("enabled") is True)
         before = manager.get_pronunciation_preview_settings()["settings"] if dependent or windows_relevant else None
         with file_lock(CONFIG_PATH):
-            existing = load_app_config_result(CONFIG_PATH)
+            existing = load_config_for_save()
             normalized = get_config_to_save(config, existing.data)
             after = get_tts_model_settings(normalized.model_dump())
             requires_fence = (
@@ -1692,7 +1762,7 @@ def apply_pronunciation_config_change(config, manager):
             before = manager.get_pronunciation_preview_settings()["settings"]
             try:
                 with manager._chunks_lock, file_lock(manager.chunks_path), file_lock(CONFIG_PATH):
-                    existing = load_app_config_result(CONFIG_PATH)
+                    existing = load_config_for_save()
                     normalized = get_config_to_save(config, existing.data)
                     after = get_tts_model_settings(normalized.model_dump())
                     if get_pronunciation_model_context(before) != get_pronunciation_model_context(after):
@@ -1700,6 +1770,11 @@ def apply_pronunciation_config_change(config, manager):
                                 if os.path.exists(manager.chunks_path) or
                                 os.path.exists(get_chunk_status_journal_path(manager.chunks_path)) else [])
                         if any(is_pronunciation_settings_dependent(row) for row in rows):
+                            # The lines lose their audio first, so refuse here if
+                            # the settings cannot be saved after that (#3838).
+                            problem = file_access.get_change_problem(CONFIG_PATH)
+                            if problem is not None:
+                                raise_settings_not_saved(problem)
                             manager._apply_pronunciation_settings_invalidation_locked(before, after)
                     apply_config_save(existing, normalized)
             except OSError as error:
@@ -1723,6 +1798,23 @@ async def ensure_finite_settings_body(request: Request):
         return
     _validate_settings_json(payload)
     validate_submitted_raw_sections(payload)
+    if isinstance(payload, dict) and isinstance(payload.get("prompts"), dict):
+        from experimental_prompts import PromptTemplateBraceError, validate_user_prompt_templates
+        saved = await asyncio.to_thread(load_app_config, CONFIG_PATH)
+        try:
+            validate_user_prompt_templates(
+                payload["prompts"], prompt_presets=payload.get("prompt_presets"),
+                saved_config=saved)
+        except PromptTemplateBraceError as error:
+            step, preset, allowed = error.step, error.preset, error.allowed
+            raise AppError(
+                422,
+                f'{step} prompt preset "{preset}" has single curly braces ({{ and }}) '
+                f"that are not a supported placeholder ({allowed}). If you included a "
+                f"JSON example, double every brace like {{{{ and }}}}, then save again.",
+                key="error.prompts.unescaped_braces",
+                values={"step": step, "preset": preset, "allowed": allowed},
+            ) from error
 
 
 @router.post("/api/config", dependencies=[Depends(ensure_finite_settings_body)])

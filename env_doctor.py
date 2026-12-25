@@ -67,7 +67,8 @@ _OPTIONAL_ABSENCE_NOTES = {
     "pyannote.audio": "diarization unavailable - see requirements-diarization.txt",
 }
 
-PROBE_SCRIPT = "IMPORT_NAME_OVERRIDES = " + repr(_IMPORT_NAME_OVERRIDES) + "\n" + """
+PROBE_SCRIPT = "IMPORT_NAME_OVERRIDES = " + repr(_IMPORT_NAME_OVERRIDES) + "\nAPP_FOLDER = " + repr(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "app")) + "\n" + """
 import importlib
 import importlib.metadata as md
 import json
@@ -78,6 +79,9 @@ out = {}
 for pkg in packages:
     version = None
     try:
+        if pkg == "qwen-tts":
+            sys.path.insert(0, APP_FOLDER)
+            importlib.import_module("qwen_tts_compat").ensure_qwen_tts_compat()
         mod = importlib.import_module(IMPORT_NAME_OVERRIDES.get(pkg, pkg))
         try:
             version = md.version(pkg)
@@ -109,10 +113,12 @@ def probe_interpreter(python_path: str, packages: List[str], timeout: int = 30) 
     at all (missing/not executable/timed out/bad output)."""
     if not python_path or not os.path.exists(python_path):
         return None
+    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8:surrogateescape"}
     try:
         result = subprocess.run(
             [python_path, "-c", PROBE_SCRIPT, *packages],
-            capture_output=True, text=True, timeout=timeout,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout, env=env,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None

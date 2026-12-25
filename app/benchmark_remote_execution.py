@@ -21,19 +21,20 @@ def run_remote_benchmark_subprocess(command, worker, state, *, timeout, check,
         raise ValueError('Remote benchmark commands require captured text output')
     token = uuid.uuid4().hex
     app_dir = posixpath.dirname(worker[1])
+    ssh_prefix = list(command[:-1])
     supervisor = shlex.join([worker[0], posixpath.join(app_dir, 'benchmark_remote_command.py')])
-    transport = [command[0], command[1], supervisor]
+    transport = [*ssh_prefix, supervisor]
     packet = (json.dumps({'command':worker, 'input':input, 'token':token}) + '\n').encode('utf-8')
     probe_code = (
         'import sys;sys.path.insert(0,sys.argv[1]);'
         'from benchmark_remote_command import get_remote_benchmark_receipt;'
         'p=get_remote_benchmark_receipt(sys.argv[2]);'
         'print("BENCHMARK_RECEIPT="+sys.argv[2] if p.exists() and p.read_text()=="stopped\\n" else "pending")')
-    probe = [command[0], command[1], shlex.join([worker[0], '-c', probe_code, app_dir, token])]
+    probe = [*ssh_prefix, shlex.join([worker[0], '-c', probe_code, app_dir, token])]
     cleanup_code = ('import sys;sys.path.insert(0,sys.argv[1]);'
                     'from benchmark_remote_command import apply_remote_benchmark_receipt_cleanup;'
                     'apply_remote_benchmark_receipt_cleanup(sys.argv[2])')
-    cleanup = [command[0], command[1], shlex.join([worker[0], '-c', cleanup_code, app_dir, token])]
+    cleanup = [*ssh_prefix, shlex.join([worker[0], '-c', cleanup_code, app_dir, token])]
     sender, receiver = socket.socketpair()
     sender.setblocking(False)
     process = None
@@ -102,7 +103,7 @@ def run_remote_benchmark_subprocess(command, worker, state, *, timeout, check,
                         state.setdefault('logs', []).append('Remote benchmark connection ended without shutdown acknowledgment; retaining the task until its owner receipt is verified.')
                     while not confirmed:
                         try:
-                            receipt = subprocess.run(probe, capture_output=True, text=True,
+                            receipt = subprocess.run(probe, capture_output=True, encoding='utf-8', errors='replace',
                                                      timeout=15, env=kwargs.get('env'))
                             confirmed = receipt.returncode == 0 and 'BENCHMARK_RECEIPT=' + token in receipt.stdout.splitlines()
                         except (OSError, subprocess.TimeoutExpired):
@@ -112,7 +113,7 @@ def run_remote_benchmark_subprocess(command, worker, state, *, timeout, check,
                     # A separate post-confirmation command is essential: a
                     # lost receipt-query reply must leave its proof recoverable.
                     try:
-                        removed = subprocess.run(cleanup, capture_output=True, text=True,
+                        removed = subprocess.run(cleanup, capture_output=True, encoding='utf-8', errors='replace',
                                                  timeout=15, env=kwargs.get('env'))
                         if removed.returncode:
                             state.setdefault('logs', []).append('Remote shutdown was verified; receipt cleanup failed. Check the worker host for retained diagnostics.')

@@ -16,7 +16,7 @@ PDNC: quotes marked in running text, a character list WITH aliases, a
 three-step instruction, and the previous chunk's predictions as context.
 
 - aliases:     roster line carries each character's aliases
-               ("HARUHIRO (also: HARU)").
+               ("VELLORAN (also: VELL)").
 - passage:     the window is shown as running text with SPOKEN lines
                marked |n|"..."|n| instead of a JSON list of entries.
 - incremental: the speakers decided for the previous window are shown
@@ -90,8 +90,8 @@ MICHEL2_SYSTEM = (
     "HOW TO DECIDE A SPOKEN LINE, in this order:\n"
     "1. A speech tag names the speaker: \"...\" said X / X asked / X's voice. A tag in "
     "the narration right before or right after a line belongs to that line.\n"
-    "2. A name inside the line is usually the LISTENER, not the speaker (\"Yes, Ranta.\" "
-    "is said TO Ranta). Pick someone else who is present.\n"
+    "2. A name inside the line is usually the LISTENER, not the speaker (\"Yes, Tovin.\" "
+    "is said TO Tovin). Pick someone else who is present.\n"
     "3. With no tag, use what the line says: who knows this, wants this, talks like this, "
     "or is answering the previous line.\n"
     "4. Do not assume speakers strictly alternate; the same person often continues.\n"
@@ -421,16 +421,27 @@ def resolve_attribution_preset(config):
     return variant, None, variant
 
 
-def validate_preset_texts(variant, texts):
+def validate_preset_texts(variant, texts, *, check_braces=True):
     """-> an error message, or None. The default shape's user text is a
     template the pipeline fills; without both placeholders the model would
-    never see the roster or the entries."""
+    never see the roster or the entries, and unescaped braces break str.format.
+
+    A save passes check_braces=False: get_prompt_templates_to_check already
+    judged the new text, and text that is saved already must not block it."""
     if variant == "default" or variant in ("aliases", "incremental", "continuity"):
         user = (texts or {}).get("user") or ""
-        if user.strip() and ("{roster}" not in user or "{batch}" not in user):
-            return ("For the default-shaped prompts the user text is a template and must keep "
-                    "the {roster} and {batch} placeholders - that is where the pipeline puts "
-                    "the character list and the entries.")
+        if user.strip():
+            if "{roster}" not in user or "{batch}" not in user:
+                return ("For the default-shaped prompts the user text is a template and must keep "
+                        "the {roster} and {batch} placeholders - that is where the pipeline puts "
+                        "the character list and the entries.")
+            if not check_braces:
+                return None
+            from experimental_prompts import PromptTemplateBraceError, validate_prompt_template_braces
+            try:
+                validate_prompt_template_braces(user, ("roster", "batch"), step="Step 2", preset=str(variant))
+            except PromptTemplateBraceError as error:
+                return str(error)
     return None
 
 

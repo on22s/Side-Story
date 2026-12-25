@@ -4,19 +4,19 @@ Integration is inside the Result/export workflow, not a disconnected CLI.
 
 ## Flow
 
-1. Editor `Merge All` publishes `cloned_audiobook.mp3` exactly as before.
+1. Editor **Batch & Tools**, **Merge to MP3** publishes `cloned_audiobook.mp3` exactly as before.
    Ordinary exports unchanged and never disclose book text.
 2. Result tab disclosures (opt-in):
    - **Read-along sidecar**: builds a bounded JSON sidecar bound to a
-     freshly encoded MP3 (see Audio authority below). No Merge All is
-     needed first — the build makes its own MP3 from current Editor
+     freshly encoded MP3 (see Audio authority below). No **Merge to MP3** is
+     needed first: the build makes its own MP3 from current Editor
      rows and current settings. User explicitly chooses "Include book
      text" (default off: timings/sections only). Download sidecar +
      matching MP3 + standalone player. Local player runs outside
      Editor with only the audio + sidecar files.
    - **EPUB 3 read-aloud**: builds a source-preserving EPUB 3 with
      SMIL Media Overlays from a fresh MP3 encode, using the retained
-     original EPUB. No Merge All is needed first. Fails closed with
+     original EPUB. No **Merge to MP3** is needed first. Fails closed with
      editor text when no synchronization can be justified.
 3. Both builds are owned background tasks (`readalong_sidecar`,
    `readaloud_epub`) in `process_state`. Sidecar and chunk timing use CPU;
@@ -127,7 +127,8 @@ snapshot separately guards the original TXT identity.
   with script extraction (`app/ruby_text.py`): a kana reading is spoken in
   place of its base, any other reading is dropped, `<rp>` is never spoken.
   A paragraph whose spoken ruby differs from its characters is highlighted
-  whole in Qwen mode.
+  whole in Qwen mode. Versions before #4019 spoke the base if the reading was in
+  decomposed Unicode (`か` + U+3099 for `が`). A script from one of them still exports.
 - Script extraction, `load_epub` and read-along share one set of rules for the
   text of a chapter. In `application/xhtml+xml`, tag names are case-sensitive, so
   `<P>` is no paragraph (#3298). Only `BR`, `SCRIPT`, `STYLE` and `TITLE` keep their
@@ -138,6 +139,14 @@ snapshot separately guards the original TXT identity.
   `<h:title>` is an unknown element there and its text is read. The exported
   chapter is XHTML, so it gets the letter case that HTML5 gives SVG and MathML names,
   such as `viewBox` (#3655).
+- `epub_html5.py` converts a `text/html` chapter to XHTML before script extraction,
+  `load_epub`, and read-along read it, so they agree on badly nested tags (#3756, #3758).
+  XHTML matches the names in a stylesheet by case, and HTML doesn't. The export therefore
+  writes the tag and attribute names in selectors in small letters. It changes a copy of
+  a linked stylesheet, because other chapters can use the original (#3651). If the script
+  doesn't fit the converted chapters, the export reads the book again without the
+  conversion, so a script from an older version of the app still exports. For a chapter
+  that isn't converted, see `epub-extraction-report.md`.
 - A TOC title that script extraction inserted (the chapter body has no
   heading matching it) is spoken but has no element to highlight: when the
   text at that point fails to match and the chunk there is exactly that
@@ -466,11 +475,12 @@ semantic sentence.
   Legacy 7-key and v2 receipts keep existing semantics; arbitrary
   extra receipt keys are rejected.
 - **Install (isolated, explicit).** The main app keeps its pins
-  (transformers 4.57.3); nothing downloads during a build. To enable
+  (see `app/requirements.txt`); nothing downloads during a build. To enable
   Qwen: create a Python 3.12 venv (`qwen-env/`), install per-platform
   torch, then `pip install -r app/requirements-qwen.txt`, then
+  `pip install --no-deps qwen-asr==0.0.6`, then
   download the model ONCE with the hf CLI:
-  `pip install -U "huggingface_hub[cli]"` +
+  `pip install -U "huggingface_hub[cli]<1"` +
   `hf download Qwen/Qwen3-ForcedAligner-0.6B --local-dir models/Qwen3-ForcedAligner-0.6B`,
   or set `ALEXANDRIA_QWEN_MODEL` to a local directory (and
   `ALEXANDRIA_QWEN_PYTHON` to an explicit interpreter). Capability comes
