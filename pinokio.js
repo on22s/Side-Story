@@ -155,13 +155,14 @@ module.exports = {
           { cwd: path.resolve(__dirname, "app"), timeout: 10000, killSignal: "SIGKILL", maxBuffer: 1024 * 1024, windowsHide: true }
         )
         return (stdout || "").split(/\r?\n/).some(line => line.trim() === APP_ENV_READY_TOKEN)
-      } catch (_) {
-        return false
+      } catch (error) {
+        // A slow disk is not a broken environment: a stopped probe proves nothing, so keep Start.
+        return error.killed === true
       }
     }
     const moving = info.exists("app/.env-next")
     const preparing = info.exists(".preparer_env-next")
-    const ready = moving || await canStartApp()
+    const ready = await canStartApp()
     const start = {
       default: ready,
       icon: "fa-solid fa-power-off",
@@ -188,7 +189,7 @@ module.exports = {
       items.push({
         default: true,
         icon: "fa-solid fa-triangle-exclamation",
-        text: "Finish installation",
+        text: moving ? "Finish the Python update" : "Finish installation",
         href: "install.js"
       }, start)
     }

@@ -82,7 +82,7 @@ Pinokio を使わずに Windows にインストールした場合は、[Python 3
 今回の更新で追加されたユーザー向けの変更です。
 
 - **Python 3.14 環境への移行と Python 3.10 / 3.11 通知：** Pinokio のインストールと更新で、古い環境の隣に Python 3.14 環境（Intel Mac は 3.12）を作成・確認してから切り替えるようになりました。本・声・設定はそのまま保たれ、Voice Tools 導入済み環境では `llama_cpp` の保持と `preparer_env` の移行も行います。最低サポートバージョンは Python 3.12 となり、3.10 / 3.11 でも起動を続けつつ、2027年2月28日 以降の更新で 3.12 以上が必要になる可能性がある旨を表示します。停止やクラッシュ後の回復と、**Start** 表示前の起動可能性チェックも強化しました。
-- **Transformers 5、セキュリティ更新、非 root Docker：** Python 3.11 以上の環境を Transformers 5.27.1（`qwen-tts` 互換レイヤー付き）、Pillow 13.0.0、DOMPurify 3.5.2、Marked 18.4.4、`llama-cpp-python` 0.3.38 へ更新し、未使用の `gradio` と `orjson` の導入をやめました（`qwen-tts==0.1.1` は `--no-deps` で導入）。Docker イメージは非 root ユーザー `alexandria` で実行し、ヘルスチェック、起動時の librosa キャッシュ作成、設定可能な `ALEXANDRIA_PYTORCH` ビルド引数を追加しました。
+- **Transformers 5、セキュリティ更新、非 root Docker：** Python 3.11 以上の環境を Transformers 5.27.1（`qwen-tts` 互換レイヤー付き）、Pillow 13.0.0、DOMPurify 3.5.2、Marked 18.4.4、`llama-cpp-python` 0.3.38 へ更新し、未使用の `gradio` と `orjson` の導入をやめました（`qwen-tts==0.1.1` は `--no-deps` で導入）。Docker イメージは非 root ユーザー `alexandria` でアプリを実行し、ヘルスチェック、起動時の librosa キャッシュ作成、設定可能な `ALEXANDRIA_PYTORCH` ビルド引数を追加しました。
 - **UI クラフト刷新：** アニメーション付きピクセルマスコットとテーマごとの長時間ジョブシーン、全 8 テーマ対応の 7 種類の Hybrid Craft 進捗バー、テーマ別の細かな操作フィードバックを追加し、フロントエンドのポーリングと多言語表示の安全性を高めました。
 - **EPUB HTML5 解析と引用・読み上げ規則の拡充：** 隔離した `selectolax` HTML5 ヘルパーで整形の乱れた `text/html` EPUB 章を解析し、本ごとの引用符スタイル、長い英国式会話、日中韓のストレート閉じ引用符、スクリプト生成の CJK スキップ、看板・場面転換・小数・斜体・ダッシュの読み上げに対応しました。
 - **Voice Lab・Preparer・配役・回復の改善：** Voice Lab の学習・テスト・試聴をデータセットの言語に合わせ、スクリプトレビューで同一人物の表記を統合しても完成済み音声を保持します。分割配役構築での本文に基づく確認質問、壊れた配役や保存済み本 1 件からの回復、`docs/guides/` の切り替え回復ガイド、スナップショット・外部 TTS URL・Windows ファイル処理・Linux AMD ビルドの安全強化を追加しました。
@@ -189,7 +189,7 @@ Windowsは `app\env\Scripts\python.exe`、Dockerはこの4つのPython CLIに `p
 
 ### Docker（NVIDIA GPU）
 
-[Docker](https://docs.docker.com/get-docker/)と[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html)が必要です。GTX 900 または GTX 10 カードを使う場合は、ビルド前に `docker-compose.yml` と同じフォルダーの `.env` ファイルに `ALEXANDRIA_PYTORCH=2.14.1-cuda12.6` と書いてください（RTX 50 ではそのイメージが動作しないため設定しないでください）。コンテナーは非 root ユーザー `alexandria`（UID/GID 1000）で実行し、ヘルスチェックと起動時の librosa キャッシュ作成を行います。
+[Docker](https://docs.docker.com/get-docker/)と[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html)が必要です。GTX 900 または GTX 10 カードを使う場合は、ビルド前に `docker-compose.yml` と同じフォルダーの `.env` ファイルに `ALEXANDRIA_PYTORCH=2.14.1-cuda12.6` と書いてください（RTX 50 ではそのイメージが動作しないため設定しないでください）。コンテナーは非 root ユーザー `alexandria`（UID/GID 1000）でアプリを実行し、ヘルスチェックと起動時の librosa キャッシュ作成を行います。
 
 ```bash
 git clone https://github.com/on22s/Side-Story.git
@@ -199,7 +199,7 @@ docker compose up --build
 
 `http://localhost:4200` を開きます。TTSは初回取得して `/alexandria/cache/huggingface` にマウントされたDocker volumeに保持します。ユーザーデータはプロジェクトへのbind mountで保持します。標準イメージは基本実行環境のみで、ネイティブVoice Tools／preparer_envは含みません。
 
-更新前に `data/` 全体を保存し、同じプロジェクトとモデルキャッシュを維持します。変更可能状態は `ALEXANDRIA_DATA_DIR=/alexandria/runtime` と `./data/runtime` に対応します。既存 `data/uploads`、`data/scripts`、`data/designed_voices`、`data/clone_voices`、`data/lora_models`、`data/lora_datasets`、`data/dataset_builder`、`data/output` はruntimeの対応位置にマウントし、ホストデータ移動は不要です。旧コンテナーパス `/alexandria/scripts`、`/alexandria/voicelines`、`/alexandria/app/uploads` はシンボリックリンクです。設定は `ALEXANDRIA_CONFIG_PATH=/alexandria/config/config.json` と `./data/config`。独自docker runでもruntimeとconfig両方を永続化します。
+更新前に `data/` 全体を保存し、同じプロジェクトとモデルキャッシュを維持します。変更可能状態は `ALEXANDRIA_DATA_DIR=/alexandria/runtime` と `./data/runtime` に対応します。既存 `data/uploads`、`data/scripts`、`data/designed_voices`、`data/clone_voices`、`data/lora_models`、`data/lora_datasets`、`data/dataset_builder`、`data/output` はruntimeの対応位置にマウントし、ホストデータ移動は不要です。コンテナーは、`data/` とモデルキャッシュのボリュームの所有者をユーザー `alexandria`（UID/GID 1000）に変更するときだけ root で動作し、その後はこのユーザーでアプリを実行します。`data/` が大きい場合、更新後の最初の起動に時間がかかることがあります。Linux で自分のユーザー ID が 1000 でない場合、ホスト側でこれらのファイルを変更するには `sudo` が必要です。旧コンテナーパス `/alexandria/scripts`、`/alexandria/voicelines`、`/alexandria/app/uploads` はシンボリックリンクです。設定は `ALEXANDRIA_CONFIG_PATH=/alexandria/config/config.json` と `./data/config`。独自docker runでもruntimeとconfig両方を永続化します。
 
 #### ネットワーク
 

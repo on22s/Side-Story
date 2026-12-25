@@ -80,7 +80,7 @@
 本次更新新增的用户可见变更：
 
 - **Python 3.14 运行环境与 Python 3.10/3.11 提示**：Pinokio 安装与更新会在旧环境旁创建 Python 3.14 环境（Intel Mac 为 3.12），检查通过后再切换，不影响书籍、声音和设置。已安装 Voice Tools 的用户会自动保留 `llama_cpp` 并迁移 `preparer_env`。最低支持版本调整为 Python 3.12；仍在 Python 3.10/3.11 上运行的应用可以继续启动，并提示 2027年2月28日 之后发布的新版本才可能需要 Python 3.12 及以上版本。启动器在停止或崩溃后也能安全恢复，并在显示 **Start** 之前检查应用环境是否可用。
-- **Transformers 5、内置安全更新与非 root Docker**：Python 3.11 及以上环境升级到 Transformers 5.27.1（附 `qwen-tts` 兼容层）、Pillow 13.0.0、DOMPurify 3.5.2、Marked 18.4.4 和 `llama-cpp-python` 0.3.38，移除未使用的 `gradio` 与 `orjson`（以 `--no-deps` 安装 `qwen-tts==0.1.1`）。Docker 镜像改为非 root 用户 `alexandria` 运行，新增健康检查、启动时 librosa 缓存预热及可配置的 `ALEXANDRIA_PYTORCH` 构建参数。
+- **Transformers 5、内置安全更新与非 root Docker**：Python 3.11 及以上环境升级到 Transformers 5.27.1（附 `qwen-tts` 兼容层）、Pillow 13.0.0、DOMPurify 3.5.2、Marked 18.4.4 和 `llama-cpp-python` 0.3.38，移除未使用的 `gradio` 与 `orjson`（以 `--no-deps` 安装 `qwen-tts==0.1.1`）。Docker 镜像改为以非 root 用户 `alexandria` 运行应用，新增健康检查、启动时 librosa 缓存预热及可配置的 `ALEXANDRIA_PYTORCH` 构建参数。
 - **界面工艺更新**：新增动态像素吉祥物与匹配主题的长任务像素场景、适配全部八套主题的七种 Hybrid Craft 进度条、细腻的交互反馈，以及更稳健的前端轮询与多语言界面处理。
 - **EPUB HTML5 解析与更丰富的引号和朗读规则**：通过隔离的 `selectolax` HTML5 助手解析不规范的 `text/html` EPUB 章节，按每本书自身的引号风格解析对话，支持长篇英式对白、中日韩直引号闭合、脚本生成中的 CJK 跳过选项，并改进标牌、场景分隔、小数、斜体和破折号的朗读效果。
 - **Voice Lab、Preparer、阵容与恢复改进**：Voice Lab 的训练、测试与试听自动匹配数据集语言；脚本审校合并同一角色的不同拼写时保留已完成音频；分段构建阵容时结合原文段落提问，并在单条阵容或已保存书籍损坏时正常恢复；在 `docs/guides/` 中提供切书恢复指南，并加固快照、外部 TTS URL、Windows 文件访问和 Linux AMD 构建。
@@ -210,9 +210,9 @@ cd Side-Story
 docker compose up --build
 ```
 
-需要 [Docker](https://docs.docker.com/get-docker/) 和 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html)。如使用 GTX 900 或 GTX 10 显卡，构建前请在 `docker-compose.yml` 同目录的 `.env` 文件中写入 `ALEXANDRIA_PYTORCH=2.14.1-cuda12.6`（RTX 50 请勿使用该设置，该镜像不支持 RTX 50）。容器以非 root 用户 `alexandria`（UID/GID 1000）运行，内置健康检查并在启动时预热 librosa 缓存。Web UI 地址为 `http://localhost:4200`。TTS 模型首次使用时下载并缓存到挂载于 `/alexandria/cache/huggingface` 的 Docker 卷，用户数据通过绑定挂载保存在项目目录。
+需要 [Docker](https://docs.docker.com/get-docker/) 和 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html)。如使用 GTX 900 或 GTX 10 显卡，构建前请在 `docker-compose.yml` 同目录的 `.env` 文件中写入 `ALEXANDRIA_PYTORCH=2.14.1-cuda12.6`（RTX 50 请勿使用该设置，该镜像不支持 RTX 50）。容器以非 root 用户 `alexandria`（UID/GID 1000）运行应用，内置健康检查并在启动时预热 librosa 缓存。Web UI 地址为 `http://localhost:4200`。TTS 模型首次使用时下载并缓存到挂载于 `/alexandria/cache/huggingface` 的 Docker 卷，用户数据通过绑定挂载保存在项目目录。
 
-升级前备份 `data/`，保留原项目目录及模型缓存卷。新状态使用 `ALEXANDRIA_DATA_DIR=/alexandria/runtime`，挂载自 `./data/runtime`。原有 `data/uploads`、`data/scripts`、`data/designed_voices`、`data/clone_voices`、`data/lora_models`、`data/lora_datasets`、`data/dataset_builder` 和 `data/output` 仍挂载到对应运行时目录，无需移动宿主机数据。更多路径兼容细节见[英文 Docker 说明](README.md#docker-data-and-upgrades)。
+升级前备份 `data/`，保留原项目目录及模型缓存卷。新状态使用 `ALEXANDRIA_DATA_DIR=/alexandria/runtime`，挂载自 `./data/runtime`。原有 `data/uploads`、`data/scripts`、`data/designed_voices`、`data/clone_voices`、`data/lora_models`、`data/lora_datasets`、`data/dataset_builder` 和 `data/output` 仍挂载到对应运行时目录，无需移动宿主机数据。容器仅在启动时以 root 身份将 `data/` 和模型缓存卷的所有权交给用户 `alexandria`（UID/GID 1000），随后以该用户运行应用。如果 `data/` 较大，升级后的首次启动可能需要更长时间。在 Linux 上，如果你自己的用户 ID 不是 1000，则需要使用 `sudo` 才能在宿主机上修改这些文件。更多路径兼容细节见[英文 Docker 说明](README.md#docker-data-and-upgrades)。
 
 默认镜像包含命令行脚本，但不构建原生 Voice Tools，也不创建 `preparer_env`。准备数据集时需通过 `ALEXANDRIA_PREPARER_PYTHON` 指定另行配置的解释器；普通有声书生成不受影响。原生 LLM 服务的 shell 启动器面向准备好的 Linux 仓库环境，不适用于基础 Docker 镜像。
 

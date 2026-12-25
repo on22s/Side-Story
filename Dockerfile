@@ -82,7 +82,13 @@ ENV NUMBA_CACHE_DIR=/alexandria/cache/numba
 ENV TORCH_HOME=/alexandria/cache/torch
 EXPOSE 4200
 
-USER alexandria
+# The app runs as alexandria, but the container starts as root. Docker makes the
+# host folders of docker-compose.yml as root if they are missing, and older images
+# ran as root and wrote books, settings and models as root. alexandria could write
+# to neither. So give the mounted folders to alexandria first (a link is not
+# followed), then drop root and run CMD. This is not a script file, because a
+# checkout on Windows can give one CRLF line ends, and sh cannot run that.
+ENTRYPOINT ["sh", "-c", "if [ \"$(id -u)\" = 0 ]; then find /alexandria/runtime /alexandria/config /alexandria/cache ! -user alexandria -exec chown -h alexandria:alexandria {} + || echo 'Some data folders could not be given to the user alexandria (UID 1000).' >&2; export HOME=/var/lib/alexandria; exec setpriv --reuid=alexandria --regid=alexandria --init-groups \"$@\"; fi; exec \"$@\"", "entrypoint"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
     CMD ["python", "-c", "import base64, os, sys, urllib.request; port = os.environ.get('ALEXANDRIA_PORT') or '4200'; req = urllib.request.Request(f'http://127.0.0.1:{port}/api/status/version'); pw = os.environ.get('ALEXANDRIA_AUTH_PASSWORD', ''); req.add_header('Authorization', 'Basic ' + base64.b64encode((os.environ.get('ALEXANDRIA_AUTH_USERNAME', 'alexandria') + ':' + pw).encode('utf-8')).decode('ascii')) if pw else None; opener = urllib.request.build_opener(urllib.request.ProxyHandler({})); resp = opener.open(req, timeout=4); code = resp.status; resp.close(); sys.exit(0 if code == 200 else 1)"]
