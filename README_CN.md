@@ -80,7 +80,7 @@
 本次更新新增的用户可见变更：
 
 - **Python 3.14 运行环境与 Python 3.10/3.11 提示**：Pinokio 安装与更新会在旧环境旁创建 Python 3.14 环境（Intel Mac 为 3.12），检查通过后再切换，不影响书籍、声音和设置。已安装 Voice Tools 的用户会自动保留 `llama_cpp` 并迁移 `preparer_env`。最低支持版本调整为 Python 3.12；仍在 Python 3.10/3.11 上运行的应用可以继续启动，并提示 2027年2月28日 之后发布的新版本才可能需要 Python 3.12 及以上版本。启动器在停止或崩溃后也能安全恢复，并在显示 **Start** 之前检查应用环境是否可用。
-- **Transformers 5、内置安全更新与非 root Docker**：Python 3.11 及以上环境升级到 Transformers 5.27.1（附 `qwen-tts` 兼容层）、Pillow 13.0.0、DOMPurify 3.5.2、Marked 18.4.4 和 `llama-cpp-python` 0.3.38，移除未使用的 `gradio` 与 `orjson`（以 `--no-deps` 安装 `qwen-tts==0.1.1`）。Docker 镜像改为以非 root 用户 `alexandria` 运行应用，新增健康检查、启动时 librosa 缓存预热及可配置的 `ALEXANDRIA_PYTORCH` 构建参数。
+- **Transformers 5、内置安全更新与非 root Docker**：Python 3.11 及以上环境（Intel Mac 除外，仍保持 Transformers 4.57.3）升级到 Transformers 5.27.1（附 `qwen-tts` 兼容层）、Pillow 13.0.0、DOMPurify 3.5.2、Marked 18.4.4 和 `llama-cpp-python` 0.3.38，移除未使用的 `gradio` 与 `orjson`（以 `--no-deps` 安装 `qwen-tts==0.1.1`）。Docker 镜像改为以非 root 用户 `alexandria` 运行应用，新增健康检查、启动时 librosa 缓存预热及可配置的 `ALEXANDRIA_PYTORCH` 构建参数。
 - **界面工艺更新**：新增动态像素吉祥物与匹配主题的长任务像素场景、适配全部八套主题的七种 Hybrid Craft 进度条、细腻的交互反馈，以及更稳健的前端轮询与多语言界面处理。
 - **EPUB HTML5 解析与更丰富的引号和朗读规则**：通过隔离的 `selectolax` HTML5 助手解析不规范的 `text/html` EPUB 章节，按每本书自身的引号风格解析对话，支持长篇英式对白、中日韩直引号闭合、脚本生成中的 CJK 跳过选项，并改进标牌、场景分隔、小数、斜体和破折号的朗读效果。
 - **Voice Lab、Preparer、阵容与恢复改进**：Voice Lab 的训练、测试与试听自动匹配数据集语言；脚本审校合并同一角色的不同拼写时保留已完成音频；分段构建阵容时结合原文段落提问，并在单条阵容或已保存书籍损坏时正常恢复；在 `docs/guides/` 中提供切书恢复指南，并加固快照、外部 TTS URL、Windows 文件访问和 Linux AMD 构建。
