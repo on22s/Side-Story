@@ -1,15 +1,20 @@
 import json
 import asyncio
+from collections.abc import Mapping
 import contextvars
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, nullcontext
+import copy
+import errno
 import functools
 import logging
 import math
 import os
+from pathlib import PureWindowsPath
 import queue
 import re
 import signal
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -37,6 +42,7 @@ from audio_generation_owner import (AUDIO_GENERATION_CANCELLED, AudioGenerationC
 from project import ProjectManager
 from config_settings import load_app_config
 from diagnostics import redact_text
+from link_check import is_link_or_junction
 from utils import (atomic_json_write, get_app_config_path, get_app_storage_path, get_runtime_data_dir,
                    is_generic_speaker, is_path_inside, safe_load_json,
                    secure_filename)
@@ -46,7 +52,9 @@ from hf_utils import fetch_builtin_manifest, get_local_builtin_manifest, is_adap
 from run_history import finish_run, prune_runs, record_artifact, start_run
 from experiments.gpu_guard import acquire_gpu_lock, release_gpu_lock
 from task_ownership import (acquire_task_lease, ensure_startup_recovery, get_task_resource_path,
-                            ensure_task_resources_available, TaskOwnershipBusy)
+                            ensure_task_resources_available, TaskAdmissionBusy, TaskOwnershipBusy,
+                            TaskResourceBusy)
+from file_access import get_file_refusal, get_task_failure_text
 from review_startup import (get_exception_evidence, get_safe_command_line, get_safe_error,
                             get_safe_file_name, record_failure)
 from windows_subprocess_owner import WindowsOwnerCleanupError
@@ -82,6 +90,19 @@ async def handle_app_error(_request, exc: AppError):
     return JSONResponse(status_code=exc.status_code, content=body, headers=exc.headers)
 
 
+def get_app_error_with_status(exc: AppError, status_code: int) -> AppError:
+    """Return a copy of an AppError with a new HTTP status code and all metadata intact."""
+    headers = dict(exc.headers) if isinstance(exc.headers, Mapping) and exc.headers else None
+    return AppError(
+        status_code,
+        copy.deepcopy(exc.detail),
+        key=exc.message_key,
+        values=copy.deepcopy(exc.message_values) if exc.message_values else None,
+        headers=headers,
+        data=copy.deepcopy(exc.data) if exc.data else None,
+    )
+
+
 @contextmanager
 def mark_expected_probe_response(*, expected: bool = True):
     """Keep an empty probe's HTTP response without treating it as a diagnostic failure."""
@@ -102,22 +123,126 @@ def _warn_corrupted_json(kind: str, path: str, action: str, e: Exception) -> Non
     logger.warning(f"Corrupted {kind} at {get_safe_file_name(path)}, {action}: {reason}")
 
 
+class ManifestStorageError(ValueError):
+    """Raised when a voice manifest cannot be read or validated for an update."""
+
+
+def _reject_json_constant(token: str):
+    raise ValueError(f"Invalid JSON constant: {token}")
+
+
+def _open_regular_manifest_bytes(path) -> bytes:
+    """Read a regular non-link manifest file without blocking on FIFOs."""
+    if is_link_or_junction(path):
+        raise OSError(errno.ELOOP, "Manifest must not be a symlink or junction", path)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "Manifest must be a regular file", path)
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            return handle.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _is_invalid_manifest_string(text: str) -> bool:
+    if text.isascii():
+        return False
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return True
+    return False
+
+
+def _has_invalid_manifest_json(value, max_depth: int = 128) -> bool:
+    stack = [(value, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if isinstance(current, dict):
+            if depth >= max_depth:
+                return True
+            for key, child in current.items():
+                if isinstance(key, str) and _is_invalid_manifest_string(key):
+                    return True
+                if isinstance(child, (dict, list)):
+                    stack.append((child, depth + 1))
+                elif isinstance(child, float) and not math.isfinite(child):
+                    return True
+                elif isinstance(child, str) and _is_invalid_manifest_string(child):
+                    return True
+        elif isinstance(current, list):
+            if depth >= max_depth:
+                return True
+            for child in current:
+                if isinstance(child, (dict, list)):
+                    stack.append((child, depth + 1))
+                elif isinstance(child, float) and not math.isfinite(child):
+                    return True
+                elif isinstance(child, str) and _is_invalid_manifest_string(child):
+                    return True
+        elif isinstance(current, float) and not math.isfinite(current):
+            return True
+        elif isinstance(current, str) and _is_invalid_manifest_string(current):
+            return True
+    return False
+
+
 def _load_manifest(path, *, for_update=False, record_diagnostics=True):
     """Allow read-only fallback, but never replace an unreadable roster."""
     if for_update:
         try:
-            with open(path, "r", encoding="utf-8") as handle:
-                entries = json.load(handle)
+            raw = _open_regular_manifest_bytes(path)
+            entries = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
         except FileNotFoundError:
             entries = []
-        if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
-            raise ValueError(f"Cannot update malformed voice manifest: {path}")
+        except (OSError, ValueError, RecursionError) as error:
+            if get_file_refusal(error, path) is not None:
+                raise  # in use, read-only or too deep, not damaged: the app names the reason (#3838)
+            _warn_corrupted_json("voice manifest", path, "refusing update", error)
+            raise ManifestStorageError(
+                "Voice manifest is unreadable or corrupt; repair it before making changes."
+            ) from error
+        if (
+            not isinstance(entries, list)
+            or any(not isinstance(entry, dict) for entry in entries)
+            or _has_invalid_manifest_json(entries)
+        ):
+            logger.warning("Refusing update on malformed voice manifest %s", get_safe_file_name(path))
+            raise ManifestStorageError(
+                "Voice manifest is unreadable or corrupt; repair it before making changes."
+            )
     else:
+        # The LoRA library loads its list here, adds a row and saves it. An empty
+        # answer for a list that json accepts would erase every other voice.
         entries = safe_load_json(path, default=[], record_diagnostics=record_diagnostics)
     valid = [entry for entry in entries if isinstance(entry, dict)]
     if len(valid) != len(entries):
         logger.warning("Ignoring malformed entries in manifest %s", get_safe_file_name(path))
     return valid
+
+
+def _get_listable_voice_rows(path):
+    """-> the rows of a voice manifest that a list route can send. Never save this answer."""
+    try:
+        entries = safe_load_json(path, default=[], content=_open_regular_manifest_bytes(path))
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, RecursionError) as error:
+        _warn_corrupted_json("voice manifest", path, "using empty list", error)
+        return []
+    rows = [entry for entry in entries if isinstance(entry, dict) and not _has_invalid_manifest_json(entry)]
+    if len(rows) != len(entries):
+        logger.warning("Ignoring malformed entries in manifest %s", get_safe_file_name(path))
+    return rows
 
 
 def _load_builtin_lora_manifest(*, refresh=True):
@@ -289,6 +414,15 @@ def _get_code_point_text(name: str, first_difference: int) -> str:
     return " ".join((["…"] if start else []) + points + (["…"] if end < len(name) else []))
 
 
+def _get_first_difference(names) -> int:
+    """The position where these names first differ, or the length of the shortest one."""
+    first, last = min(names), max(names)
+    for position, char in enumerate(first):
+        if char != last[position]:
+            return position
+    return len(first)
+
+
 def get_member_spelling_list(names: list) -> str:
     """The `{members}` value of the doubled-member 409 (#2717).
 
@@ -308,7 +442,7 @@ def get_member_spelling_list(names: list) -> str:
         label = json.dumps(text, ensure_ascii=False) + ("…" if text != name else "")
         group = alike[get_look_alike_key(text)]
         if len(group) > 1:
-            first_difference = len(os.path.commonprefix(sorted(group)))
+            first_difference = _get_first_difference(group)
             points = _get_code_point_text(name, first_difference)
             peers = [peer for peer in names[:_MAX_LISTED_MEMBERS]
                      if peer != name and peer in group]
@@ -316,7 +450,7 @@ def get_member_spelling_list(names: list) -> str:
                 # Equal windows can hide a later difference or a repeated
                 # suffix. Show each first mismatch, numbered from 1. An
                 # empty set marks a name that ends before that position.
-                offsets = sorted({len(os.path.commonprefix([name, peer])) for peer in peers})
+                offsets = sorted({_get_first_difference([name, peer]) for peer in peers})
                 points = " ".join(f"{i + 1}=U+{ord(name[i]):04X}" if i < len(name)
                                   else f"{i + 1}=∅" for i in offsets)
             label += " (" + points + ")"
@@ -324,6 +458,59 @@ def get_member_spelling_list(names: list) -> str:
     if len(names) > _MAX_LISTED_MEMBERS:
         labels.append(f"… +{len(names) - _MAX_LISTED_MEMBERS}")
     return ", ".join(labels)
+
+
+def _has_readable_history(member) -> bool:
+    """Whether the known labels and the books of a saved library member can be read."""
+    return (isinstance(member, dict) and isinstance(member.get("known_as") or [], (list, str, dict))
+            and isinstance(member.get("assignments") or {}, dict))
+
+
+def _is_readable_member(member) -> bool:
+    """Whether the lists and the matching can read a saved library member."""
+    if not (_has_readable_history(member) and isinstance(member.get("name") or "", str)):
+        return False
+    config = member.get("config") or {}
+    if not isinstance(config, dict):
+        return False
+    from voice_config_store import ensure_voice_config_storable
+    from voice_manifest import validate_adapter_name
+    try:
+        ensure_voice_config_storable(member)  # an answer cannot carry what a file cannot
+        if config.get("adapter_id") not in (None, ""):
+            validate_adapter_name(config["adapter_id"])
+    except ValueError:
+        return False
+    return True
+
+
+def get_library_member_name(key: str, member) -> str:
+    """The name that the user sees for a library member, also for a damaged one."""
+    name = member.get("name") if isinstance(member, dict) else None
+    return (name if name and isinstance(name, str) else key).encode("utf-8", "replace").decode("utf-8")
+
+
+def is_damaged_cast(cast) -> bool:
+    """Whether a saved cast has no readable set of members."""
+    return not (isinstance(cast, dict) and isinstance(cast.get("members", {}), dict))
+
+
+def require_readable_cast(lib: dict, cast_name: str) -> None:
+    """Refuse to use or change a cast without a readable set of members, and name it (#3743)."""
+    if is_damaged_cast(lib["casts"][cast_name]):
+        raise AppError(409, f'The saved cast "{cast_name}" is damaged. Delete it on the Voices tab, then create it again.',
+                       key="error.voice.cast_settings_damaged", values={"cast": cast_name})
+
+
+def get_library_pool(lib: dict, cast_name: Optional[str] = None) -> Tuple[dict, dict]:
+    """-> (the members that can be read, {key: name} of the damaged ones) of a cast, or of the shared pool.
+
+    Every list and every matching reads the library through this, so that one
+    damaged member never hides the others (#3743)."""
+    cast = {"members": lib.get("shared", {})} if cast_name is None else lib["casts"][cast_name]
+    pool = {} if is_damaged_cast(cast) else cast.get("members", {})
+    readable = {key: member for key, member in pool.items() if _is_readable_member(member)}
+    return readable, {key: get_library_member_name(key, member) for key, member in pool.items() if key not in readable}
 
 
 def get_stored_member_key(pool: dict, key: str) -> str:
@@ -334,7 +521,7 @@ def get_stored_member_key(pool: dict, key: str) -> str:
     identity = get_cast_member_identity(key)
     found = sorted(k for k in pool if get_cast_member_identity(k) == identity)
     if len(found) > 1:
-        members = get_member_spelling_list([str(pool[k].get("name", k)) for k in found])
+        members = get_member_spelling_list([get_library_member_name(k, pool[k]) for k in found])
         raise AppError(409, f"These cast members are now one speaker: {members}. "
                             "Remove the ones you do not want from the cast, then try again.",
                        key="error.voice.cast_members_one_speaker", values={"members": members})
@@ -391,13 +578,16 @@ def get_cast_storage_pool(lib: dict, cast_name: str, name: str,
     return lib["casts"][cast_name].setdefault("members", {})
 
 
-def get_cast_adapter_usage(lib: dict, cast_name: Optional[str], adapter_id_map=None) -> dict:
-    """Derive LoRA usage from distinct stored cast-member identities."""
+def get_cast_adapter_usage(lib: dict, cast_name: Optional[str], adapter_id_map=None, pools=None) -> dict:
+    """Derive LoRA usage from distinct stored cast-member identities.
+
+    `pools` is the readable part of the shared pool and of the cast, for a caller that has it:
+    get_library_pool checks every member, which is slow for each character of a large cast."""
     usage = {}
     if not cast_name or cast_name not in lib.get("casts", {}):
         return usage
-    members = list(lib.get("shared", {}).items())
-    members += list(lib["casts"][cast_name].get("members", {}).items())
+    shared, own = pools or (get_library_pool(lib)[0], get_library_pool(lib, cast_name)[0])
+    members = [*shared.items(), *own.items()]
     from voice_manifest import get_resolved_adapter_id_mapping
     adapter_ids = [(member.get("config") or {}).get("adapter_id")
                    for _, member in members]
@@ -531,6 +721,11 @@ def _make_library_entry(display_name: str, config: dict, line_count: int,
                         book_id: Optional[str] = None, casting: Optional[dict] = None,
                         existing: Optional[dict] = None) -> dict:
     cfg = get_portable_voice_config(config)  # book-specific parts never enter the library
+    if existing and not _has_readable_history(existing):
+        # A save keeps both, and nobody asked to remove this member (#3743).
+        raise AppError(409, f'The saved voice "{display_name}" is damaged, so nothing was saved. Remove it from the '
+                            "cast on the Voices tab, then save it again.",
+                       key="error.voice.cast_save_damaged", values={"character": display_name})
     entry = dict(existing or {})
     assignments = dict(entry.get("assignments") or {})
     if book_id:
@@ -646,14 +841,28 @@ _VOICELAB_FORBIDDEN_DIRS = [
 ]
 
 
+def _get_safe_voicelab_path_label(path: str, fallback: str) -> str:
+    """Return a path's safe display basename without parent directories or drive roots."""
+    raw = str(path or "").strip()
+    if not raw:
+        return fallback
+    name = PureWindowsPath(raw).name
+    name = PureWindowsPath(name).name.strip()
+    if not name or name in (".", "..") or "/" in name or "\\" in name or re.match(r"^[A-Za-z]:", name):
+        return fallback
+    safe = get_safe_file_name(name)
+    return fallback if safe == "<redacted>" else safe
+
+
 def _validate_voicelab_path(path: str, what: str) -> None:
     """Raise HTTPException 400 if `path` resolves inside a directory this app
     writes uploaded/generated content into - see _VOICELAB_FORBIDDEN_DIRS."""
     for forbidden in _VOICELAB_FORBIDDEN_DIRS:
         if is_path_inside(path, forbidden):
+            directory_label = _get_safe_voicelab_path_label(forbidden, "a restricted app directory")
             raise HTTPException(
                 status_code=400,
-                detail=f"{what} cannot be inside {forbidden} - that directory holds "
+                detail=f"{what} cannot be inside {directory_label} - that directory holds "
                        f"uploaded/generated content, not trusted pipeline code.")
 
 
@@ -756,6 +965,12 @@ GPU_TASKS = set(process_state.keys()) - NON_GPU_TASKS
 # but not with the TTS/LoRA tasks for the card.
 LLM_TASKS = {"speaker_review", "report_explanation", "script", "batch_script", "review", "batch_review", "persona",
              "voices", "nicknames", "cast_list"} & set(process_state.keys())
+
+
+# These tasks never write a file of the active book. Any other task is refused
+# while that book cannot be changed; see ensure_active_book_usable.
+BOOK_INDEPENDENT_TASKS = {"lora_training", "lora_test", "voice_design", "lmstudio_optimize", "llm_test",
+                          "dataset_builder", "preparer", "batch_preparer", "voicelab", "benchmark"}
 
 
 def is_llm_on_this_gpu(config) -> bool:
@@ -863,8 +1078,11 @@ def get_task_lifecycle(task_name, states=None):
                 'worker_pending': True}
     retained = bool(state.get('_windows_cleanup_failed'))
     running = is_task_running(task_name, states=states) and not retained
+    status = state.get('status')
+    if state.get('stopped_by_cancel') and not running and status in (None, 'idle', 'running'):
+        status = 'cancelled'
     return {'running': running, 'ownership_unconfirmed': retained,
-            'status': 'failed' if retained else state.get('status') or ('running' if running else 'idle')}
+            'status': 'failed' if retained else status or ('running' if running else 'idle')}
 
 
 def check_global_gpu_lock(new_task_name: str, *, cpu_only=False, llm_on_gpu=None):
@@ -898,7 +1116,7 @@ def guard_script_worker_launch(save_launch):
         _script_launch_guard.reset(token)
 
 _SCRIPT_RESERVATION_FIELDS = ('start_time', 'cancel', 'cpu_only', '_script_published_cleanup_stop',
-                              'worker_claim_id')
+                              'worker_claim_id', 'stopped_by_cancel')
 
 
 def is_script_worker_pending(state):
@@ -911,6 +1129,11 @@ def is_script_worker_pending(state):
 def get_saved_book_destination_path(path):
     """Identify a saved name through directory aliases and platform casing."""
     return get_task_resource_path(path)
+
+
+def raise_task_admission_busy(error):
+    """The one refusal when another step kept the admission lock for the whole wait (#3912)."""
+    raise AppError(409, 'Alexandria is still busy with another step, such as opening a book. Nothing was changed. Try again in a moment.', key='error.task.admission_busy') from error
 
 
 @contextmanager
@@ -933,8 +1156,12 @@ def ensure_saved_book_destination_available(path):
         try:
             with ensure_task_resources_available(DATA_DIR, ('batch_review',), (destination,), mutation_timeout=10):
                 yield
+        except TaskAdmissionBusy as error:
+            raise_task_admission_busy(error)
+        except TaskResourceBusy as error:
+            raise AppError(409, 'Another save of this book is still running. Wait for it to finish, then try again.', key='error.book.save_running') from error
         except TaskOwnershipBusy as error:
-            raise AppError(409, 'This saved book is owned by batch review or another save. Wait for it to finish or cancel it.', key='error.book.owned_or_saving') from error
+            raise AppError(409, 'This saved book is owned by batch review. Wait for it to finish or cancel it.', key='error.book.owned_by_batch_review') from error
     finally:
         with _gpu_lock:
             remaining = _saved_book_publications[destination] - 1
@@ -991,9 +1218,40 @@ def _reap_gpu_leases():
 _AUDIO_LIFECYCLE_FIELDS = ('status', 'error')
 
 
+def _apply_stopped_task_flags(state):
+    """A stopped job is neither paused nor being cancelled (#3943).
+
+    The caller has set running=False already; see set_running_task_flag. A job
+    that reports no end of its own keeps the fact that it was cancelled, which
+    only the flag told before. Status readers hold this same dict. A stop after
+    the script was published ends a finished job, not a cancelled one.
+    """
+    if (state.get('cancel') and not state.get('_script_published_cleanup_stop')
+            and state.get('status') in (None, 'idle', 'running')):
+        state['stopped_by_cancel'] = True
+    for flag in ('paused', 'cancel'):
+        if flag in state:
+            state[flag] = False
+
+
+def set_running_task_flag(state, flag):
+    """Set `paused` or `cancel`; -> False when the job has stopped, whose flags stay clear.
+
+    Set first and look second, while a job that ends does it the other way
+    round: whichever comes last sees the other. So this needs no lock, and
+    callers may hold _gpu_lock.
+    """
+    state[flag] = True
+    if state.get('running'):
+        return True
+    state[flag] = False
+    return False
+
+
 def _publish_task_claim_state(task_name, cpu_only, owner=None):
     """Initialize the live task entry while holding the admission mutex."""
     state = process_state[task_name]
+    state.pop('stopped_by_cancel', None)
     if task_name == 'nicknames':
         state.pop('discovered_aliases', None)
     if "cancel" in state:
@@ -1045,6 +1303,28 @@ def update_claimed_task_state(task_name, claim_id=None, *, logs_append=None, **f
         return True
 
 
+def ensure_active_book_usable():
+    """Refuse work on the active book while its journal refuses every change of it (#3884).
+
+    A direct edit meets this refusal when it takes the book lock. A task also writes
+    outside that lock, so its claim asks here before it starts.
+    """
+    from book_state_transaction import (ensure_book_state, get_book_journal_status, has_export_record,
+                                        is_book_state_admitted)
+    from voice_storage import raise_book_fault
+    if is_book_state_admitted(DATA_DIR) or (
+            get_book_journal_status(DATA_DIR) == "absent" and not has_export_record(DATA_DIR)):
+        return
+    try:
+        with ensure_book_state(DATA_DIR, timeout=1):
+            pass
+    except TimeoutError:
+        pass  # A change of the book is running now, so its journal is not left over.
+    except (ValueError, OSError) as error:
+        raise_book_fault(error)
+        raise
+
+
 def claim_gpu_task(task_name: str, *, llm_config=None, cpu_only=False, resources=None,
                    defer_process_state=False):
     """Atomically re-check and reserve the GPU lock for task_name.
@@ -1056,6 +1336,8 @@ def claim_gpu_task(task_name: str, *, llm_config=None, cpu_only=False, resources
     that could fail has already happened) to atomically perform the final
     check and mark the task as running.
     """
+    if task_name not in BOOK_INDEPENDENT_TASKS:
+        ensure_active_book_usable()  # Takes the book lock, which comes before the GPU mutex.
     with _gpu_lock:
         for old_task, handle in list(_gpu_leases.items()):
             if not is_task_running(old_task):
@@ -1145,10 +1427,12 @@ def release_gpu_task_claim(task_name: str, claim_id=None, pending_only=False):
                     if start_reaper:
                         threading.Thread(target=_reap_gpu_leases, daemon=True).start()
                 state.update(running=False, status='failed')
+                _apply_stopped_task_flags(state)
                 return False
             if state.pop('_windows_cleanup_failed', False):
                 state.update(process=None, pid=None, processes=[])
-            if task_name == 'script' and is_script_worker_pending(state):
+            never_started = task_name == 'script' and is_script_worker_pending(state)
+            if never_started:
                 for field in _SCRIPT_RESERVATION_FIELDS:
                     state.pop(field, None)
                 state.update(owner['prior_script_status'])
@@ -1166,6 +1450,8 @@ def release_gpu_task_claim(task_name: str, claim_id=None, pending_only=False):
                             state[key] = prior[key]
                         else:
                             state.pop(key, None)
+            if not never_started:  # else its flags are those of the job before it again
+                _apply_stopped_task_flags(state)
         _task_claims.pop(task_name, None)
         handle = _gpu_leases.pop(task_name, None)
         try:
@@ -1387,10 +1673,12 @@ class TaskClaimMiddleware:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
+        from book_state_transaction import allow_damaged_export_records
         claims = _RequestTaskClaims()
         token = _request_task_claims.set(claims)
         try:
-            await self.app(scope, receive, send)
+            with allow_damaged_export_records() if scope.get("method") in ("GET", "HEAD") else nullcontext():
+                await self.app(scope, receive, send)
         finally:
             with _gpu_lock:
                 claims.closed = True
@@ -1762,7 +2050,8 @@ def _cancel_task(state_key: str, not_running_msg: str, exited_msg: str):
     proc = state.get("process")
     _resume_if_paused(state, proc)
 
-    state["cancel"] = True
+    if not set_running_task_flag(state, "cancel"):
+        raise HTTPException(status_code=400, detail=exited_msg)
     pid = state.get("pid")
     if not pid:
         # Pre-Popen race window: flag is checked by run_process immediately after Popen
@@ -1789,7 +2078,7 @@ def _cancel_task(state_key: str, not_running_msg: str, exited_msg: str):
 
 def _batch_cancel_helper(state_key: str):
     state = process_state[state_key]
-    state["cancel"] = True
+    set_running_task_flag(state, "cancel")
     processes = list(state.get("processes") or ([state.get("process")] if state.get("process") else []))
     for proc in processes:
         _resume_if_paused(state, proc)
@@ -1885,7 +2174,7 @@ def _run_claimed_background_task(task_name: str, callback) -> None:
             logger.error("Could not start run history for %s: %s", task_name, get_exception_evidence(exc))
         callback()
     except Exception as e:
-        error = str(e)
+        error = get_task_failure_text(e)
         if isinstance(e, WindowsOwnerCleanupError):
             _retain_windows_owner_failure(state, e)
         record_failure('background_task_failed', e, task=task_name, resource=run_id)
@@ -2283,6 +2572,8 @@ def _stream_subprocess_to_logs(command: List[str], cwd: str, state: dict, log_pr
                 state["process"] = None
             if state.get("pid") == process.pid:
                 state["pid"] = None
+            if state.get("paused") and not state.get("processes") and state.get("process") is None:
+                state["paused"] = False  # the paused worker is gone; a batch goes on with the next book
             if reader is not None and reader.is_alive():
                 reader.join(timeout=1)
             if process.stdout is not None and (reader is None or not reader.is_alive()):
@@ -2841,6 +3132,9 @@ class LLMConfigError(ValueError):
     """
 
 
+_THUNDER_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
 def _validate_local_llm_base_url(base_url: str) -> None:
     """Raise LLMConfigError if base_url is set but doesn't point to a local/trusted host.
 
@@ -2850,25 +3144,45 @@ def _validate_local_llm_base_url(base_url: str) -> None:
     """
     if not base_url:
         return
-    from lmstudio_settings import is_usable_llm_endpoint
-    # The same strict authority/port check the failover predicate and runtime
-    # client use: a parser-valid loopback URL with port 0 is not dialable, and
-    # Setup must not accept what a run would refuse.
-    if not is_usable_llm_endpoint(base_url):
-        raise LLMConfigError(f"LLM base_url '{base_url}' is not local. Only local/trusted LLM endpoints are permitted.")
-    if is_local_llm_endpoint(base_url):
-        return
     from urllib.parse import urlparse
+    from lmstudio_settings import normalize_llm_endpoint
+    # The host and port check that the failover predicate and runtime client use,
+    # plus the rules for an address entered in Setup: userinfo, a query, a
+    # fragment or raw control characters are refused before dialing.
+    normalized = normalize_llm_endpoint(base_url, strict=True)
+    if normalized is None:
+        raise LLMConfigError(
+            "LLM base_url is invalid. Use an http(s) URL without credentials, query, fragment, or control characters."
+        )
+    parsed = urlparse(normalized)
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or parsed.params
+    ):
+        raise LLMConfigError(
+            "LLM base_url is invalid. Use an http(s) URL without credentials, query, fragment, or control characters."
+        )
+    if is_local_llm_endpoint(normalized):
+        return
     from llm_provider import is_official_openai_endpoint
     # One OpenAI endpoint decision for validation and implicit-key resolution:
     # the same normalized spellings are accepted by both (Rule 15).
-    if is_official_openai_endpoint(base_url):
+    if is_official_openai_endpoint(normalized):
         return
-    parsed = urlparse(base_url)
     hostname = (parsed.hostname or "").lower()
     # Thunder Compute forwards instance ports via *.thundercompute.net, so allow
     # that trusted remote host for running LM Studio on a Thunder GPU instance.
-    if hostname == "thundercompute.net" or hostname.endswith(".thundercompute.net"):
+    if (
+        hostname == "thundercompute.net"
+        or (
+            hostname.endswith(".thundercompute.net")
+            and len(hostname) <= 253
+            and all(_THUNDER_LABEL_RE.fullmatch(label) for label in hostname.split("."))
+        )
+    ):
         return
     hosted_paths = {"api.deepseek.com": ("", "/v1"), "openrouter.ai": ("/api/v1",)}
     if hostname in hosted_paths:
@@ -2881,7 +3195,7 @@ def _validate_local_llm_base_url(base_url: str) -> None:
                 and not parsed.query and not parsed.fragment
                 and parsed.path.rstrip("/") in hosted_paths[hostname]):
             return
-    raise LLMConfigError(f"LLM base_url '{base_url}' is not local. Only local/trusted LLM endpoints are permitted.")
+    raise LLMConfigError(f"LLM base_url '{normalized}' is not local. Only local/trusted LLM endpoints are permitted.")
 
 
 # LLM client cache to avoid creating new HTTP sessions for every request.
@@ -3187,7 +3501,8 @@ def _pause_task(state_key: str, not_running_msg: str, starting_up_msg: str, log_
         raise HTTPException(status_code=503, detail=starting_up_msg)
     for proc in processes:
         _posix_signal(proc, "SIGSTOP")
-    state["paused"] = True
+    if not set_running_task_flag(state, "paused"):
+        raise HTTPException(status_code=400, detail=not_running_msg)
     state["logs"].append(f"[PAUSED] {log_label} paused.")
     return {"status": "paused"}
 

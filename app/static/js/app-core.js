@@ -239,7 +239,7 @@
         // the English still on error.message/error.detail.
         function formatServerValues(key, english, values, locale = getUiLocale()) {
             if (locale === UI_LOCALE_PSEUDO) {
-                return formatUiMessage(english, expandPseudoUiMessage(english), values);
+                return expandPseudoUiMessage(english);
             }
             const catalog = uiCatalogs.get(locale);
             const translated = catalog && Object.hasOwn(catalog.messages, key) ? catalog.messages[key] : null;
@@ -320,6 +320,16 @@
             return lines.join('; ') || fallback;
         }
 
+        function formatPromptStepLabel(step) {
+            const labels = {
+                'Step 1': () => t('error.prompts.step.step1', 'Step 1'),
+                'Step 2': () => t('error.prompts.step.step2', 'Step 2'),
+                'Step 3': () => t('error.prompts.step.step3', 'Step 3'),
+                'Single-pass': () => t('error.prompts.step.single_pass', 'Single-pass'),
+            };
+            return Object.hasOwn(labels, step) ? labels[step]() : step;
+        }
+
         // The one decision about which text a server refusal shows (Rule 15).
         function describeApiError(error) {
             const english = error?.message || String(error);
@@ -334,6 +344,10 @@
             }
             if (key === 'error.generation.delivery_clips_unusable' && error?.data?.delivery_problems) {
                 values = {...values, lines: formatDeliveryProblems(error.data.delivery_problems, values.lines)};
+            }
+            if ((key === 'error.prompts.unescaped_braces' || key === 'error.prompts.saved_unescaped_braces')
+                    && typeof values.step === 'string') {
+                values = {...values, step: formatPromptStepLabel(values.step)};
             }
             const hasValues = Object.keys(values).length > 0;
             if (key.startsWith('safety') && !hasValues) {
@@ -1039,6 +1053,7 @@
                 dsbLoadProjects(dsbCurrentProject);
             } else if (selectedLink.dataset.tab === 'preparer') {
                 loadPreparerOutputs();
+                loadPreparerSpeakerPackages();
             } else if (selectedLink.dataset.tab === 'voicelab') {
                 loadVoicelabConfig();
                 voicelabInspect();
@@ -1461,7 +1476,7 @@
                 const deadline = new Promise((resolve, reject) => {
                     timer = setTimeout(() => {
                         reject(new Error(timeoutMessage));
-                        controller.abort();
+                        try { controller?.abort(); } catch {}
                     }, timeoutMs);
                 });
                 return Promise.race([requestFactory(controller.signal), deadline])
@@ -2295,7 +2310,10 @@
                     `Delete preset "${preset.name}" and switch the active attribution prompt to "michel2_full"? This also saves your current Setup settings.`, async () => {
                         const presets = promptPresets.filter(p => p !== preset).map(item => ({...item}));
                         const submitted = promptBoxes();
-                        await persistPromptPresets({prompts: {attribution_preset: 'michel2_full'}, prompt_presets: presets.filter(item => !item.builtin)},
+                        const next = presets.find(item => item.name === 'michel2_full');
+                        // The box still holds the deleted preset's text; send the text it shows next.
+                        await persistPromptPresets({prompts: {attribution_preset: 'michel2_full',
+                            ...(next ? {system_prompt: next.system_prompt || '', user_prompt: next.user_prompt || ''} : {})}, prompt_presets: presets.filter(item => !item.builtin)},
                             () => applyPromptPresetSave('attribution', presets, 'michel2_full', submitted));
                         showToast(t('setup.prompts.deleted', 'Prompt preset deleted.'), 'success');
                     });
@@ -3221,6 +3239,18 @@
             panel.open = false;
         }
         function getReadaloudWarning(upload) {
+            const reader = upload.html_reader_warning;
+            if (!reader) {
+                return getNavigationWarning(upload);
+            }
+            const notice = reader.command
+                ? t('script.upload.html-package-missing', 'The package selectolax is missing or does not load, so the app reads HTML chapters with its older reader. The log names the reason. With Pinokio, stop the app and click Update. With your own Python environment, run this command in it, then restart the app: {command}', reader)
+                : t('script.upload.html-older-reader', 'The app reads some HTML chapters with its older reader, because the newer one cannot read them correctly. The log names the reason for each chapter. Chapters: {count}. First: {resource}', reader);
+            // Without another warning, readaloud_warning holds only this sentence in English.
+            const other = upload.readaloud_warning_key || upload.ambiguous_navigation_encoding;
+            return joinUiSentences([other ? getNavigationWarning(upload) : '', notice]);
+        }
+        function getNavigationWarning(upload) {
             if (upload.readaloud_warning_key === 'script.upload.ambiguous-navigation' || upload.ambiguous_navigation_encoding) {
                 const notice = t('script.upload.ambiguous-navigation', 'The EPUB table of contents can be read in two encodings. Check the chapter titles before recording.');
                 if (upload.ambiguous_navigation_encoding) {
@@ -3367,7 +3397,7 @@
                 if (typeof preview.text !== 'string' || typeof preview.policy_text !== 'string'
                     || !Array.isArray(preview.warnings) || !preview.warnings.every(value => typeof value === 'string')
                     || !/^[0-9a-f]{64}$/.test(preview.preview_digest || '')) {
-                    throw new Error('Invalid DOCX preview response; preview this file again.');
+                    throw new Error(t('script.docx.invalid-preview', 'Invalid DOCX preview response; preview this file again.'));
                 }
                 candidate.preview = preview;
                 document.getElementById('docx-preview-policy').textContent = preview.policy_text;
@@ -3380,7 +3410,7 @@
                 if (!isCurrentDocxPreview(candidate)) { return; }
                 window.resetDocxPreview();
                 document.getElementById('file-upload').value = '';
-                status.textContent = error.message;
+                status.textContent = describeApiError(error);
             }
         };
         window.cancelDocxPreview = function() {
@@ -3443,7 +3473,7 @@
                 // Same same-file retry rule as the preview catch above:
                 // clear the input so picking this DOCX again fires 'change'.
                 document.getElementById('file-upload').value = '';
-                status.textContent = t('script.docx.accept-unconfirmed', 'DOCX acceptance or selection was not confirmed. Check existing uploads and the current book before retrying. {error}', {error: error.message});
+                status.textContent = t('script.docx.accept-unconfirmed', 'DOCX acceptance or selection was not confirmed. Check existing uploads and the current book before retrying. {error}', {error: describeApiError(error)});
             }
         };
 
@@ -3763,13 +3793,13 @@
                 const job = result.job_id;
                 bookPreflightJob = job;
                 renderBookPreflight(result);
-                _startPolling('book_preflight', () => API.get(`/api/generate_script/preflight/${job}`), {
+                _startPolling('book_preflight', () => API.get(`/api/generate_script/preflight/${job}`, {timeoutMs: 10000}), {
                     doneCheck: data => data.job_id === job && data.status !== 'running',
                     onTick: async data => {
                         if (bookPreflightJob !== job || data.job_id !== job) { return; }
                         renderBookPreflight(data);
                         // A Manual LLM waits for answers here, as Generate does (#1920).
-                        const status = await API.get('/api/status/script');
+                        const status = await API.get('/api/status/script', {timeoutMs: 10000});
                         if (bookPreflightJob === job) { renderManualRequest(status, 'script'); }
                     },
                     onDone: data => {
@@ -5185,7 +5215,7 @@
             // loop is owned by _startPolling.
             scriptBatchPoller = true;
 
-            _startPolling('batch_script', () => API.get('/api/status/batch_script'), {
+            _startPolling('batch_script', () => API.get('/api/status/batch_script', {timeoutMs: 10000}), {
                 doneCheck: state => !state.running,
                 onTick: state => {
                     renderLogs(state);
@@ -6126,7 +6156,7 @@
         function pollReviewBatch() {
             const logEl = document.getElementById('script-logs');
             const renderLogs = createTaskLogRenderer(logEl);
-            _startPolling('batch_review', () => API.get('/api/status/batch_review'), {
+            _startPolling('batch_review', () => API.get('/api/status/batch_review', {timeoutMs: 10000}), {
                 doneCheck: state => !state.running,
                 onTick: state => {
                     renderLogs(state);
@@ -6157,7 +6187,7 @@
                     document.getElementById('btn-pause-batch-review').style.display = 'none';
                     document.getElementById('btn-cancel-batch-review').style.display = 'none';
                     const outcome = getBatchOutcome(state.tasks || []);
-                    const stateLabel = outcome.complete ? t('script.review.batch.state.complete', 'complete') : state.cancel || outcome.cancelled ? t('script.review.batch.state.stopped', 'stopped') : t('script.review.batch.state.incomplete', 'incomplete');
+                    const stateLabel = outcome.complete ? t('script.review.batch.state.complete', 'complete') : state.status === 'cancelled' || outcome.cancelled ? t('script.review.batch.state.stopped', 'stopped') : t('script.review.batch.state.incomplete', 'incomplete');
                     const tone = outcome.complete ? 'text-success' : 'text-warning';
                     document.getElementById('review-batch-status-msg').innerHTML =
                         `<span class="${tone}">${escapeHtml(t('script.review.batch.finished', 'Batch review {state}: {completed} completed, {failed} failed, {cancelled} cancelled, {unfinished} unfinished.', {state: stateLabel, completed: outcome.completed, failed: outcome.failed, cancelled: outcome.cancelled, unfinished: outcome.unfinished}))}</span>`;
@@ -6250,7 +6280,9 @@
                 // there. A keyed 409 (a busy library) must stop the run.
                 try { await API.post('/api/voice_library/casts', { name: cast, exist_ok: true }); } catch (e) { if (e.status !== 409 || e.messageKey) { throw e; } }
                 const res = await API.post('/api/voice_library/save', { cast, characters: have, cast_specific: [] });
-                showToast(t('voice.library.saved', 'Saved {count} current voices to the library as "{cast}".', {count: have.length, cast}), 'success');
+                const saved = res && res.saved;
+                const savedCount = saved ? ((saved.cast?.length || 0) + (saved.shared?.length || 0)) : have.length;
+                showToast(t('voice.library.saved', 'Saved {count} current voices to the library as "{cast}".', {count: savedCount, cast}), savedCount > 0 ? 'success' : 'warning');
                 if (typeof loadCastLibrary === 'function') { try { await loadCastLibrary(); } catch (e) { /* display only */ } }
                 return !!res;
             } catch (e) {
@@ -6440,7 +6472,7 @@
             const renderLogs = createTaskLogRenderer(logEl);
             const statusSpan = document.getElementById('persona-status');
             const cancelButton = document.getElementById('btn-cancel-personas');
-            _startPolling('persona', () => API.get('/api/status/persona'), {
+            _startPolling('persona', () => API.get('/api/status/persona', {timeoutMs: 10000}), {
                 intervalMs: 1500,
                 doneCheck: status => !status.running,
                 onTick: status => {
@@ -6487,7 +6519,11 @@
         const AVAILABLE_VOICES = ["Aiden", "Dylan", "Eric", "Ono_anna", "Ryan", "Serena", "Sohee", "Uncle_fu", "Vivian"];
 
         function getVoiceCandidateMarkup(candidates, activeCandidate) {
-            return Array.isArray(candidates) && candidates.length ? `<div class="small mt-2"><strong>${t('voice.candidate.saved-title', 'Saved candidates')}</strong>${getCandidatesNewestFirst(candidates).map(candidate => `<div class="d-flex align-items-center gap-1 mt-1"><span class="text-truncate" title="${escapeHtml(candidate.candidate_id || '')}">${escapeHtml(getCandidateLabel(candidate))}${candidate.rank ? ` · #${candidate.rank}` : ''}${candidate.type === 'clone' && candidate.ref_text ? ` · “${escapeHtml(String(candidate.ref_text).slice(0, 40))}${String(candidate.ref_text).length > 40 ? '…' : ''}”` : ''}</span>${getCandidateAudioUrl(candidate) ? `<button class="btn btn-sm btn-outline-primary py-0 candidate-play" type="button" data-label="${escapeHtml(getCandidateLabel(candidate))}" aria-label="${escapeHtml(t('voice.candidate.play-aria', 'Play candidate {candidate}', {candidate: getCandidateLabel(candidate)}))}" onclick="toggleCandidatePlayback(this, ${getInlineStringArgument(candidate.candidate_id || '')})"><i class="fas fa-play"></i></button>` : ''}<button class="btn btn-sm ${candidate.favorite ? 'btn-warning' : 'btn-outline-warning'} py-0" type="button" data-voice-focus-key="${escapeHtml('candidate-favorite:' + (candidate.candidate_id || ''))}" aria-label="${escapeHtml(candidate.favorite ? t('voice.candidate.unfavourite-aria', 'Unfavourite candidate {candidate}', {candidate: candidate.candidate_id || ''}) : t('voice.candidate.favourite-aria', 'Favourite candidate {candidate}', {candidate: candidate.candidate_id || ''}))}" onclick="favoriteVoiceCandidate(this, ${getInlineStringArgument(candidate.candidate_id || '')}, ${candidate.favorite ? 'false' : 'true'})">★</button>${candidate.candidate_id && candidate.candidate_id === activeCandidate ? `<button class="btn btn-sm btn-success py-0" type="button" disabled aria-label="${escapeHtml(t('voice.candidate.in-use-aria', 'Candidate {candidate} is in use', {candidate: candidate.candidate_id}))}">${t('voice.candidate.in-use', 'In use')}</button>` : `<button class="btn btn-sm btn-outline-success py-0" type="button" aria-label="${escapeHtml(t('voice.candidate.use-aria', 'Use candidate {candidate}', {candidate: candidate.candidate_id || ''}))}" onclick="selectVoiceCandidate(this, ${getInlineStringArgument(candidate.candidate_id || '')})">${t('voice.candidate.use', 'Use')}</button>`}<button class="btn btn-sm btn-outline-danger py-0" type="button" aria-label="${escapeHtml(t('voice.candidate.delete-aria', 'Delete candidate {candidate}', {candidate: candidate.candidate_id || ''}))}" onclick="deleteVoiceCandidate(this, ${getInlineStringArgument(candidate.candidate_id || '')})">×</button></div>`).join('')}</div>` : '';
+            if (candidates && !Array.isArray(candidates) && (typeof candidates !== 'object' || Object.keys(candidates).length > 0)) {
+                return `<div class="small text-warning mt-2" role="status">${escapeHtml(t('voice.candidate.damaged', 'Saved voices on this card are damaged. Restore voice_config.json from a backup before editing this character.'))}</div>`;
+            }
+            const valid = Array.isArray(candidates) ? candidates.filter(candidate => !!candidate && typeof candidate === 'object' && !Array.isArray(candidate)) : [];
+            return valid.length ? `<div class="small mt-2"><strong>${t('voice.candidate.saved-title', 'Saved candidates')}</strong>${getCandidatesNewestFirst(valid).map(candidate => `<div class="d-flex align-items-center gap-1 mt-1"><span class="text-truncate" title="${escapeHtml(candidate.candidate_id || '')}">${escapeHtml(getCandidateLabel(candidate))}${candidate.rank ? ` · #${candidate.rank}` : ''}${candidate.type === 'clone' && candidate.ref_text ? ` · “${escapeHtml(String(candidate.ref_text).slice(0, 40))}${String(candidate.ref_text).length > 40 ? '…' : ''}”` : ''}</span>${getCandidateAudioUrl(candidate) ? `<button class="btn btn-sm btn-outline-primary py-0 candidate-play" type="button" data-label="${escapeHtml(getCandidateLabel(candidate))}" aria-label="${escapeHtml(t('voice.candidate.play-aria', 'Play candidate {candidate}', {candidate: getCandidateLabel(candidate)}))}" onclick="toggleCandidatePlayback(this, ${getInlineStringArgument(candidate.candidate_id || '')})"><i class="fas fa-play"></i></button>` : ''}<button class="btn btn-sm ${candidate.favorite ? 'btn-warning' : 'btn-outline-warning'} py-0" type="button" data-voice-focus-key="${escapeHtml('candidate-favorite:' + (candidate.candidate_id || ''))}" aria-label="${escapeHtml(candidate.favorite ? t('voice.candidate.unfavourite-aria', 'Unfavourite candidate {candidate}', {candidate: candidate.candidate_id || ''}) : t('voice.candidate.favourite-aria', 'Favourite candidate {candidate}', {candidate: candidate.candidate_id || ''}))}" onclick="favoriteVoiceCandidate(this, ${getInlineStringArgument(candidate.candidate_id || '')}, ${candidate.favorite ? 'false' : 'true'})">★</button>${candidate.candidate_id && candidate.candidate_id === activeCandidate ? `<button class="btn btn-sm btn-success py-0" type="button" disabled aria-label="${escapeHtml(t('voice.candidate.in-use-aria', 'Candidate {candidate} is in use', {candidate: candidate.candidate_id}))}">${t('voice.candidate.in-use', 'In use')}</button>` : `<button class="btn btn-sm btn-outline-success py-0" type="button" aria-label="${escapeHtml(t('voice.candidate.use-aria', 'Use candidate {candidate}', {candidate: candidate.candidate_id || ''}))}" onclick="selectVoiceCandidate(this, ${getInlineStringArgument(candidate.candidate_id || '')})">${t('voice.candidate.use', 'Use')}</button>`}<button class="btn btn-sm btn-outline-danger py-0" type="button" aria-label="${escapeHtml(t('voice.candidate.delete-aria', 'Delete candidate {candidate}', {candidate: candidate.candidate_id || ''}))}" onclick="deleteVoiceCandidate(this, ${getInlineStringArgument(candidate.candidate_id || '')})">×</button></div>`).join('')}</div>` : '';
         }
 
         // Newest first (#1300). Candidates are stored in saving order, so the list
@@ -7017,15 +7053,22 @@
                                                     const models = (window._loraModelsCache || []).filter(m => m.builtin);
                                                     const males = models.filter(m => m.gender === 'male');
                                                     const females = models.filter(m => m.gender === 'female');
+                                                    const others = models.filter(m => m.gender !== 'male' && m.gender !== 'female');
+                                                    const renderOption = m => `<option value="${escapeHtml(m.id)}" ${config.adapter_id === m.id ? 'selected' : ''} ${m.downloaded === false ? 'disabled' : ''}>${m.favorite ? '★ ' : ''}${escapeHtml(m.name)}${m.downloaded === false ? ' ' + escapeHtml(t('voice.card.not-downloaded', '(not downloaded)')) : ''} — ${escapeHtml(m.description || '')}</option>`;
                                                     let html = '';
                                                     if (males.length) {
                                                         html += '<optgroup label="' + escapeHtml(t('voice.card.builtin-male', 'Male')) + '">';
-                                                        html += males.map(m => `<option value="${escapeHtml(m.id)}" ${config.adapter_id === m.id ? 'selected' : ''} ${m.downloaded === false ? 'disabled' : ''}>${m.favorite ? '★ ' : ''}${escapeHtml(m.name)}${m.downloaded === false ? ' ' + escapeHtml(t('voice.card.not-downloaded', '(not downloaded)')) : ''} — ${escapeHtml(m.description || '')}</option>`).join('');
+                                                        html += males.map(renderOption).join('');
                                                         html += '</optgroup>';
                                                     }
                                                     if (females.length) {
                                                         html += '<optgroup label="' + escapeHtml(t('voice.card.builtin-female', 'Female')) + '">';
-                                                        html += females.map(m => `<option value="${escapeHtml(m.id)}" ${config.adapter_id === m.id ? 'selected' : ''} ${m.downloaded === false ? 'disabled' : ''}>${m.favorite ? '★ ' : ''}${escapeHtml(m.name)}${m.downloaded === false ? ' ' + escapeHtml(t('voice.card.not-downloaded', '(not downloaded)')) : ''} — ${escapeHtml(m.description || '')}</option>`).join('');
+                                                        html += females.map(renderOption).join('');
+                                                        html += '</optgroup>';
+                                                    }
+                                                    if (others.length) {
+                                                        html += '<optgroup label="' + escapeHtml(t('voice.card.builtin-other', 'Other')) + '">';
+                                                        html += others.map(renderOption).join('');
                                                         html += '</optgroup>';
                                                     }
                                                     return html + getSavedAdapterOption(voiceType === 'builtin_lora' ? config.adapter_id : '', models);
@@ -7693,7 +7736,8 @@
                     return loadVoices.publishedResult;
                 }
                 refreshVoicesScope();
-                const narrator = ownByName.NARRATOR || ownByName.Narrator;
+                const narrator = ownByName.NARRATOR || ownByName.Narrator
+                    || voices.find(v => (v.name || '').trim().toLowerCase() === 'narrator');
                 const narratorSelect = document.getElementById('narrator-strategy');
                 if (narratorSelect && narrator?.config?.narrator_strategy) {
                     narratorSelect.value = narrator.config.narrator_strategy;
@@ -8135,12 +8179,16 @@
 
         // One suggestion -> saved candidate conversion for base and state cards
         // (#1040 review C40): an unknown adapter path stays null, never guessed.
+        // Trained catalog rows carry no path field (#3678), so a known trained
+        // LoRA entry resolves to lora_models/<id> while unknown adapters stay null.
         function getSuggestionCandidateConfig(suggestion, adapterId, rank, modelsById = getLoraModelsById()) {
-            const model = modelsById.get(adapterId) || {};
+            const entry = modelsById.get(adapterId);
+            const model = entry || {};
+            const type = model.builtin ? 'builtin_lora' : (suggestion.type || 'lora');
             return {
-                type: model.builtin ? 'builtin_lora' : (suggestion.type || 'lora'),
+                type,
                 adapter_id: adapterId,
-                adapter_path: model.path || model.adapter_path || null,
+                adapter_path: model.path || model.adapter_path || (entry && !model.builtin && type === 'lora' && adapterId ? `lora_models/${adapterId}` : null),
                 description: model.description || '',
                 age_group: model.age_group || suggestion.voice_age_group || 'unknown',
                 gender: model.gender || suggestion.voice_gender || 'unknown',
@@ -8452,7 +8500,10 @@
                     cast: window._selectedCast || null, suggestions: pending,
                 });
                 if (!result) { return; }
-                Object.values(snapshots).forEach(snapshot => snapshot.reconcile());
+                (result.warnings || []).forEach(warning => showToast(warning, 'warning', 10000));
+                Object.entries(snapshots).forEach(([name, snapshot]) => {
+                    if (!result.applied || result.applied.includes(name)) { snapshot.reconcile(); }
+                });
                 await loadCastLibrary();
                 await loadVoices();
             } catch (e) {
@@ -8761,7 +8812,7 @@
             panel.innerHTML = `
                 <div class="border rounded p-2">
                     <div class="small fw-bold mb-1">${escapeHtml(t('voice.cast.apply-heading', 'Apply "{cast}" to this book', {cast: context.cast}))}</div>
-                    <div class="alert alert-light border py-1 px-2 small mb-2"><i class="fas fa-info-circle me-1"></i>${escapeHtml(t('safety.voice.cast_apply_note', 'Review matches before applying.'))} <span class="badge bg-warning text-dark">~score</span> ${escapeHtml(t('safety.voice.cast_apply_note2', "rows are fuzzy guesses — confirm or change the target. Applying overwrites those characters' current voices."))}</div>
+                    <div class="alert alert-light border py-1 px-2 small mb-2"><i class="fas fa-info-circle me-1"></i>${escapeHtml(t('safety.voice.cast_apply_note', 'Review matches before applying.'))} <span class="badge bg-warning text-dark">~score</span> ${escapeHtml(t('safety.voice.cast_apply_note2', "rows are fuzzy guesses — confirm or change the target. Applying replaces those characters' voices. Their saved candidates are kept, and the voice each one has now joins them, unless it is a preset without a persona or any typed text."))}</div>
                     ${anyMatch ? '' : '<div class="alert alert-warning small py-1 px-2">' + escapeHtml(t('voice.cast.no-matches', 'No matches found for this cast.')) + '</div>'}
                     <div class="table-responsive" style="max-height:300px;overflow-y:auto;">
                         <table class="table table-sm table-hover mb-0">
@@ -8889,7 +8940,7 @@
             panel.innerHTML = `
                 <div class="border rounded p-2">
                     <div class="small fw-bold mb-1">${escapeHtml(res.book_count === 1 ? t('voice.cast.bulk-match-heading.one', 'Apply "{cast}" to {count} selected book', {cast: window._selectedCast, count: res.book_count}) : t('voice.cast.bulk-match-heading.many', 'Apply "{cast}" to {count} selected books', {cast: window._selectedCast, count: res.book_count}))}</div>
-                    <div class="alert alert-light border py-1 px-2 small mb-2"><i class="fas fa-info-circle me-1"></i>${escapeHtml(t('safety.voice.cast_bulk_note', 'Review matches before applying.'))} <span class="badge bg-warning text-dark">~score</span> ${escapeHtml(t('safety.voice.cast_bulk_note2', "rows are fuzzy guesses — confirm or change the target. Each book only receives entries for characters that appear in it; applying overwrites those characters' current voices in that book's saved config."))}</div>
+                    <div class="alert alert-light border py-1 px-2 small mb-2"><i class="fas fa-info-circle me-1"></i>${escapeHtml(t('safety.voice.cast_bulk_note', 'Review matches before applying.'))} <span class="badge bg-warning text-dark">~score</span> ${escapeHtml(t('safety.voice.cast_bulk_note2', "rows are fuzzy guesses — confirm or change the target. Each book only receives entries for characters that appear in it. Applying replaces those characters' voices in that book's saved config. Their saved candidates are kept, and the voice each one has now joins them, unless it is a preset without a persona or any typed text."))}</div>
                     ${anyMatch ? '' : '<div class="alert alert-warning small py-1 px-2">' + escapeHtml(t('voice.cast.no-matches', 'No matches found for this cast.')) + '</div>'}
                     <div class="table-responsive" style="max-height:300px;overflow-y:auto;">
                         <table class="table table-sm table-hover mb-0">
@@ -9073,6 +9124,7 @@
             }
             const wasDisabled = button.disabled;
             const empty = !target.innerHTML.trim();
+            const canReplaceError = empty || target.innerHTML.includes('data-voice-states-error="1"');
             pendingVoiceStateLoads.set(target, true);
             button.disabled = true;
             button.setAttribute('aria-busy', 'true');
@@ -9092,9 +9144,32 @@
             } catch (e) {
                 console.debug('Could not load voice changes:', e);
                 if (!isCurrent()) { return; }
-                const message = t('voice.states.load-failed', 'Voice changes could not be loaded. Check that Alexandria is running, then retry.');
-                if (empty && getVoiceStateEditorSnapshot(target) === snapshot) {
-                    target.innerHTML = `<div class="small text-warning" role="status">${escapeHtml(message)} <button type="button" class="btn btn-sm btn-outline-secondary" onclick="openVoiceStates(this)">${t('voice.states.retry', 'Retry voice changes')}</button></div>`;
+                const isDamaged = e?.messageKey === 'error.voice.timeline_malformed'
+                    || e?.messageKey === 'error.voice.timeline_invalid_voice_data';
+                const canClear = isDamaged && e?.data?.can_clear === true
+                    && typeof e?.data?.timeline_revision === 'string' && e.data.timeline_revision.length > 0;
+                let message;
+                if (canClear) {
+                    window._voiceStateSuggestions = window._voiceStateSuggestions || {};
+                    window._voiceStateSuggestions[speaker] = {
+                        timeline_revision: e.data.timeline_revision,
+                        damaged: true,
+                    };
+                    message = t('voice.states.load-damaged-clearable', 'Saved voice changes for {speaker} are damaged. Clear them to reset voice changes (a backup copy is saved first), or restore voice_config.json.', {speaker});
+                } else if (isDamaged) {
+                    message = t('voice.states.load-damaged', 'Saved voice changes could not be read because voice_config.json is damaged. Restore voice_config.json from a backup, then retry.');
+                } else if (typeof e?.status === 'number') {
+                    const described = (typeof e.messageKey === 'string' && e.messageKey && typeof describeApiError === 'function')
+                        ? describeApiError(e) : '';
+                    message = described || t('voice.states.load-refused', 'Voice changes could not be loaded (server error {status}). Reload Voices and retry.', {status: e.status});
+                } else {
+                    message = t('voice.states.load-failed', 'Voice changes could not be loaded. Check that Alexandria is running, then retry.');
+                }
+                if (canReplaceError && getVoiceStateEditorSnapshot(target) === snapshot) {
+                    const clearBtn = canClear
+                        ? ` <button type="button" class="btn btn-sm btn-outline-danger" aria-label="${escapeHtml(t('voice.states.clear-aria', 'Clear voice changes for {speaker}', {speaker}))}" onclick="clearVoiceStates(this)">${t('voice.states.clear', 'Clear')}</button>`
+                        : '';
+                    target.innerHTML = `<div class="small text-warning" role="status" data-voice-states-error="1">${escapeHtml(message)}${clearBtn} <button type="button" class="btn btn-sm btn-outline-secondary" onclick="openVoiceStates(this)">${t('voice.states.retry', 'Retry voice changes')}</button></div>`;
                 }
                 showToast(message, 'warning');
             } finally {
@@ -9256,16 +9331,23 @@
         async function clearVoiceStates(button) {
             const speaker = button.closest('.voice-card')?.dataset.voice;
             if (!speaker) { return; }
-            const revision = window._voiceStateSuggestions?.[speaker]?.timeline_revision;
+            const stateInfo = window._voiceStateSuggestions?.[speaker];
+            const revision = stateInfo?.timeline_revision;
+            const confirmText = stateInfo?.damaged === true
+                ? formatUiSafetyText('safety.voice.clear_states_damaged', 'Clear all saved voice changes for {speaker}? All lines of {speaker}, and of characters that use this voice, will become pending and need regeneration; a backup of voice_config.json will be saved first, and previous audio files remain on disk.', {speaker})
+                : formatUiSafetyText('safety.voice.clear_states', 'Clear all saved voice changes for {speaker}? Affected lines will become pending and need regeneration; previous audio files remain on disk.', {speaker});
             try {
                 await applyVoiceStateSave(button, speaker, t('voice.states.clearing', 'Clearing…'), async (isCurrent, bookToken) => {
                     if (!revision) { throw new Error(t('voice.states.reload-first', 'Reload Voices before saving changes for this book.')); }
                     const query = new URLSearchParams({book_token: bookToken, expected_timeline_revision: revision});
-                    await API.del(`/api/voices/${encodeURIComponent(speaker)}/version_timeline?${query}`);
+                    const result = await API.del(`/api/voices/${encodeURIComponent(speaker)}/version_timeline?${query}`);
                     if (!isCurrent()) { return; }
                     await loadVoices();
-                    showToast(t('voice.states.cleared', '{speaker} uses the main voice throughout. Affected lines are pending; use Render Pending in the Editor.', {speaker}), 'success');
-                }, formatUiSafetyText('safety.voice.clear_states', 'Clear all saved voice changes for {speaker}? Affected lines will become pending and need regeneration; previous audio files remain on disk.', {speaker}));
+                    const message = result?.backup
+                        ? t('voice.states.cleared-backup', '{speaker} uses the main voice throughout. A backup of the previous voice_config.json was saved as {backup}. Affected lines are pending; use Render Pending in the Editor.', {speaker, backup: result.backup})
+                        : t('voice.states.cleared', '{speaker} uses the main voice throughout. Affected lines are pending; use Render Pending in the Editor.', {speaker});
+                    showToast(message, 'success');
+                }, confirmText);
             } catch (e) { showActionError(t('voice.states.clear-failed', 'Could not clear voice changes'), e, t('voice.states.clear-recovery', 'Reload Voices to check whether the saved changes were cleared before trying again.')); }
         }
 
@@ -9311,6 +9393,8 @@
             // serialized entry, not invoke the Object.prototype __proto__
             // setter and silently drop the assignment.
             const config = Object.create(null);
+            const skippedDamaged = new Set();
+            const editedCards = new Set();
             const modelsById = getLoraModelsById();
 
             cards.forEach(card => {
@@ -9422,7 +9506,11 @@
                 // form (seed 7 as "7", no style as ""), and that alone would reset the finished audio
                 // (#3674). After an edit the page's values count until the next redraw, because an edit
                 // that was saved and then undone has to be saved again.
-                if (!card.dataset.voiceEdited && isSavedVoiceShown(metadata, config[name])) {
+                // The server refuses every save of a character with damaged saved data, so there
+                // an undone edit was never saved.
+                const refused = isVoiceSaveRefused(window._voicesByName?.[card.dataset.voice]?.config);
+                const voiceUnedited = (refused || !card.dataset.voiceEdited) && isSavedVoiceShown(metadata, config[name]);
+                if (voiceUnedited) {
                     for (const key of getVoiceFormKeys(type)) {
                         delete config[name][key];
                         // A save replaces a whole state version, so that one carries its saved values.
@@ -9431,26 +9519,154 @@
                 } else {
                     card.dataset.voiceEdited = '1';
                 }
+                const detailsUnedited = (refused || !card.dataset.detailsEdited)
+                    && isCardNonVoiceUnchanged(card, metadata, alias, presentation, readyBox);
+                if (!detailsUnedited) { card.dataset.detailsEdited = '1'; }
+                const cardUnedited = voiceUnedited && detailsUnedited;
+                if (!cardUnedited) { editedCards.add(name); }
+                if (cardUnedited) {
+                    if (!Object.prototype.hasOwnProperty.call(metadata, 'voice_presentation')) {
+                        delete config[name].voice_presentation;
+                    }
+                    if (!card.dataset.version
+                            && !Object.prototype.hasOwnProperty.call(metadata, 'alias_of')
+                            && !Object.prototype.hasOwnProperty.call(metadata, 'alias')) {
+                        delete config[name].alias_of;
+                    }
+                    if (!Object.prototype.hasOwnProperty.call(metadata, 'ready')) {
+                        delete config[name].ready;
+                    }
+                }
+                // A state version is saved as a whole, whatever its saved voices look like.
+                if (card.dataset.version) { return; }
+                if (cardUnedited && !isCardMetadataSendable(metadata)) {
+                    skippedDamaged.add(name);
+                } else {
+                    config[name] = getEntryWithSendableCandidates(config[name]);
+                }
             });
             const merged = Object.create(null);
             cards.forEach(card => {
                 const name = card.dataset.voice;
-                if (!card.dataset.version) { merged[name] = config[getVoiceCardKey(card)]; }
+                if (!card.dataset.version) {
+                    const key = getVoiceCardKey(card);
+                    if (skippedDamaged.has(key)) { return; }
+                    merged[name] = config[key];
+                }
             });
             cards.forEach(card => {
                 if (!card.dataset.version) { return; }
                 const name = card.dataset.voice;
-                const fields = config[getVoiceCardKey(card)];
+                const key = getVoiceCardKey(card);
+                const fields = config[key];
                 fields.description ??= getVoiceCardDescription(card);
                 delete fields.alias_of;
                 const metadata = getVoiceCardMetadata(card);
                 // Pending cards must not become generated voices merely by rendering.
                 const source = window._voicesByName?.[name]?.persona_states?.find(state => state.version_id === card.dataset.version);
                 if (!metadata.persona_state || (source && source.current !== true)) { return; }
-                merged[name] ||= {...(window._voicesByName?.[name]?.config || {})};
+                if (!merged[name]) {
+                    if (skippedDamaged.has(name) && !editedCards.has(key)) { return; }
+                    merged[name] = getEntryWithSendableCandidates({...(window._voicesByName?.[name]?.config || {})});
+                }
                 merged[name].versions = {...(merged[name].versions || {}), [card.dataset.version]: fields};
             });
             return merged;
+        }
+
+        function isPlainVoiceObject(value) {
+            return !!value && typeof value === 'object' && !Array.isArray(value);
+        }
+
+        function hasUnsendableVoiceCandidates(metadata) {
+            if (!metadata || !Object.prototype.hasOwnProperty.call(metadata, 'candidates') || metadata.candidates === undefined) {
+                return false;
+            }
+            if (!Array.isArray(metadata.candidates)) {
+                return true;
+            }
+            return metadata.candidates.some(item => !isPlainVoiceObject(item));
+        }
+
+        // The rule of _has_damaged_candidates in routers/voices.py.
+        function hasDamagedVoiceCandidates(entry) {
+            const saved = entry?.candidates;
+            return !!saved && !Array.isArray(saved) && (typeof saved !== 'object' || Object.keys(saved).length > 0);
+        }
+
+        // The save route takes a list of objects only. An empty list for damaged saved voices makes it
+        // refuse the save and name the character (#3866). A list with a bad row is left out and stays as saved.
+        function getEntryWithSendableCandidates(entry) {
+            if (!hasUnsendableVoiceCandidates(entry)) { return entry; }
+            const {candidates, ...rest} = entry;
+            return hasDamagedVoiceCandidates(entry) ? {...rest, candidates: []} : rest;
+        }
+
+        // Damaged saved voices or another damaged field. A list of saved voices with a bad row can be saved.
+        function isVoiceSaveRefused(entry) {
+            const {candidates, ...rest} = entry || {};
+            return hasDamagedVoiceCandidates(entry) || !isCardMetadataSendable(rest);
+        }
+
+        function isCardMetadataSendable(metadata) {
+            if (hasUnsendableVoiceCandidates(metadata)) {
+                return false;
+            }
+            if (Object.prototype.hasOwnProperty.call(metadata, 'versions') && metadata.versions !== undefined) {
+                if (!isPlainVoiceObject(metadata.versions) || Object.values(metadata.versions).some(v => !isPlainVoiceObject(v))) {
+                    return false;
+                }
+            }
+            for (const key of ['style_timeline', 'version_timeline']) {
+                if (Object.prototype.hasOwnProperty.call(metadata, key) && metadata[key] !== null && metadata[key] !== undefined) {
+                    if (!Array.isArray(metadata[key]) || metadata[key].some(item => item !== null && !isPlainVoiceObject(item))) {
+                        return false;
+                    }
+                }
+            }
+            if (Object.prototype.hasOwnProperty.call(metadata, 'adapter_generation_sha256')
+                    && metadata.adapter_generation_sha256 !== null && metadata.adapter_generation_sha256 !== undefined) {
+                if (typeof metadata.adapter_generation_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(metadata.adapter_generation_sha256)) {
+                    return false;
+                }
+            }
+            for (const key of ['persona_status', 'voice_status']) {
+                if (Object.prototype.hasOwnProperty.call(metadata, key) && metadata[key] !== undefined && typeof metadata[key] !== 'string') {
+                    return false;
+                }
+            }
+            for (const key of ['active_version', 'active_candidate', 'age_group']) {
+                if (Object.prototype.hasOwnProperty.call(metadata, key) && metadata[key] !== null && metadata[key] !== undefined && typeof metadata[key] !== 'string') {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        function isCardNonVoiceUnchanged(card, metadata, alias, presentation, readyBox) {
+            if (presentation) {
+                // As the one-line box shows it: no line breaks, and a number as text.
+                const savedPresentation = String(metadata.voice_presentation || '').replace(/[\r\n]/g, '').trim();
+                if (presentation.value.trim() !== savedPresentation) {
+                    return false;
+                }
+            }
+            if (!card.dataset.version && card.querySelector('.alias-select')) {
+                const rawAlias = metadata.alias_of || metadata.alias || '';
+                const savedAlias = (typeof rawAlias === 'string' && rawAlias.trim()) ? rawAlias : '';
+                if ((alias || '') !== savedAlias) {
+                    return false;
+                }
+            }
+            if (readyBox && !!readyBox.checked !== !!metadata.ready) {
+                return false;
+            }
+            const persona = card.querySelector('.voice-type:checked')?.value === 'clone' ? card.querySelector('.persona-description') : null;
+            const getLines = value => String(value ?? '').replace(/\r\n?/g, '\n').replace(/^\n/, '');
+            if (persona && getLines(persona.value) !== getLines(metadata.description)) {
+                return false;
+            }
+            return true;
         }
 
         // The fields that make a card's voice. Only Voice Design speaks its description.
@@ -10087,7 +10303,7 @@
                     showToast(t('editor.drift.not-measured', 'Voice check not measured: no speechbrain interpreter configured (Voice Lab → rocm_python).'), 'warning');
                     return;
                 }
-                _startPolling('logs:drift_check', () => API.get('/api/status/drift_check'), {
+                _startPolling('logs:drift_check', () => API.get('/api/status/drift_check', {timeoutMs: 10000}), {
                     doneCheck: s => !s.running,
                     onTick: () => {},
                     onDone: async (s) => {
@@ -10236,7 +10452,7 @@
             }
         }
 
-        function ensureChunkRefresh(forceFullRedraw = false) {
+        function ensureChunkRefresh(forceFullRedraw = false, {timeoutMs = 10000} = {}) {
             chunkRefreshForced = chunkRefreshForced || forceFullRedraw;
             if (chunkRefreshPromise) {
                 chunkRefreshAgain = true;
@@ -10249,7 +10465,7 @@
                         chunkRefreshAgain = false;
                         const forced = chunkRefreshForced;
                         chunkRefreshForced = false;
-                        chunks = await refreshChunkSnapshot(forced);
+                        chunks = await refreshChunkSnapshot(forced, {timeoutMs});
                         if (chunks !== cachedChunks) {
                             // A confirmed write overtook this read. All waiting callers
                             // share the next request, even when the Editor is idle.
@@ -10313,7 +10529,7 @@
                 deliveryRetryClaim = started.claim_id;
                 renderDeliveryReview(info);
                 const claim = deliveryRetryClaim;
-                _startPolling('delivery_retry', () => API.get('/api/annotated_script/delivery_review/status/' + encodeURIComponent(claim)), {
+                _startPolling('delivery_retry', () => API.get('/api/annotated_script/delivery_review/status/' + encodeURIComponent(claim), {timeoutMs: 10000}), {
                     intervalMs: 1500,
                     doneCheck: status => !status.running,
                     onDone: async () => {
@@ -10440,7 +10656,7 @@
         //
         // `task` is the translated task name; passing it builds the spoken
         // value here so no caller re-derives it.
-        function renderTexturedProgress(el, { fraction = null, label = '', valueText = null, task = '' } = {}) {
+        function renderTexturedProgress(el, { fraction = null, label = '', valueText = null, task = '', state = null } = {}) {
             if (!el) { return; }
             const indeterminate = fraction === null || fraction === undefined
                 || !Number.isFinite(Number(fraction));
@@ -10465,10 +10681,18 @@
                 if (indeterminate) { el.classList.add?.('tp-indeterminate'); }
                 else { el.classList.remove?.('tp-indeterminate'); }
             }
+            const resolvedState = state || (indeterminate ? 'indeterminate' : percentage >= 100 ? 'done' : 'running');
+            const quartile = indeterminate ? '0' : percentage >= 75 ? '3' : percentage >= 50 ? '2' : percentage >= 25 ? '1' : '0';
+            if (el.dataset) {
+                el.dataset.tpState = resolvedState;
+                el.dataset.tpQ = quartile;
+            }
             fill.style.width = indeterminate ? '' : `${percentage}%`;
             if (labelEl) {
                 if (label || !namedByLabel) { labelEl.textContent = label; }
-            } else { fill.innerText = label; }
+            } else if (fill === el || !fill.querySelector?.('.tp-layer')) {
+                fill.innerText = label;
+            }
             if (valueEl) { valueEl.textContent = indeterminate ? '' : `${percentage}%`; }
             el.ariaValueMin = '0';
             el.ariaValueMax = '100';
@@ -10493,7 +10717,7 @@
         window.renderTexturedProgress = renderTexturedProgress;
         // --- End textured progress bars ---
 
-        async function refreshChunkSnapshot(forceFullRedraw = false) {
+        async function refreshChunkSnapshot(forceFullRedraw = false, {timeoutMs = null} = {}) {
             const refreshBook = currentBookFilename;
             const selectionEpoch = window._bookSelectionEpoch;
             const tokenAtRead = chunkSnapshotBookToken;
@@ -10521,7 +10745,7 @@
             const query = !forceFullRedraw && chunkSnapshotRevision
                 ? `?revision=${encodeURIComponent(chunkSnapshotRevision)}` : '';
             let snapshot;
-            try { snapshot = await API.get('/api/chunks/status' + query); }
+            try { snapshot = await API.get('/api/chunks/status' + query, timeoutMs !== null ? {timeoutMs} : undefined); }
             catch (error) {
                 if (!isCurrentBook(tokenAtRead)) { return cachedChunks; }
                 if (!isCurrentRead()) { return null; }
@@ -10564,6 +10788,7 @@
                 fraction: total > 0 ? completed / total : 0,
                 label: t('core.editor.render-progress-label', 'Rendered {completed} of {total} lines', {completed, total}),
                 valueText: t('core.editor.render-progress-value', 'Rendered {completed} of {total} lines ({percentage}%)', {completed, total, percentage}),
+                state: total > 0 && completed === total ? 'done' : 'running',
             });
             if (chunks.length === 0) {
                 tbody.innerHTML = `<tr><td colspan="6" class="text-center">${escapeHtml(t('core.editor.no-chunks', 'No chunks found. Please generate script first.'))}</td></tr>`;
@@ -10887,14 +11112,14 @@
             const token = chunkSnapshotBookToken;
             try {
                 if (!token || chunkSnapshotBook !== book) {
-                    throw new Error('Open Editor to load the current book before clearing recovery windows.');
+                    throw new Error(t('editor.recovery.open-editor-first', 'Open Editor to load the current book before clearing recovery windows.'));
                 }
                 await API.post('/api/tts/recovery/clear', {expected_book_token: token});
                 if (book === currentBookFilename && token === chunkSnapshotBookToken) {
                     showToast(t('editor.recovery.cleared', 'Retained recovery windows cleared. Saved takes were kept.'), 'success');
                 }
             } catch (error) {
-                showToast(error.message, 'error');
+                showToast(describeApiError(error), 'error');
             }
         };
 
@@ -11821,9 +12046,9 @@
                 // other poller in this file already has, instead of a 9th
                 // bespoke setInterval loop with console-only error handling.
                 _startPolling('render_batch', async () => {
-                    const audio = await API.get('/api/status/audio');
+                    const audio = await API.get('/api/status/audio', {timeoutMs: 10000});
                     if (typeof audio.running !== 'boolean') { throw new Error(t('core.audio.status-unavailable', 'Audio task status is unavailable.')); }
-                    const chunks = await ensureChunkRefresh(false);
+                    const chunks = await ensureChunkRefresh(false, {timeoutMs: 10000});
                     return { audio, chunks };
                 }, {
                     intervalMs: 2000,
@@ -11918,7 +12143,7 @@
             const cancelBtn = config.cancelId ? document.getElementById(config.cancelId) : null;
             statusEl.textContent = t('core.export.in-progress', 'Exporting...');
             if (cancelBtn) { cancelBtn.style.display = ''; }
-            _startPolling(taskName, () => API.get(`/api/status/${taskName}`), {
+            _startPolling(taskName, () => API.get(`/api/status/${taskName}`, {timeoutMs: 10000}), {
                 doneCheck: status => !status.running,
                 onTick: status => {
                     const last = status.logs[status.logs.length - 1] || '';
@@ -12236,12 +12461,12 @@
             formData.append('file', file);
             try {
                 const resp = await fetch('/api/m4b_cover', { method: 'POST', body: formData });
-                if (!resp.ok) { throw new Error((await resp.json()).detail || resp.statusText); }
+                await API._handleError(resp);
                 statusEl.textContent = t('audio.m4b.cover.uploaded', 'Uploaded');
                 statusEl.className = 'small text-success';
             } catch (err) {
                 console.error('Failed to upload M4B cover:', err);
-                statusEl.textContent = err.message;
+                statusEl.textContent = describeApiError(err);
                 statusEl.className = 'small text-danger';
             }
         });
@@ -12256,7 +12481,7 @@
                 statusEl.className = 'small text-muted';
             } catch (err) {
                 console.error('Failed to remove M4B cover:', err);
-                statusEl.textContent = err.message;
+                statusEl.textContent = describeApiError(err);
                 statusEl.className = 'small text-danger';
             }
         };
@@ -12773,7 +12998,7 @@
             const renderLogs = createTaskLogRenderer(el);
             const fetchStatus = () => {
                 if (!initialStatus) {
-                    return API.get(`/api/status/${taskName}`, taskName === 'script' ? {timeoutMs: 10000} : undefined);
+                    return API.get(`/api/status/${taskName}`, {timeoutMs: 10000});
                 }
                 const status = initialStatus;
                 initialStatus = null;
@@ -12854,5 +13079,18 @@
                 fraction: indeterminate ? null : eta.fraction,
                 label: getTaskLabel(taskName),
                 task: getTaskLabel(taskName),
+                state: status.paused ? 'paused' : null,
             });
+        }
+
+        // Pause decorative pixel-art and indeterminate bar animations while the tab is hidden (#3998, #4000).
+        function syncPageHiddenAnimationClass() {
+            const root = typeof document !== 'undefined' ? document.documentElement : null;
+            if (root && root.classList) {
+                root.classList.toggle('pa-hidden', Boolean(document.hidden));
+            }
+        }
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+            syncPageHiddenAnimationClass();
+            document.addEventListener('visibilitychange', syncPageHiddenAnimationClass);
         }

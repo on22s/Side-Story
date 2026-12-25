@@ -50,7 +50,7 @@
                 }
             } catch (e) {
                 if (sequence !== dsbProjectListSequence) { return; }
-                document.getElementById('dsb-project-list-status').innerHTML = '<span>' + t('workbench.projects.refresh-failed', 'Dataset project list could not be refreshed. Showing the last available list. Check that Alexandria is running, then ') + '</span><button type="button" class="btn btn-sm btn-outline-secondary" onclick="dsbLoadProjects()">' + t('workbench.projects.retry', 'Retry project list') + '</button>';
+                document.getElementById('dsb-project-list-status').innerHTML = '<span class="me-2">' + t('workbench.projects.refresh-failed', 'Dataset project list could not be refreshed. Showing the last available list. Check that Alexandria is running, then') + '</span> <button type="button" class="btn btn-sm btn-outline-secondary" onclick="dsbLoadProjects()">' + t('workbench.projects.retry', 'Retry project list') + '</button>';
                 console.error('Failed to load projects:', e);
             }
         }
@@ -346,12 +346,12 @@
         // acknowledgement generation it was dispatched against. A superseded
         // read resolves to null so no obsolete text, audio or token can be
         // installed and no terminal decision can be made from it.
-        function datasetFetchStatus(name, { loadSequence = null, attemptId = null } = {}) {
+        function datasetFetchStatus(name, { loadSequence = null, attemptId = null, timeoutMs = null } = {}) {
             const state = ensureDatasetRowSaveState(name);
             const generation = ++dsbSnapshotGeneration;
             const load = loadSequence ?? dsbProjectLoadSequence;
             const attempt = attemptId ?? state.attemptId;
-            return API.get(`/api/dataset_builder/status/${encodeURIComponent(name)}`).then(result => {
+            return API.get(`/api/dataset_builder/status/${encodeURIComponent(name)}`, timeoutMs !== null ? { timeoutMs } : undefined).then(result => {
                 const current = ensureDatasetRowSaveState(name);
                 if (!isDatasetProjectSelected(name)) { return null; }
                 if (load !== dsbProjectLoadSequence || attempt !== current.attemptId) { return null; }
@@ -1302,7 +1302,7 @@
             if (dsbPolling) { dsbPolling(); }
             const logsEl = document.getElementById('dsb-logs');
             const renderLogs = createTaskLogRenderer(logsEl);
-            dsbPolling = _startPolling(`dataset_builder:${name}`, () => datasetFetchStatus(name), {
+            dsbPolling = _startPolling(`dataset_builder:${name}`, () => datasetFetchStatus(name, { timeoutMs: 10000 }), {
                 intervalMs: 2000,
                 doneCheck: result => !!result && !result.running && !result.ownership_unconfirmed,
                 onTick: result => {
@@ -1314,7 +1314,7 @@
                         // A GET sent before a newer own ACK cannot revive its
                         // rows, audio, revisions or metadata. Refresh identity
                         // from a current read instead of installing it.
-                        const refresh = datasetFetchStatus(name).then(fresh => {
+                        const refresh = datasetFetchStatus(name, { timeoutMs: 10000 }).then(fresh => {
                             if (!fresh) { return; }
                             reconcileDatasetRows(name, fresh.samples || [], fresh.row_revisions,
                                                  { own: false, metadata: fresh });
@@ -1514,12 +1514,40 @@
             if (element && element.textContent !== text) { element.textContent = text; }
         }
 
+        // The answer of the server, so that a change of the language can write the texts again.
+        let _unsupportedPython = null;
+        // Once closed, the notice stays closed until the page loads again or the user clicks the badge.
+        let _unsupportedPythonShown = false;
+        function renderUnsupportedPython() {
+            const notice = document.getElementById('unsupported-python-banner'), badge = document.getElementById('unsupported-python-badge');
+            if (!badge) { return; }
+            // A server from before the update gives no day. After its restart it does.
+            badge.hidden = !_unsupportedPython?.last_day;
+            if (badge.hidden) { notice.style.display = 'none'; return; }
+            // The day has no time, so it is formatted in UTC. West of Greenwich, local time would give the day before.
+            const lastDay = dateStyle => new Intl.DateTimeFormat(getIntlUiLocale(), {dateStyle, timeZone: 'UTC'}).format(new Date(_unsupportedPython.last_day));
+            applySystemStatusText('unsupported-python-text', t('safety.shell.unsupported_python', 'Alexandria runs on Python {version} here, which is no longer tested or supported. The version that you have now keeps working. Only an update after {last_day} may need Python {oldest} or newer. With Pinokio, stop the app and click Update. If this notice comes back, the log of the update says why. With your own environment, follow the steps in the README.', {..._unsupportedPython, last_day: lastDay('long')}));
+            applySystemStatusText('unsupported-python-badge-text', t('safety.shell.unsupported_python_badge', 'Python {version}: updates until {last_day}', {..._unsupportedPython, last_day: lastDay('medium')}));
+            if (!_unsupportedPythonShown) {
+                _unsupportedPythonShown = true;
+                notice.style.display = 'block';
+            }
+        }
+
+        function openUnsupportedPythonNotice() {
+            const notice = document.getElementById('unsupported-python-banner');
+            notice.style.display = 'block';
+            // It is above the bar with the badge, so it can open out of view.
+            notice.scrollIntoView({block: 'nearest'});
+        }
+
         let _systemStatsPending = false;
         async function updateSystemStats() {
             if (_systemStatsPending) { return; }
             _systemStatsPending = true;
             try {
-                const stats = await API.get('/api/system/stats');
+                // A lost response must release the single-flight guard for the next interval.
+                const stats = await API.get('/api/system/stats', {timeoutMs: 10000});
                 const buildWrap = document.getElementById('sys-build');
                 const gpuWrap = document.getElementById('sys-gpu');
                 const diskWrap = document.getElementById('sys-disk');
@@ -1529,6 +1557,8 @@
                     ? t('core.system.build', 'build {revision}', {revision: runtime.short_revision})
                     : t('core.system.build-unknown', 'build unknown'));
                 checkStaleBuild(runtime.short_revision);
+                _unsupportedPython = stats.unsupported_python;
+                renderUnsupportedPython();
                 const packageVersions = Object.entries(runtime.packages || {})
                     .filter(item => item[1])
                     .map(item => `${item[0]} ${item[1]}`)
@@ -1712,7 +1742,11 @@
                     ? t('core.lmstudio.enabled', 'LM Studio set to VRAM-safe settings')
                     : t('core.lmstudio.reset', 'LM Studio reset to default settings'), 'success');
             } catch (e) {
-                showActionError('LM Studio settings update is unconfirmed', e, 'Check the refreshed LM Studio status before changing settings again.');
+                showActionError(
+                    t('core.lmstudio.update-unconfirmed', 'LM Studio settings update is unconfirmed'),
+                    e,
+                    t('core.lmstudio.update-unconfirmed-recovery', 'Check the refreshed LM Studio status before changing settings again.'),
+                );
                 toggle.checked = !enable;
             } finally {
                 toggle._optimizePending = false;
@@ -1778,7 +1812,7 @@
                     if (afterDone) { afterDone(); }
                 }, detachObserver);
             }
-            stopPolling = _startPolling(`reattach:${taskName}`, () => API.get(`/api/status/${encodeURIComponent(taskName)}`), {
+            stopPolling = _startPolling(`reattach:${taskName}`, () => API.get(`/api/status/${encodeURIComponent(taskName)}`, {timeoutMs: 10000}), {
                 scriptRunToken,
                 // When Generate is pending, a terminal status can belong to the
                 // observed task that caused the start to be refused.
@@ -1873,7 +1907,12 @@
                 staleDispatch = !dispatchFence();
             } catch (e) {
                 if (!dispatchFence()) { return; }
-                showActionError('Could not restore running task controls', e, 'Check the app connection and reload task status before starting new work; a task may still be running.', 'warning');
+                showActionError(
+                    t('core.task.restore-all-failed', 'Could not restore running task controls'),
+                    e,
+                    t('core.task.restore-all-recovery', 'Check the app connection and reload task status before starting new work; a task may still be running.'),
+                    'warning',
+                );
                 return;
             }
             const snapshot = statuses;
@@ -2043,7 +2082,7 @@
                 dataset_builder: async () => {
                     const state = await API.get('/api/status/dataset_builder');
                     if (!state.running) { return; }
-                    if (!state.dataset_name) { throw new Error('Active Dataset Builder project is unavailable'); }
+                    if (!state.dataset_name) { throw new Error(t('workbench.dataset.active-unavailable', 'Active Dataset Builder project is unavailable')); }
                     await dsbLoadProjects(state.dataset_name);
                 },
                 voices: () => { reattachTaskActivity('voices', ['btn-suggest-voices'], 'suggest-status', loadVoices); },
@@ -2090,7 +2129,12 @@
                         await attach();
                     } catch (e) {
                         if (!dispatchFence()) { return; }
-                        showActionError(`Could not restore ${name.replaceAll('_', ' ')} controls`, e, 'Check the app connection and task status before starting again; the task may still be running.', 'warning');
+                        showActionError(
+                            t('core.task.restore-controls-failed', 'Could not restore {task} controls', {task: name.replaceAll('_', ' ')}),
+                            e,
+                            t('core.task.restore-controls-recovery', 'Check the app connection and task status before starting again; the task may still be running.'),
+                            'warning',
+                        );
                     }
                 }
             }));
@@ -2098,7 +2142,11 @@
 
         // Init
         window._voiceRosterStartupPending = loadConfig().then(() => loadVoices()).catch(e => {
-            showActionError('Could not load voices', e, 'Retry loading Voices after configuration finishes loading.');
+            showActionError(
+                t('core.voices.startup-load-failed', 'Could not load voices'),
+                e,
+                t('core.voices.startup-load-recovery', 'Retry loading Voices after configuration finishes loading.'),
+            );
         }).finally(() => { window._voiceRosterStartupPending = null; });
         loadCastList(false);
         loadSavedScripts();
@@ -2120,7 +2168,44 @@
             const isBatch = document.getElementById('prep-batch-mode').checked;
             document.getElementById('prep-single-area').style.display = isBatch ? 'none' : 'block';
             document.getElementById('prep-batch-area').style.display  = isBatch ? 'block' : 'none';
+            document.querySelectorAll('.prep-single-only').forEach(el => { el.style.display = isBatch ? 'none' : ''; });
         };
+
+        // Every setting that does not belong to one book. A single start and a batch both send all of them (#3963).
+        function _getPreparerSettings() {
+            const diarizationMode = document.getElementById('prep-diarization-mode').value;
+            return {
+                lang:            document.getElementById('prep-lang').value,
+                min_confidence:  getNumFieldValue('prep-confidence', 0.85),
+                min_snr:         getNumFieldValue('prep-snr', 25, true),
+                model:           document.getElementById('prep-model').value || null,
+                fallback_model:  document.getElementById('prep-fallback-model').value || null,
+                chunk_size:      getNumFieldValue('prep-chunk-size', 10),
+                min_chunk_duration: getNumFieldValue('prep-min-chunk-duration', 2),
+                resume:          document.getElementById('prep-resume').checked,
+                force:           document.getElementById('prep-force').checked,
+                skip_annotation: false,
+                batch_size:      getNumFieldValue('prep-batch-size', 1, true),
+                enrich_with_llm: document.getElementById('prep-enrich-with-llm').checked,
+                allow_cpu_fallback: document.getElementById('prep-allow-cpu-fallback').checked,
+                llm_model_path:  document.getElementById('prep-llm-model-path').value || null,
+                enrich_speaker_attribution: document.getElementById('prep-enrich-speaker').checked,
+                enrich_narration_style:     document.getElementById('prep-enrich-narration').checked,
+                enrich_emotional_tone:      document.getElementById('prep-enrich-emotion').checked,
+                diarize:                    diarizationMode === 'full',
+                auto_detect_speakers:       diarizationMode === 'auto',
+                hf_token:                   document.getElementById('prep-hf-token').value || null,
+            };
+        }
+
+        // The server refuses too, but only after the browser has sent every audio file.
+        function _isPreparerModelMissing(settings) {
+            setFieldFeedback('prep-model');
+            if (settings.model?.trim()) { return false; }
+            setFieldFeedback('prep-model', createUiMessageNode('span', 'error.preparer.missing_model', 'Enter the path of the primary GGUF model under Advanced. The Preparer needs it for every book.'));
+            openConfigField(document.getElementById('prep-model'));
+            return true;
+        }
 
         window.onPrepBatchFilesChange = () => {
             if (prepSubmitting || prepActiveTask === 'batch_preparer') {
@@ -2188,7 +2273,13 @@
                 _pollPreparerLogs(taskName);
             } catch (e) {
                 _applyPreparerControls(null);
-                showActionError(taskName === 'batch_preparer' ? 'Batch preparer start is unconfirmed' : 'Preparer start is unconfirmed', e, 'Check preparer task status and output files before starting again. Review any input or configuration refusal below.');
+                showActionError(
+                    taskName === 'batch_preparer'
+                        ? t('preparer.start.batch-unconfirmed', 'Batch preparer start is unconfirmed')
+                        : t('preparer.start.unconfirmed', 'Preparer start is unconfirmed'),
+                    e,
+                    t('preparer.start.unconfirmed-recovery', 'Check preparer task status and output files before starting again. Review any input or configuration refusal below.'),
+                );
                 return false;
             }
             onAccepted?.();
@@ -2205,7 +2296,11 @@
                 return _submitPreparer(taskName, form, onAccepted);
             } catch (error) {
                 _applyPreparerControls(null);
-                showActionError('Could not prepare selected audio', error, 'Your files are retained. Select an expired or changed preview again before starting.');
+                showActionError(
+                    t('preparer.audio.prepare-failed', 'Could not prepare selected audio'),
+                    error,
+                    t('preparer.audio.prepare-failed-recovery', 'Your files are retained. Select an expired or changed preview again before starting.'),
+                );
             }
         }
 
@@ -2220,37 +2315,20 @@
             const picker = window.preparerChannelPicker;
             const channelSelection = picker ? picker.getSelection() : {channel: 'mix', token: null};
             const sourceFile = document.getElementById('prep-source-file').files[0];
-            const diarizationMode = document.getElementById('prep-diarization-mode').value;
+            const settings = _getPreparerSettings();
+            if (_isPreparerModelMissing(settings)) { return; }
 
             const config = {
+                ...settings,
                 audio_filename: audioFile.name,
                 audio_channel: channelSelection.channel,
                 output_filename: document.getElementById('prep-output').value,
-                lang:            document.getElementById('prep-lang').value,
-                min_confidence:  getNumFieldValue('prep-confidence', 0.85),
-                min_snr:         getNumFieldValue('prep-snr', 25, true),
-                model:           document.getElementById('prep-model').value || null,
-                fallback_model:  document.getElementById('prep-fallback-model').value || null,
                 source_filename: sourceFile ? sourceFile.name : null,
                 source_threshold: getNumFieldValue('prep-source-threshold', 0.65),
                 keep_unaligned:  document.getElementById('prep-keep-unaligned').checked,
-                chunk_size:      getNumFieldValue('prep-chunk-size', 10),
-                min_chunk_duration: getNumFieldValue('prep-min-chunk-duration', 2),
-                resume:          document.getElementById('prep-resume').checked,
-                skip_annotation: false,
                 source_start:    document.getElementById('prep-source-start').value ? getNumFieldValue('prep-source-start', 0, true) : null,
                 source_start_text: document.getElementById('prep-source-start-text').value || null,
                 no_auto_anchor:  document.getElementById('prep-no-auto-anchor').checked,
-                batch_size:      getNumFieldValue('prep-batch-size', 1, true),
-                enrich_with_llm: document.getElementById('prep-enrich-with-llm').checked,
-                allow_cpu_fallback: document.getElementById('prep-allow-cpu-fallback').checked,
-                llm_model_path:  document.getElementById('prep-llm-model-path').value || null,
-                enrich_speaker_attribution: document.getElementById('prep-enrich-speaker').checked,
-                enrich_narration_style:     document.getElementById('prep-enrich-narration').checked,
-                enrich_emotional_tone:      document.getElementById('prep-enrich-emotion').checked,
-                diarize:                    diarizationMode === 'full',
-                auto_detect_speakers:       diarizationMode === 'auto',
-                hf_token:                   document.getElementById('prep-hf-token').value || null,
             };
 
             return _submitPreparerAfterSelection('preparer', async () => {
@@ -2263,7 +2341,11 @@
                 if (sourceFile) { fd.append('source_file', sourceFile); }
 
                 return fd;
-            }, () => picker?.consumeStage?.(channelSelection.token));
+            }, () => {
+                picker?.consumeStage?.(channelSelection.token);
+                // It counts for one start. Left ticked, the next start would delete this run's work.
+                document.getElementById('prep-force').checked = false;
+            });
         };
 
         window.cancelPreparer = () => {
@@ -2276,6 +2358,8 @@
 
             const files = prepBatchQueue.map(t => t.audio);
             const pickers = prepBatchQueue.map(t => t.picker);
+            const settings = _getPreparerSettings();
+            if (_isPreparerModelMissing(settings)) { return; }
             let selections;
             return _submitPreparerAfterSelection('batch_preparer', async () => {
                 selections = await Promise.all(pickers.map(async picker => {
@@ -2288,22 +2372,14 @@
                     audio_filename:  file.name,
                     output_filename: `voice_dataset_${file.name.replace(/\.[^.]+$/, '')}.zip`,
                 }));
-                const diarizationMode = document.getElementById('prep-diarization-mode').value;
-                const body = {
-                    tasks,
-                    lang:           document.getElementById('prep-lang').value,
-                    min_confidence: getNumFieldValue('prep-confidence', 0.85),
-                    min_snr:        getNumFieldValue('prep-snr', 25, true),
-                    diarize:        diarizationMode === 'full',
-                    auto_detect_speakers: diarizationMode === 'auto',
-                    hf_token:       document.getElementById('prep-hf-token').value || null,
-                };
-
                 const fd = new FormData();
-                fd.append('config_json', JSON.stringify(body));
+                fd.append('config_json', JSON.stringify({...settings, tasks}));
                 files.forEach((file, index) => { if (!selections[index].token) { fd.append('audio_files', file); } });
                 return fd;
-            }, () => pickers.forEach((picker, index) => picker.consumeStage?.(selections[index].token)));
+            }, () => {
+                pickers.forEach((picker, index) => picker.consumeStage?.(selections[index].token));
+                document.getElementById('prep-force').checked = false;  // For one start, as above.
+            });
         }
 
         function _pollPreparerLogs(taskName) {
@@ -2311,7 +2387,7 @@
             const logEl = document.getElementById('preparer-logs');
             const renderLogs = createTaskLogRenderer(logEl);
 
-            _startPolling(taskName, () => API.get(`/api/status/${taskName}`), {
+            _startPolling(taskName, () => API.get(`/api/status/${taskName}`, {timeoutMs: 10000}), {
                 doneCheck: state => !state.running,
                 onTick: state => {
                     if (prepActiveTask !== taskName) { return; }
@@ -2323,6 +2399,7 @@
                         fraction: progress && Number.isFinite(progress.fraction) ? progress.fraction : null,
                         label: getTaskLabel(taskName),
                         task: getTaskLabel(taskName),
+                        state: state.paused ? 'paused' : null,
                     });
 
                     // Update batch queue status badges
@@ -2354,6 +2431,27 @@
                     loadPreparerOutputs();  // refresh the download list with any new ZIPs
                 }
             });
+        }
+
+        // The browser can restore an old choice that this computer cannot run.
+        async function loadPreparerSpeakerPackages() {
+            let missing = [];
+            try {
+                missing = (await API.post('/api/preparer/speaker_packages', {})).missing || [];
+            } catch (e) {
+                console.warn(e);
+            }
+            const select = document.getElementById('prep-diarization-mode');
+            for (const option of select.options) {
+                option.disabled = missing.length > 0 && option.value !== 'off';
+            }
+            if (missing.length) {
+                select.value = 'off';
+                select.setAttribute('aria-describedby', 'prep-diarization-missing');
+            } else {
+                select.removeAttribute('aria-describedby');
+            }
+            document.getElementById('prep-diarization-missing').hidden = !missing.length;
         }
 
         // List/download the dataset ZIPs produced by completed preparer runs.

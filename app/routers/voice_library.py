@@ -29,12 +29,17 @@ from core import (
     get_portable_voice_config,
     _norm_name,
     _script_line_counts,
+    _warn_corrupted_json,
+    get_script_line_counts,
     add_known_label,
     get_active_book_id,
     get_cast_adapter_usage,
     get_cast_member_identity,
     get_cast_member_key,
     get_cast_storage_pool,
+    get_library_pool,
+    is_damaged_cast,
+    require_readable_cast,
     get_stored_member_key,
     get_member_labels,
     get_member_spelling_list,
@@ -43,9 +48,11 @@ from core import (
 from voice_manifest import get_resolved_adapter_id_mapping
 from casting_catalog import (CastingMarksCorrupt, get_casting_marks, get_casting_marks_path,
                             get_catalog_voice, get_voice_clone_config, get_voice_lifecycle)
-from tts import (NARRATOR_SPELLINGS, VoiceAliasResolutionError, get_resolved_speaker, get_voice_alias,
-                 get_voice_config_for_version, resolve_narrator_voice_config, voice_is_set)
-from voice_candidates import get_entry_with_current_candidate, get_refused_fields, is_same_voice
+from tts import VoiceAliasResolutionError, get_resolved_speaker, get_voice_alias, get_voice_config_for_version
+from replaced_voice_lines import get_card_for_new_voice, get_voice_card_entry
+from voice_candidates import (NARRATOR_SELECTIONS, VERSION_SELECTIONS, get_card_with_seeds, get_entry_with_current_candidate,
+                              get_narrator_selection, get_played_seed, get_versions_in_changes, get_voice_candidate,
+                              has_voice_to_save, is_chosen_by_narration, is_same_voice)
 from voice_collisions import get_person_key, is_one_voice, require_one_cast_voice_per_person
 from voice_config_store import (InvalidVoiceConfigError, VoiceConfigReadError, ensure_voice_config_storable,
                                 read_voice_config)
@@ -54,7 +61,7 @@ from voice_storage import (_lock_voice_library, translate_library_storage_errors
 from routers.voices import (_apply_book_voice_update, _get_stored_timeline, _refuse_reserved_delivery_version,
                             _require_versions_dict, _validate_consumed_description, _voice_asset_summary)
 from delivery_clips import is_delivery_version_id
-from timeline_anchors import TIMELINE_KEYS, get_style_timeline_index
+from timeline_anchors import TIMELINE_KEYS
 from book_state_transaction import (ensure_book_state, get_book_fault_response,
                                     get_book_snapshot, get_book_snapshot_token)
 from utils import atomic_json_write, file_lock, is_generic_speaker, safe_load_json, secure_filename
@@ -160,19 +167,23 @@ def _cast_match_pool(lib: dict, cast_name: str, book_id: Optional[str] = None,
                 "type": (m.get("config") or {}).get("type"),
                 "known_as": add_known_label(entry["known_as"], entry["name"]),
                 "labels": get_member_labels(entry, aliases)}
-    pool = {}
-    for k, m in lib["shared"].items():
-        pool[k] = candidate(k, m, "shared")
-    for k, m in lib["casts"][cast_name].get("members", {}).items():
-        if m.get("generic") and not include_all_generic and m.get("book_id") != book_id:
-            continue
-        if is_generic_speaker(m.get("name", k)) and not m.get("book_id"):
-            continue  # legacy ambiguous generic entry
-        for shared_key in [s for s in pool if pool[s]["source"] == "shared"
-                           and get_cast_member_identity(s) == get_cast_member_identity(k)]:
-            del pool[shared_key]
-        pool[k] = candidate(k, m, "cast")
+    pool = {k: candidate(k, m, "shared") for k, m in get_library_pool(lib)[0].items()}
+    members, damaged = get_library_pool(lib, cast_name)
+    members = {k: m for k, m in members.items()
+               if (include_all_generic or not m.get("generic") or m.get("book_id") == book_id)
+               and (m.get("book_id") or not is_generic_speaker(m.get("name", k)))}  # legacy ambiguous generic entry
+    # A damaged member still counts here: the user chooses, the shared voice does not take its place.
+    own = {get_cast_member_identity(k) for k in (*members, *damaged)}
+    pool = {k: shared for k, shared in pool.items() if get_cast_member_identity(k) not in own}
+    pool.update({k: candidate(k, m, "cast") for k, m in members.items()})
     return pool
+
+
+def _get_damaged_member_warnings(lib, cast_name):
+    """Name the saved voices that a matching leaves out because they are damaged (#3743)."""
+    names = [*get_library_pool(lib, cast_name)[1].values(), *get_library_pool(lib)[1].values()]
+    return [f"These saved voices are damaged, so they were left out: {get_member_spelling_list(names)}. "
+            "Remove them on the Voices tab, then save them again."] if names else []
 
 
 def _build_match_proposals(counts: Dict[str, int], pool: dict) -> List[dict]:
@@ -212,17 +223,27 @@ def _match_via(candidate: dict, label: Optional[str]) -> str:
 
 
 def _remember_applied_labels(cast_name: str, mapping: Dict[str, str],
-                             applied: List[str]) -> None:
+                             applied: List[str],
+                             sources: dict[str, str] | None = None) -> None:
     """Record each applied character label on its library member (`known_as`)
     so a renamed character matches by identity in the next book. One library
     transaction; skips generic labels and members that no longer exist."""
-    wanted = {char: mapping[char] for char in applied if char in mapping}
+    wanted = {
+        char: (mapping[char], None if sources is None else sources.get(char))
+        for char in applied
+        if char in mapping and (sources is None or sources.get(char) in ("cast", "shared"))
+    }
     if not wanted:
         return
     def remember(lib):
-        for char, key in wanted.items():
-            entry = (lib["casts"].get(cast_name, {}).get("members", {}).get(key)
-                     or lib["shared"].get(key))
+        for char, (key, source) in wanted.items():
+            if source == "cast":
+                entry = lib["casts"].get(cast_name, {}).get("members", {}).get(key)
+            elif source == "shared":
+                entry = lib["shared"].get(key)
+            else:
+                entry = (lib["casts"].get(cast_name, {}).get("members", {}).get(key)
+                         or lib["shared"].get(key))
             if not entry or entry.get("generic") or is_generic_speaker(char):
                 continue
             labels = add_known_label(entry.get("known_as"), entry.get("name", ""))
@@ -232,7 +253,7 @@ def _remember_applied_labels(cast_name: str, mapping: Dict[str, str],
 
 # Refusals about one book's own voices: they stay in that book's row, with their catalog key.
 BOOK_VOICE_REFUSALS = {"error.voice.cast_splits_person", "error.voice.cast_file_damaged",
-                       "error.voice.cast_entry_damaged", "error.voice.cast_member_damaged",
+                       "error.voice.cast_entry_damaged", "error.voice.cast_member_damaged", "error.voice.cast_script_damaged",
                        "error.voice.cast_book_failed"}
 
 
@@ -319,45 +340,11 @@ def _get_kept_alias(char, card, voices, speakers):
         return None  # the aliases form a loop, or this one names the character itself
 
 
-# The options of "Narrator selection" on the Voices tab, with the words that the page shows.
-NARRATOR_SELECTIONS = {
-    "global": "Global", "focus": "Scene focus", "chapter": "Chapter", "character": "Character focus",
-    "gender": "Gender", "age": "Age", "gender_age": "Gender + age", "character_gender": "Character + gender",
-    "character_age": "Character + age", "character_gender_age": "Character + gender + age"}
-# The ones that choose among the narrator's own saved versions (tts.resolve_narrator_voice_config).
-VERSION_SELECTIONS = {"gender", "age", "gender_age", "chapter"}
-
-
-def _get_narrator_selection(char, card):
-    """-> the narrator selection that narration reads from this card; "global" is none."""
-    selection = (card or {}).get("narrator_strategy")
-    return selection if char in NARRATOR_SPELLINGS and isinstance(
-        selection, str) and selection in NARRATOR_SELECTIONS else "global"
-
-
 def _get_usable_versions(card):
     """-> (the saved versions that hold a voice, the character states). A damaged version is in neither."""
     usable = {key: value for key, value in ((card or {}).get("versions") or {}).items() if isinstance(value, dict)}
     return ({key: value for key, value in usable.items() if "persona_state" not in value},
             {key: value for key, value in usable.items() if "persona_state" in value})
-
-
-def _is_chosen_by_narration(char, card, version_id):
-    """Whether the narrator selection of a card chooses this version for some line. It then plays without the card."""
-    version = card["versions"][version_id]
-    line = {"narrator_version": version_id, "narrator_gender": version.get("gender"), "narrator_age_group": version.get("age_group")}
-    return not get_voice_alias(card) and resolve_narrator_voice_config(char, {char: card}, line)[char] == version
-
-
-def _get_versions_in_changes(card):
-    """-> the saved versions, also character states, that the voice changes of a card play over the card."""
-    alias, versions = get_voice_alias(card), card.get("versions") or {}
-    # Of two changes at one line, the later one counts.
-    used = {(get_style_timeline_index(point), str(point.get("from_uid"))): point.get("version_id")
-            for point in card.get("version_timeline") or [] if point}
-    # A name with an alias speaks as the other name, unless its version says otherwise.
-    return {key for key in used.values() if isinstance(versions.get(key), dict)
-            and not (alias and get_voice_alias(get_voice_config_for_version(card, key)) == alias)}
 
 
 def _get_versions_with_cast(current, cast_voice, selection):
@@ -370,77 +357,44 @@ def _get_versions_with_cast(current, cast_voice, selection):
     manual, states = _get_usable_versions(current)
     must_move = selection in VERSION_SELECTIONS and any(_get_usable_versions(cast_voice))
     moved = [key for key, value in manual.items() if must_move and value != cast_versions.get(key)]
-    seed = {"seed": _get_seed(cast_voice)}
-    in_use = {point.get("version_id") for point in current.get("version_timeline") or [] if point} | cast_versions.keys()
-    def is_brought_again(key, value):
-        """An earlier cast's version can be here under a free name. When its cast brings it again, one is enough."""
-        same = cast_versions.get(re.sub(r" \(\d+\)$", "", key))
-        return key not in in_use and isinstance(same, dict) and {**seed, **same} == {**seed, **value}
-    again = [key for key, value in manual.items() if is_brought_again(key, value)]
-    own = {key: value for key, value in own.items() if key not in (*moved, *again)}
+    own = {key: value for key, value in own.items() if key not in moved}
     versions = {**cast_versions, **{key: value for key, value in own.items()
                                     if key in states or not isinstance(cast_versions.get(key), dict)}}
     for key, value in own.items():
         if value not in versions.values():
             versions[next(name for name in (f"{key[:70]} ({n})" for n in itertools.count(2))
-                          if name not in versions and name not in again)] = value
+                          if name not in versions)] = value
     return versions, moved
 
 
-def _has_voice_to_save(voice):
-    """Whether a voice is more than a preset that the user can pick again."""
-    return voice_is_set(voice) or any(
-        str(voice.get(field) or "").strip() for field in ("character_style", "default_style", "voice_presentation"))
-
-
-def _get_seed(voice):
-    """-> the seed that a voice renders with, in a form that "Use" accepts. -1 is a random one."""
-    if "seed" in voice and "seed" not in get_refused_fields(voice):
-        return voice["seed"]
-    try:
-        return int(voice.get("seed", -1))
-    except (TypeError, ValueError):
-        return -1
-
-
-def _get_card_with_seeds(char, card, new_seed, new_selection):
-    """-> a card whose saved voices and versions keep their sound when the card gets a new seed.
-
-    One without a seed uses the seed on the card, so it needs the old one as its own. But a
-    version that the narrator selection chooses plays without the card, so it stays as it is,
-    unless a voice change uses it too. After a selection by gender or age, which leaves hardly a
-    line to the voice changes, that counts only when the new selection cannot choose it."""
-    seed = _get_seed(card)
-    if str(seed) == str(new_seed):
-        return card
-    def get_with_seed(voice):
-        return {**voice, "seed": seed} if isinstance(voice, dict) and "seed" not in voice else voice
-    only_narration = new_selection in VERSION_SELECTIONS and _get_narrator_selection(char, card) != "chapter"
-    in_changes = set() if only_narration else _get_versions_in_changes(card)
-    def plays_alone(key, value):
-        return isinstance(value, dict) and key not in in_changes and _is_chosen_by_narration(char, card, key)
-    return {**card, "candidates": [get_with_seed(item) for item in card.get("candidates") or []],
-            "versions": {key: value if plays_alone(key, value) else get_with_seed(value)
-                         for key, value in (card.get("versions") or {}).items()}}
-
-
-def _get_saved_voices(char, card, saved, moved_versions):
+def _get_saved_voices(char, card, saved, moved_versions, cast_card):
     """-> the saved voices `saved` of a card, with the voice in use and each moved version among them (#3673).
 
     A version joins them as this book played it: over the card in a voice change, and alone when
-    the narrator selection chose it. One that nothing used joins as a voice change would play it."""
-    voices, in_changes = [card] if _has_voice_to_save(card) else [], _get_versions_in_changes(card)
+    the narrator selection chose it. One that nothing used joins as a voice change would play it.
+    It keeps its name, because the list shows the id of a saved voice that has no date. A saved
+    voice of the cast can have the same name, and then both stay."""
+    voices, in_changes = [(None, card)] if has_voice_to_save(card) else [], get_versions_in_changes(card)
     for version_id in moved_versions:
-        chosen = _is_chosen_by_narration(char, card, version_id)
+        chosen = is_chosen_by_narration(char, card, version_id)
         if version_id in in_changes or not chosen:
-            voices.append(get_voice_config_for_version(card, version_id))
+            voices.append((version_id, get_voice_config_for_version(card, version_id)))
         if chosen:
-            voices.append({"type": "custom", **card["versions"][version_id]})
-    for voice in voices:
+            voices.append((version_id, {"type": "custom", **card["versions"][version_id]}))
+    theirs = [{"seed": get_played_seed(cast_card), **item} for item in cast_card.get("candidates") or []]
+    for name, voice in voices:
         # "Use" gives a saved voice without a seed the one on the card.
-        heard = [{"seed": _get_seed(card), **item} for item in saved]
-        voice = {**voice, "seed": _get_seed(voice), "candidates": heard}
-        saved = saved + get_entry_with_current_candidate(voice, any_preset=True)["candidates"][len(saved):]
+        heard = [{"seed": get_played_seed(card), **item} for item in saved]
+        voice = {**voice, "seed": get_played_seed(voice), "candidates": heard}
+        if name is None or name in {".", ".."} or re.search(r"[/\\]", name):  # "Use" sends the id as a part of the address
+            saved = saved + get_entry_with_current_candidate(voice, any_preset=True)["candidates"][len(saved):]
+            continue
+        for free in itertools.chain([name], (f"{name[:70]} ({n})" for n in itertools.count(2))):
+            has_name = next((item for item in heard + theirs if item["candidate_id"] == free), None)
+            if has_name is None:
+                saved = saved + [{**get_voice_candidate(voice, any_preset=True), "candidate_id": free}]
+            if has_name is None or is_same_voice(has_name, voice):
+                break
     return saved
 
 
@@ -455,7 +409,7 @@ def _add_cast_candidates(cfg, saved):
 
     The book's copy wins when both have an id, or when both sound the same and the user did
     not give each its own name."""
-    seed, added, active = {"seed": _get_seed(cfg)}, [], cfg.get("active_candidate")
+    seed, added, active = {"seed": get_played_seed(cfg)}, [], cfg.get("active_candidate")
     def is_same(own, item):
         return own["candidate_id"] == item["candidate_id"] or not (
             _is_named_by_user(own) and _is_named_by_user(item)) and is_same_voice({**seed, **own}, {**seed, **item})
@@ -492,7 +446,7 @@ def _get_alias_notes(char, before, after):
 def _get_version_notes(char, old, card, cast_selection):
     name, notes, moved = get_member_spelling_list([char]), [], []
     manual, states = _get_usable_versions(card)
-    selection, old_selection = _get_narrator_selection(char, card), _get_narrator_selection(char, old)
+    selection, old_selection = get_narrator_selection(char, card), get_narrator_selection(char, old)
     shown = NARRATOR_SELECTIONS[selection]
     if selection != cast_selection:
         wanted = NARRATOR_SELECTIONS[cast_selection]
@@ -509,8 +463,6 @@ def _get_version_notes(char, old, card, cast_selection):
         if selection in VERSION_SELECTIONS and isinstance(value, dict):
             moved.append(key)
             continue
-        if key not in versions:
-            continue  # a copy of an earlier cast's version, which this cast brings again
         kept = [other for other, part in versions.items() if part == value][0]
         notes.append(f"The saved version {get_member_spelling_list([key])} of {name} now comes from the cast. "
                      f"The one that had this name stays as {get_member_spelling_list([kept])}.")
@@ -530,16 +482,16 @@ def _get_change_notes(after, applied):
     """-> one note for all characters each, so that a large cast stays readable."""
     changes, states = [], []
     for char in applied:
-        name, used = get_member_spelling_list([char]), _get_versions_in_changes(after[char])
+        name, used = get_member_spelling_list([char]), get_versions_in_changes(after[char])
         manual = used & _get_usable_versions(after[char])[0].keys()
         if manual:
             changes.append(f"{name} ({get_member_spelling_list(sorted(manual))})")
         # The narrator has a note of its own when narration also chooses among the states.
-        if used - manual and _get_narrator_selection(char, after[char]) not in VERSION_SELECTIONS:
+        if used - manual and get_narrator_selection(char, after[char]) not in VERSION_SELECTIONS:
             states.append(name)
     notes = []
     if changes:
-        notes.append(f"The voice changes of this book stay, with the saved versions that they use: {', '.join(changes)}.")
+        notes.append(f"The voice changes of this book stay. They use these saved versions: {', '.join(changes)}.")
     if states:
         notes.append(f"The character states of {', '.join(states)} keep their own voices.")
     return notes
@@ -551,18 +503,20 @@ def get_cast_apply_notes(before, after, cast_voices, applied):
 
     A note says what is on the card. It never says what a line sounds like, because a
     saved book has no line list here."""
+    before = {**before, **{char: get_card_for_new_voice(before, char, with_unused_strategy=True) for char in applied}}
     return [note for char in applied for note in (
         *_get_alias_notes(char, before, after),
-        *_get_version_notes(char, _get_card_with_seeds(char, before.get(char) or {}, _get_seed(after[char]),
-                                                       _get_narrator_selection(char, after[char])),
-                            after[char], _get_narrator_selection(char, cast_voices.get(char))))
+        *_get_version_notes(char, get_card_with_seeds(char, before.get(char) or {}, get_played_seed(after[char]),
+                                                       get_narrator_selection(char, after[char])),
+                            after[char], get_narrator_selection(char, cast_voices.get(char))))
             ] + _get_change_notes(after, applied)
 
 
 def _apply_cast_mapping(lib: dict, cast_name: str, mapping: Dict[str, str],
                          current_config: dict, chars: Optional[dict] = None,
                          book_id: Optional[str] = None,
-                         speakers: Optional[dict] = None) -> Tuple[dict, List[str]]:
+                         speakers: Optional[dict] = None,
+                         sources: dict[str, str] | None = None) -> Tuple[dict, List[str]]:
     """Apply a confirmed character -> library member mapping onto a voice_config
     dict, returning a new dict (current_config is not mutated) along with the
     list of characters that were actually applied.
@@ -575,20 +529,21 @@ def _apply_cast_mapping(lib: dict, cast_name: str, mapping: Dict[str, str],
         # cast members win over shared on collision
         cast_entry = lib["casts"][cast_name].get("members", {}).get(key)
         if cast_entry is not None:
-            return cast_entry
-        return lib["shared"].get(key)
+            return cast_entry, "cast"
+        return lib["shared"].get(key), "shared"
 
     speakers = chars if speakers is None else speakers
     cast_voices = {}
+    applied_sources = {}
     damaged = []
     for char, key in mapping.items():
         if chars is not None and char not in chars:
             continue
         if book_id and is_generic_speaker(char):
             scoped_key = get_cast_member_key(char, book_id)
-            if resolve_entry(scoped_key):
+            if resolve_entry(scoped_key)[0]:
                 key = scoped_key
-        entry = resolve_entry(key)
+        entry, source = resolve_entry(key)
         if not entry:
             continue
         if _is_damaged_member(char, entry, book_id):
@@ -608,11 +563,16 @@ def _apply_cast_mapping(lib: dict, cast_name: str, mapping: Dict[str, str],
             # Only a hand-edited library reaches this; version saves refuse it too.
             _refuse_reserved_delivery_version()
         cast_voices[char] = cfg
+        applied_sources[char] = source
     if damaged:
         characters = get_member_spelling_list(damaged)
         raise AppError(409, f"The voices that this cast has for {characters} are damaged, so this book was not "
                             "changed. Choose other cast voices for these characters, then apply the cast again.",
                        key="error.voice.cast_member_damaged", values={"characters": characters})
+    if sources is not None:
+        sources.clear()
+        sources.update(applied_sources)
+    current_config = {**current_config, **{char: get_card_for_new_voice(current_config, char, with_unused_strategy=True) for char in cast_voices}}
     result_config = {**current_config, **cast_voices}
     for char in sorted(cast_voices):
         # Every new card is there now, so the order of the mapping does not decide which alias stays.
@@ -625,8 +585,8 @@ def _apply_cast_mapping(lib: dict, cast_name: str, mapping: Dict[str, str],
         # another spelling of the same person, ready flag, versions, voice/style
         # timelines and delivery-clip lines, and the seed the cast does not set.
         old = current_config.get(char) if isinstance(current_config.get(char), dict) else {}
-        if "seed" not in cfg and str(_get_seed(old)) != "-1":
-            cfg["seed"] = _get_seed(old)  # a cast voice without a seed does not clear it, as with "Use"
+        if "seed" not in cfg and str(get_played_seed(old)) != "-1":
+            cfg["seed"] = get_played_seed(old)  # a cast voice without a seed does not clear it, as with "Use"
         if old.get("age_group"):
             cfg["age_group"] = old["age_group"]  # of the character, not of the voice, so "Use" keeps it too
         if old.get("ready"):
@@ -635,13 +595,13 @@ def _apply_cast_mapping(lib: dict, cast_name: str, mapping: Dict[str, str],
             cfg["style_timeline"] = copy.deepcopy(old["style_timeline"])
         if "delivery_lines" in old:
             cfg["delivery_lines"] = copy.deepcopy(old["delivery_lines"])
-        selection = _get_narrator_selection(char, cfg)
-        current = _get_card_with_seeds(char, old, _get_seed(cfg), selection if any(_get_usable_versions(cfg)) else "global")
+        selection = get_narrator_selection(char, cfg)
+        current = get_card_with_seeds(char, old, get_played_seed(cfg), selection if any(_get_usable_versions(cfg)) else "global")
         versions, moved = _get_versions_with_cast(current, cfg, selection)
         if selection in VERSION_SELECTIONS and not any(_get_usable_versions(cfg)) and any(
                 _get_usable_versions({"versions": versions})):
             selection = "global"  # the narrator of the cast must be heard, not a version of the book
-        if selection == "global" and {_get_narrator_selection(char, card) for card in (cfg, current)} != {"global"}:
+        if selection == "global" and {get_narrator_selection(char, card) for card in (cfg, current)} != {"global"}:
             cfg["narrator_strategy"] = "global"  # by name, because the page keeps the old option when a card has none
         if versions:
             cfg["versions"] = versions
@@ -664,10 +624,10 @@ def _apply_cast_mapping(lib: dict, cast_name: str, mapping: Dict[str, str],
                 cfg[field] = current[field]
             elif cfg.get(field) in ("reviewed", "approved", "rejected") or (field in current and field not in cfg):
                 cfg[field] = default
-        saved = _get_saved_voices(char, old, current.get("candidates") or [], moved)
+        saved = _get_saved_voices(char, old, current.get("candidates") or [], moved, cfg)
         if saved:
             # The book's saved voices stay (#3673).
-            cfg = get_entry_with_current_candidate(_add_cast_candidates(cfg, saved), any_preset=_has_voice_to_save(cfg))
+            cfg = get_entry_with_current_candidate(_add_cast_candidates(cfg, saved), any_preset=has_voice_to_save(cfg))
         result_config[char] = cfg
     return result_config, list(cast_voices)
 
@@ -675,10 +635,11 @@ def _apply_cast_mapping(lib: dict, cast_name: str, mapping: Dict[str, str],
 def _apply_cast_to_config_file(config_path: str, lib: dict, cast_name: str,
                                 mapping: Dict[str, str], chars: Optional[dict] = None,
                                 book_id: Optional[str] = None,
-                                require_members: bool = False) -> Tuple[List[str], List[str]]:
+                                require_members: bool = False) -> Tuple[List[str], List[str], dict[str, str]]:
     """Load a voice_config.json (if present), apply the cast mapping under a file
     lock, write it back atomically if anything changed, and return the list of
-    characters that were applied and the notes for the user.
+    characters that were applied, the notes for the user, and each applied
+    character's library pool ("cast" or "shared").
 
     Every refusal comes before the write, so a refused book keeps its file.
     The route translates lock timeouts and full disks after the locks unwind.
@@ -696,11 +657,12 @@ def _apply_cast_to_config_file(config_path: str, lib: dict, cast_name: str,
 
         require_one_cast_voice_per_person(cast_voices, chars or ())
         if not applied:
-            return [], []
+            return [], [], {}
         current_config = _read_saved_book_voices(config_path)
         _require_undamaged_voices(current_config, applied, config_path)
+        sources: dict[str, str] = {}
         updated, applied = _apply_cast_mapping(
-            lib, cast_name, mapping, current_config, chars=chars, book_id=book_id)
+            lib, cast_name, mapping, current_config, chars=chars, book_id=book_id, sources=sources)
         notes = get_cast_apply_notes(current_config, updated, cast_voices, applied)
         try:
             atomic_json_write(updated, config_path, allow_nonatomic_fallback=False)
@@ -708,7 +670,7 @@ def _apply_cast_to_config_file(config_path: str, lib: dict, cast_name: str,
             # The file is saved as a whole, so text on any character can stop it.
             _require_undamaged_voices(current_config, current_config, config_path)
             raise
-    return applied, notes
+    return applied, notes, sources
 
 
 def _get_cast_library(cast_name):
@@ -716,6 +678,7 @@ def _get_cast_library(cast_name):
     lib = _load_voice_library()
     if cast_name not in lib["casts"]:
         raise HTTPException(status_code=404, detail=f"Cast '{cast_name}' not found.")
+    require_readable_cast(lib, cast_name)
     return lib
 
 
@@ -723,15 +686,49 @@ def _is_safe_saved_script_name(name):
     return bool(name) and secure_filename(name) == name
 
 
+def _get_names_with_half_a_character(names):
+    """Half of a character that needs two (a lone surrogate) cannot be sent to the page as JSON."""
+    return [name for name in names if name.encode("utf-8", errors="replace").decode("utf-8") != name]
+
+
+def _get_open_book_line_counts():
+    """-> the lines of each speaker of the open book, for the page. A damaged script must not close the voice library."""
+    try:
+        counts = _script_line_counts()
+    except RecursionError as error:  # nested deeper than JSON can be read
+        _warn_corrupted_json("script", SCRIPT_PATH, "using empty line counts", error)
+        return {}
+    damaged = _get_names_with_half_a_character(counts)
+    if damaged:
+        logger.warning("Leaving out %d speaker name(s) with half a character in the open script", len(damaged))
+    return {name: count for name, count in counts.items() if name not in damaged}
+
+
+def _get_saved_script_counts(script_path):
+    """-> the lines of each speaker in a saved book. A script that cannot be read is an error, not a
+    book without lines (#3744)."""
+    if not os.path.isfile(script_path):
+        raise HTTPException(status_code=404, detail="Saved script not found")
+    try:
+        script = safe_load_json(script_path)
+    except RecursionError:  # nested deeper than JSON can be read
+        script = None
+    counts = get_script_line_counts(script) if isinstance(script, list) else None
+    if counts is None or _get_names_with_half_a_character(counts):
+        file = os.path.basename(script_path)
+        raise AppError(409, f"The saved script {file} is damaged or cannot be read. "
+                            "Restore it from a backup, then try again.",
+                       key="error.voice.cast_script_damaged", values={"file": file})
+    return counts
+
+
 def _apply_cast_to_saved_book(name, cast_name, mapping):
     script_path = os.path.join(SCRIPTS_DIR, f"{name}.json")
     with _lock_voice_library(VOICE_LIBRARY_PATH), \
             ensure_saved_book_state(os.path.dirname(SCRIPT_PATH), SCRIPTS_DIR), file_lock(script_path):
         lib = _get_cast_library(cast_name)
-        if not os.path.isfile(script_path):
-            raise HTTPException(status_code=404, detail="Saved script not found")
+        chars = _get_saved_script_counts(script_path)
         book_id = _get_saved_book_id(name)
-        chars = _script_line_counts(script_path)
         return _apply_cast_to_config_file(
             os.path.join(SCRIPTS_DIR, f"{name}.voice_config.json"),
             lib, cast_name, mapping, chars=chars, book_id=book_id, require_members=True)
@@ -747,16 +744,16 @@ def _apply_cast_to_current_book(cast_name, mapping, book_token):
         # Keep an unmapped cast from rewriting or creating the active config.
         cast_voices, applied = _apply_cast_mapping(lib, cast_name, mapping, {}, book_id=snapshot["book_id"])
         if not applied:
-            return [], []
+            return [], [], {}
         speakers = _script_line_counts(SCRIPT_PATH)
         require_one_cast_voice_per_person(cast_voices, speakers)
-        saved, notes = {}, []
+        saved, notes, sources = {}, [], {}
         def transform(current):
             nonlocal applied, notes, saved
             saved = current
             _require_undamaged_voices(current, applied, VOICE_CONFIG_PATH)
             updated, applied = _apply_cast_mapping(
-                lib, cast_name, mapping, current, book_id=snapshot["book_id"], speakers=speakers)
+                lib, cast_name, mapping, current, book_id=snapshot["book_id"], speakers=speakers, sources=sources)
             notes = get_cast_apply_notes(current, updated, cast_voices, applied)
             return updated
         try:
@@ -768,7 +765,7 @@ def _apply_cast_to_current_book(cast_name, mapping, book_token):
                 # The open book is saved as a whole, so damage on any character stops it.
                 _require_undamaged_voices(saved, saved, VOICE_CONFIG_PATH)
             raise
-        return applied, notes
+        return applied, notes, sources
 
 
 @router.get("/api/voice_library")
@@ -777,18 +774,23 @@ async def voice_library_get():
     return await asyncio.to_thread(_build_voice_library_response)
 
 
+def _get_damaged_rows(damaged):
+    """List damaged members under their name, so that the user can remove them (#3743)."""
+    return [{"key": key, "name": name, "type": "damaged", "damaged": True} for key, name in sorted(damaged.items())]
+
+
 def _build_voice_library_response():
     """Return the full library plus the current book's characters with line counts."""
     lib = _load_voice_library()
-    counts = _script_line_counts()
+    counts = _get_open_book_line_counts()
 
     casts = []
     for cast_name, cast in sorted(lib["casts"].items()):
-        members = cast.get("members", {})
+        members, damaged = get_library_pool(lib, cast_name)
         adapter_usage = get_cast_adapter_usage(lib, cast_name)
         casts.append({
             "name": cast_name,
-            "member_count": len(members),
+            "member_count": len(members) + len(damaged),
             "members": [
                 {"key": k, "name": m.get("name", k), "type": (m.get("config") or {}).get("type"),
                  "adapter_id": (m.get("config") or {}).get("adapter_id"),
@@ -797,15 +799,17 @@ def _build_voice_library_response():
                  "book_id": m.get("book_id"), "assignments": m.get("assignments", {}),
                  "known_as": add_known_label(m.get("known_as"), m.get("name", k))}
                 for k, m in sorted(members.items())
-            ],
+            ] + _get_damaged_rows(damaged),
             "adapter_usage": adapter_usage,
+            **({"damaged": True} if is_damaged_cast(cast) else {}),
         })
 
+    members, damaged = get_library_pool(lib)
     shared = [
         {"key": k, "name": m.get("name", k), "type": (m.get("config") or {}).get("type"),
          "line_count": m.get("line_count", 0)}
-        for k, m in sorted(lib["shared"].items())
-    ]
+        for k, m in sorted(members.items())
+    ] + _get_damaged_rows(damaged)
 
     current_characters = [
         {"name": name, "line_count": counts[name]}
@@ -857,6 +861,7 @@ def save_catalog_member(request: CatalogMemberRequest):
     def save(lib):
         if cast_name not in lib["casts"]:
             raise HTTPException(status_code=404, detail="Collection not found; create the cast first.")
+        require_readable_cast(lib, cast_name)
         try:
             lifecycle = get_voice_lifecycle(get_casting_marks(get_casting_marks_path(VOICE_LIBRARY_PATH)), request.voice_id)
         except CastingMarksCorrupt as error:
@@ -929,6 +934,7 @@ async def voice_library_delete_member(cast: str, key: str):
         else:
             if cast not in lib["casts"]:
                 raise HTTPException(status_code=404, detail=f"Cast '{cast}' not found.")
+            require_readable_cast(lib, cast)
             pool = lib["casts"][cast].setdefault("members", {})
         if key not in pool:
             raise HTTPException(status_code=404, detail=f"Member '{key}' not found.")
@@ -949,14 +955,15 @@ def _save_voice_library_sync(request):
         except InvalidVoiceConfigError as exc:
             raise VoiceConfigReadError("Voice config could not be decoded") from exc
 
-        counts = _script_line_counts()
+        counts = _get_open_book_line_counts()
         book_id = get_active_book_id()
         if cast_name not in lib["casts"]:
             raise HTTPException(status_code=404, detail=f"Cast '{cast_name}' not found. Create it first.")
+        require_readable_cast(lib, cast_name)
         saved = {"cast": [], "shared": []}
         for char in request.characters:
-            config = voice_config.get(char)
-            if not config:
+            _, config = get_voice_card_entry(voice_config, char, same_person_only=True)
+            if not isinstance(config, dict) or not config:
                 continue
             try:
                 key = get_cast_member_key(char, book_id)
@@ -1001,11 +1008,11 @@ def _build_cast_match_response(request: CastCreateRequest):
         cast_name = request.name.strip()
         lib = _get_cast_library(cast_name)
         pool = _cast_match_pool(lib, cast_name, snapshot["book_id"])
-        counts = _script_line_counts()
+        counts = _get_open_book_line_counts()
         if not counts:
             raise HTTPException(status_code=400, detail="No characters in the current book. Generate a script first.")
         proposals = _build_match_proposals(counts, pool)
-        return {"cast": cast_name, "proposals": proposals,
+        return {"cast": cast_name, "proposals": proposals, "warnings": _get_damaged_member_warnings(lib, cast_name),
                 "book_token": get_book_snapshot_token(snapshot)}
 
 
@@ -1028,26 +1035,34 @@ def _build_bulk_cast_match_response(request: CastMatchBulkRequest):
     pool = _cast_match_pool(lib, cast_name, include_all_generic=True)
 
     def _collect_counts():
-        counts = {}
+        """-> (the lines of each speaker, how many books were read, why each other book was not)."""
+        counts, book_count, left_out = {}, 0, []
         for name in dict.fromkeys(request.script_names):
-            if not _is_safe_saved_script_name(name):
-                raise HTTPException(status_code=400, detail="Invalid script name")
-            safe_name = name
-            script_path = os.path.join(SCRIPTS_DIR, f"{safe_name}.json")
-            for char, n in _script_line_counts(script_path).items():
+            try:
+                if not _is_safe_saved_script_name(name):
+                    raise HTTPException(status_code=400, detail=(
+                        "Its file name has characters that a cast cannot use. Rename its files in the scripts folder."))
+                book = _get_saved_script_counts(os.path.join(SCRIPTS_DIR, f"{name}.json"))
+            except HTTPException as error:
+                # One book never stops the others (#3747).
+                left_out.append(f"Book '{name}' was left out: {error.detail}")
+                continue
+            book_count += 1
+            for char, n in book.items():
                 counts[char] = counts.get(char, 0) + n
-        return counts
+        return counts, book_count, left_out
 
     # The complete response, including matching, runs in the route's worker.
     with ensure_saved_book_state(os.path.dirname(SCRIPT_PATH), SCRIPTS_DIR):
-        counts = _collect_counts()
+        counts, book_count, left_out = _collect_counts()
 
     if not counts:
-        raise HTTPException(status_code=400, detail="No characters found in the selected books.")
+        raise HTTPException(status_code=400, detail=" ".join(["No characters found in the selected books.", *left_out]))
 
     proposals = _build_match_proposals(counts, pool)
 
-    return {"cast": cast_name, "proposals": proposals, "book_count": len(set(request.script_names))}
+    return {"cast": cast_name, "proposals": proposals, "book_count": book_count,
+            "warnings": left_out + _get_damaged_member_warnings(lib, cast_name)}
 
 
 def get_cast_label_persistence_warning(cast_name: str) -> str:
@@ -1057,7 +1072,7 @@ def get_cast_label_persistence_warning(cast_name: str) -> str:
             "mappings when applying this cast to another book.")
 
 
-def _remember_labels_with_warning(cast_name, mapping, applied):
+def _remember_labels_with_warning(cast_name, mapping, applied, sources=None):
     """A label write cannot undo an assignment that has already committed.
 
     Every failure is a warning, or the answer would hide which books changed (#3719)."""
@@ -1065,7 +1080,10 @@ def _remember_labels_with_warning(cast_name, mapping, applied):
         return []
     try:
         with translate_library_storage_errors("record the applied cast labels"):
-            _remember_applied_labels(cast_name, mapping, applied)
+            if sources is None:
+                _remember_applied_labels(cast_name, mapping, applied)
+            else:
+                _remember_applied_labels(cast_name, mapping, applied, sources)
     except HTTPException as error:
         key = getattr(error, "message_key", None)
         if key == "error.voice.library_busy":
@@ -1092,9 +1110,9 @@ async def voice_library_apply(request: LibraryApplyRequest):
     # Hold the lock across the read-modify-write so this can't race a batch
     # review's concurrent speaker-rename remap of the same file.
     with translate_book_storage_errors():
-        applied, notes = await asyncio.to_thread(
+        applied, notes, sources = await asyncio.to_thread(
             _apply_cast_to_current_book, cast_name, request.mapping, request.book_token)
-    warnings = await asyncio.to_thread(_remember_labels_with_warning, cast_name, request.mapping, applied)
+    warnings = await asyncio.to_thread(_remember_labels_with_warning, cast_name, request.mapping, applied, sources)
 
     return {"status": "applied", "cast": cast_name, "applied": applied, "count": len(applied),
             "warnings": notes + warnings}
@@ -1125,6 +1143,7 @@ async def voice_library_apply_bulk(request: LibraryApplyBulkRequest):
         with _lock_voice_library(VOICE_LIBRARY_PATH):
             _get_cast_library(cast_name)
         results = []
+        sources_by_char: dict[str, set[str]] = {}
         storage_error = None
         seen = set()
         for name in request.script_names:
@@ -1135,7 +1154,7 @@ async def voice_library_apply_bulk(request: LibraryApplyBulkRequest):
             seen.add(name)
             try:
                 with _translate_unexpected_book_error(name), translate_book_storage_errors():
-                    applied, notes = _apply_cast_to_saved_book(name, cast_name, request.mapping)
+                    applied, notes, book_sources = _apply_cast_to_saved_book(name, cast_name, request.mapping)
             except HTTPException as error:
                 result = {"name": name, "applied": [], "count": 0, "error": error.detail}
                 is_own = getattr(error, "message_key", None) in BOOK_VOICE_REFUSALS
@@ -1148,6 +1167,9 @@ async def voice_library_apply_bulk(request: LibraryApplyBulkRequest):
                 results.append(result)
                 continue
 
+            for char in applied:
+                if char in book_sources:
+                    sources_by_char.setdefault(char, set()).add(book_sources[char])
             results.append({"name": name, "applied": applied, "count": len(applied),
                             **({"warnings": notes} if notes else {})})
         applied_union = sorted({c for r in results for c in r["applied"]})
@@ -1156,7 +1178,12 @@ async def voice_library_apply_bulk(request: LibraryApplyBulkRequest):
                 r.get("message_key") == storage_error.message_key and r["error"] == storage_error.detail
                 for r in results):
             raise storage_error
-        warnings = _remember_labels_with_warning(cast_name, request.mapping, applied_union)
+        sources = {
+            char: next(iter(pools))
+            for char, pools in sources_by_char.items()
+            if len(pools) == 1
+        }
+        warnings = _remember_labels_with_warning(cast_name, request.mapping, applied_union, sources)
         if warnings:
             results = [{**result, "warnings": result.get("warnings", []) + warnings} if result["applied"] else result
                        for result in results]

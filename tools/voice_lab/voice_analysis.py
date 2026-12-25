@@ -25,6 +25,7 @@ import re
 import random
 import shutil
 import sys
+import tempfile
 import warnings
 import zipfile
 from pathlib import Path
@@ -51,7 +52,8 @@ from voicelab_settings import get_deduped_zip_name
 from voice_dataset_merge import merge_voice_datasets
 from voice_clustering import cluster_voices, load_cluster_overrides
 from utils import atomic_json_write
-from review_startup import get_safe_file_name, install_path_free_excepthook
+from archive_utils import read_zip_member_bounded
+from review_startup import ensure_stdout_prints_all_text, get_safe_file_name, install_path_free_excepthook
 from lora_evidence import get_file_sha256
 from voice_analysis_cache import (get_voice_analysis_model_state_sha256,
                                  get_voice_analysis_model_files,
@@ -65,6 +67,8 @@ DEFAULT_ZIPS2 = Path(os.environ.get("ALEXANDRIA_ZIPS_DIR", PROJECT_ROOT / "zips2
 DEDUP_SAMPLES   = 150
 ANALYZE_SAMPLES = 200
 DEDUP_THRESHOLD = 0.45
+# Cap expanded per-clip WAV reads (matches app/audio_take_history.MAX_AUDIO_BYTES).
+MAX_WAV_MEMBER_BYTES = 64 * 1024**2
 
 PROSODY_METRICS = [
     "f0_mean", "f0_std", "f0_range",
@@ -98,9 +102,12 @@ _EMBEDDING_MODEL_ID = "speechbrain/spkrec-ecapa-voxceleb"
 def load_model(savedir, device):
     print("Loading SpeechBrain ECAPA-TDNN speaker embedding model...")
     from speechbrain.inference.speaker import EncoderClassifier
+    from speechbrain.utils.fetching import FetchConfig
+    from model_revisions import get_model_revision
     model = EncoderClassifier.from_hparams(
         source=_EMBEDDING_MODEL_ID,
         savedir=str(savedir),
+        fetch_config=FetchConfig(revision=get_model_revision(_EMBEDDING_MODEL_ID)),
         run_opts={"device": device},
     )
     model.eval()
@@ -152,13 +159,19 @@ def extract_prosody(wav, sr):
 
 # ─── ZIP helpers ─────────────────────────────────────────────────────────────
 
-def load_wav_from_zip(zip_path, wav_name, sr_target=16000, archive=None):
+def load_wav_from_zip(zip_path, wav_name, sr_target=16000, archive=None, *, max_bytes=None):
     """Decode one member, borrowing an extraction loop's open archive when supplied."""
+    import io
+    reader = globals().get("read_zip_member_bounded")
+    if reader is None:
+        from archive_utils import read_zip_member_bounded as reader
+    if max_bytes is None:
+        max_bytes = globals().get("MAX_WAV_MEMBER_BYTES", 64 * 1024**2)
     if archive is None:
         with zipfile.ZipFile(zip_path) as opened:
-            return load_wav_from_zip(zip_path, wav_name, sr_target, archive=opened)
-    with archive.open(wav_name) as f:
-        wav, sr = sf.read(f)
+            return load_wav_from_zip(zip_path, wav_name, sr_target, archive=opened, max_bytes=max_bytes)
+    wav_bytes = reader(archive, wav_name, max_bytes)
+    wav, sr = sf.read(io.BytesIO(wav_bytes))
     if wav.ndim > 1:
         wav = wav.mean(axis=1)
     if sr != sr_target:
@@ -191,8 +204,8 @@ def get_dedup_narrator_evidence(source_zips, outputs, expected_sources):
 def get_completed_analysis_phase(path):
     import json
     try:
-        document = json.loads(path.read_text())
-    except (OSError, ValueError) as exc:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
         if path.exists():
             print(f"Warning: unreadable phase evidence {get_safe_file_name(path)}: {type(exc).__name__}")
         return {}
@@ -242,10 +255,59 @@ def run_dedup(model, device, zips2_root, output_dir, seed=42):
     from alexandria_zip_publication import (get_zip_directory_snapshot,
                                            ensure_zip_archive_readable)
     def apply_unique_copy(source, destination, expected):
-        temporary = destination.with_suffix(destination.suffix + ".tmp")
+        from contextlib import suppress
+        import errno
+        destination = Path(destination)
         with ensure_zip_archive_readable(source, expected):
-            shutil.copy2(source, temporary)
-            os.replace(temporary, destination)
+            fd, temporary_name = tempfile.mkstemp(
+                prefix=".dedup-", suffix=".tmp", dir=destination.parent)
+            temporary = Path(temporary_name)
+            replaced = False
+            try:
+                try:
+                    with os.fdopen(fd, "wb") as dst:
+                        fd = None
+                        with open(source, "rb") as src:
+                            shutil.copyfileobj(src, dst, length=1024 * 1024)
+                        dst.flush()
+                        os.fsync(dst.fileno())
+                finally:
+                    if fd is not None:
+                        with suppress(OSError):
+                            os.close(fd)
+                shutil.copystat(source, temporary)
+                os.replace(temporary, destination)
+                replaced = True
+                if os.name != "nt":
+                    unsupported_dir_fsync = (
+                        errno.EINVAL,
+                        getattr(errno, "ENOTSUP", errno.EINVAL),
+                        getattr(errno, "EOPNOTSUPP", errno.EINVAL),
+                        getattr(errno, "ENOSYS", errno.EINVAL),
+                        getattr(errno, "ENOTTY", errno.EINVAL),
+                    )
+                    open_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                    try:
+                        dir_fd = os.open(destination.parent, open_flags)
+                    except OSError as exc:
+                        if exc.errno not in unsupported_dir_fsync:
+                            raise
+                    else:
+                        try:
+                            os.fsync(dir_fd)
+                        except OSError as exc:
+                            if exc.errno not in unsupported_dir_fsync:
+                                raise
+                        finally:
+                            os.close(dir_fd)
+            finally:
+                if not replaced:
+                    with suppress(OSError):
+                        try:
+                            temporary.unlink()
+                        except PermissionError:
+                            os.chmod(temporary, 0o600)
+                            temporary.unlink()
 
     output_dir.mkdir(exist_ok=True)
     from voice_analysis_cache import save_voice_analysis_checkpoint, compact_voice_analysis_checkpoints
@@ -893,7 +955,7 @@ def write_pipeline_summary(zips2_root, dedup_dir, analyze_dir):
     ]
 
     log_path = dedup_dir / "pipeline_summary.log"
-    log_path.write_text("\n".join(lines) + "\n")
+    log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"\nPipeline summary written → {get_safe_file_name(log_path)}")
 
 
@@ -971,4 +1033,5 @@ def main():
 
 if __name__ == "__main__":
     install_path_free_excepthook()
+    ensure_stdout_prints_all_text()
     sys.exit(main())

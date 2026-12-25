@@ -8,7 +8,7 @@
 
 **[インストール](#installation) · [初めての作成](#quick-start) · [任意の音声ツール](#optional-tools) · [問題の切り分け](#troubleshooting) · [日本語ユーザーガイド](https://github.com/on22s/Side-Story/wiki/Home-ja-JP)**
 
-[English](README.md) | [中文](README_CN.md) | 日本語
+[English](README.md) | [中文](README_CN.md) | [Español](README_ES.md) | 日本語
 
 ## できること
 
@@ -32,7 +32,18 @@
 
 基本インストールはアプリとQwen3-TTS実行環境を含みます。TTS重みは初回使用時に取得し、LLM重みは別途用意します。**Install Voice Tools (Optional)** はネイティブPreparer/Voice Labと付属LLM起動用で、基本のオーディオブック作成には不要です。
 
-新規環境はCPython 3.10の `app/env` を作り、OS別PyTorchを先に導入します。既存環境は保持されます。大きな本の前に[ハードウェアと初回の注意](#requirements)を確認します。
+Pinokio 環境は Python 3.14 を使用します（Intel チップの Mac では 3.12）。Python 3.10 と 3.11 は、テストとサポートの対象外になりました。これらのバージョンでもアプリはまだ起動し、通知を表示します。今お使いのバージョンは、これからも起動します。Python 3.12 以降が必要になる可能性があるのは、2027年2月28日 より後に公開されるバージョンだけです。古い Python の環境は、次の **Update** で新しい Python に移行します。
+
+- インストーラーは新しい環境を古い環境の隣に作成し、確認してから入れ替えます。確認では、アプリを起動し、GPU で計算を行います。更新が途中で止まった場合や確認に失敗した場合、アプリは古い環境を使い続けます。いつもどおりアプリを起動するか、もう一度 **Update** を実行してください。
+- 以前に **Install Voice Tools (Optional)** を導入している場合、**Update** は `app/env` の `llama_cpp` を保持し、アプリの移行後に `preparer_env` も同じ方法で移行します。古い Preparer 環境は次の更新まで `.preparer_env-previous` に残ります。古いバージョンのアプリをインストールする前に、`.preparer_env-previous` も `preparer_env` に戻してください。
+- 移行では最大 5 GB、AMD カード搭載の Linux では最大 8 GB をダウンロードします。`app/env` と `preparer_env` の合計より 20% 多い空きディスク容量が必要です。容量が足りない場合、更新は現在の Python のまま行われ、必要な容量が表示されます。
+- 本、声、設定は環境に含まれないため、移行の影響を受けません。
+- 古い環境は、次の更新まで `app/.env-previous` に残ります。元に戻すには、アプリを停止し、`app/env` を削除してから、`app/.env-previous` の名前を `app/env` に変更します。古いバージョンのアプリは Python 3.14 ではインストールできないため、インストールする前に古い環境に戻してください。戻したあとの次の **Update** は、再び新しい Python へ移行します。古い Python を 30 日間使い続けるには、先に `app/.env-wait` という名前の空のファイルを作成してください。
+- 古い環境で使えていた GPU または `llama_cpp` が新しい環境で使えない場合、アプリは古い環境を使い続け、30 日後に再試行します。古い環境が Python 3.10 または 3.11 の場合は、その前に同じ更新の中で、Python 3.12 と以前の PyTorch でもう一度だけ試します。この再試行で PyTorch を再度ダウンロードする場合があります。失敗した新規インストールも Python 3.12 でもう一度試します。
+- 自分で `app/env` にインストールしたパッケージは新しい環境には入りません。移行後にもう一度インストールしてください。
+- 新しい Python はアプリの `.python` フォルダーにあります。このフォルダーは削除しないでください。
+
+Pinokio を使わずに Windows にインストールした場合は、[Python 3.14 へ移行するコマンド](README.md#windows-without-pinokio-move-to-python-314)（英語）を参照してください。`git pull` の後も Python 3.10 と 3.11 でアプリは起動しますが、テストとサポートの対象外です。2027年2月28日 より後に公開されるバージョンには、Python 3.12 以降が必要になる可能性があります。その後に `git pull` を実行するたびに、アプリを停止し、[同じ節の最後にある更新コマンド](README.md#windows-without-pinokio-move-to-python-314)（英語）を実行してください。大きな本の前に[ハードウェアと初回の注意](#requirements)を確認します。
 
 <a id="quick-start"></a>
 ## 最初のオーディオブック
@@ -68,14 +79,13 @@
 
 ## 新機能
 
-前回の移植以降に追加されたユーザー向け機能です。
+今回の更新で追加されたユーザー向けの変更です。
 
-- **PC-98 Light / PC-98 Dark テーマ：** 上部ナビゲーションバーの **Theme** ボタンから **PC-98 Light** または **PC-98 Dark** を選べます。付属の 16 ドットビットマップフォントを使った 16 色レトロデスクトップ風の表示になり、既定テーマは引き続き **Light** です。
-- **外部サーバーでの Voice Design 試聴：** **Setup** の **Check saved server** が、外部 TTS サーバーの Voice Design エンドポイント対応を検出するようになりました。対応サーバーでは **Voices** の人物カードにある **Design** 操作から直接試聴できます。
-- **外部クローン音声の行ごと演技指示：** 外部サーバーモードで **Setup** の **Check saved server** を実行すると、保存済みサーバーがクローン音声の行ごと演技指示に対応しているかを判定します。対応サーバーへは自動で送信され、**Voices** のクローンカードに対応状況が表示されます（ローカル内蔵クローン音声は引き続き行ごと演技指示を無視します）。
-- **Editor のレビューキュー操作：** **Editor** で、削除された行に残った演技参照クリップの割り当てを解除できるようになり、スクリプト編集後に失われた発音ルールの警告も **Dismiss pronunciation warnings** で確認・消去できます。
-- **退避テイクの保持と長持ちするテイク証明書：** スクリプトや本文を差し替えても、以前の音声テイクが回復バンドルに残るようになりました。またテイク証明書が音声に影響するコードだけを追跡するため、今後の無関係な更新後も保存済みテイクを復元できます。
-- **安全な配役適用・声保存・衝突チェック：** 配役を適用しても本に保存済みの声はすべて保持され、変更点の要約が表示されます。**Voices** を保存しても声が変わらなければ完成済み音声を保持し、声が差し替わった行だけリセットします。大文字・小文字やアクセントの違いだけで同一になる話者名に別々の声が保存されている場合、音声やペルソナ生成は両方の表記を示して停止します。
+- **Python 3.14 環境への移行と Python 3.10 / 3.11 通知：** Pinokio のインストールと更新で、古い環境の隣に Python 3.14 環境（Intel Mac は 3.12）を作成・確認してから切り替えるようになりました。本・声・設定はそのまま保たれ、Voice Tools 導入済み環境では `llama_cpp` の保持と `preparer_env` の移行も行います。最低サポートバージョンは Python 3.12 となり、3.10 / 3.11 でも起動を続けつつ、2027年2月28日 以降の更新で 3.12 以上が必要になる可能性がある旨を表示します。停止やクラッシュ後の回復と、**Start** 表示前の起動可能性チェックも強化しました。
+- **Transformers 5、セキュリティ更新、非 root Docker：** Python 3.11 以上の環境を Transformers 5.27.1（`qwen-tts` 互換レイヤー付き）、Pillow 13.0.0、DOMPurify 3.5.2、Marked 18.4.4、`llama-cpp-python` 0.3.38 へ更新し、未使用の `gradio` と `orjson` の導入をやめました（`qwen-tts==0.1.1` は `--no-deps` で導入）。Docker イメージは非 root ユーザー `alexandria` でアプリを実行し、ヘルスチェック、起動時の librosa キャッシュ作成、設定可能な `ALEXANDRIA_PYTORCH` ビルド引数を追加しました。
+- **UI クラフト刷新：** アニメーション付きピクセルマスコットとテーマごとの長時間ジョブシーン、全 8 テーマ対応の 7 種類の Hybrid Craft 進捗バー、テーマ別の細かな操作フィードバックを追加し、フロントエンドのポーリングと多言語表示の安全性を高めました。
+- **EPUB HTML5 解析と引用・読み上げ規則の拡充：** 隔離した `selectolax` HTML5 ヘルパーで整形の乱れた `text/html` EPUB 章を解析し、本ごとの引用符スタイル、長い英国式会話、日中韓のストレート閉じ引用符、スクリプト生成の CJK スキップ、看板・場面転換・小数・斜体・ダッシュの読み上げに対応しました。
+- **Voice Lab・Preparer・配役・回復の改善：** Voice Lab の学習・テスト・試聴をデータセットの言語に合わせ、スクリプトレビューで同一人物の表記を統合しても完成済み音声を保持します。分割配役構築での本文に基づく確認質問、壊れた配役や保存済み本 1 件からの回復、`docs/guides/` の切り替え回復ガイド、スナップショット・外部 TTS URL・Windows ファイル処理・Linux AMD ビルドの安全強化を追加しました。
 
 <details>
 <summary>詳しい機能</summary>
@@ -123,14 +133,14 @@
 
 | 環境 | ローカルTTS | 確認事項 |
 | --- | --- | --- |
-| Windows/LinuxのNVIDIA | PyTorch 2.7 / CUDA 12.8 | 対応GPUとドライバー、追加attention wheelのPython／OS互換性 |
-| LinuxのAMD | PyTorch 2.10 / ROCm 7.0 | 明記された検証対象はRX 9070 XT / RDNA4。全AMD対応とは限りません。 |
+| Windows/LinuxのNVIDIA | PyTorch 2.14.1 / CUDA 12.6（RTX 50 は CUDA 13.0） | 対応GPUとドライバー。失敗時は Python 3.12 / PyTorch 2.7.0 / CUDA 12.8 を再試行 |
+| LinuxのAMD | PyTorch 2.14.1 / ROCm 7.2 | 明記された検証対象はRX 9070 XT / RDNA4。全AMD対応とは限りません。 |
 | WindowsのAMD | CPU | このアプリの導入経路ではAMD GPU高速化を提供しません。 |
-| Apple SiliconのmacOS | 利用可能ならMPS、そうでなければCPU | autoはPyTorchの判定を使います。全処理の互換性／速度保証ではありません。 |
-| IntelのmacOS | CPU | 古いPyTorch固定版です。短いサンプルで確認します。 |
+| Apple SiliconのmacOS | CPU（または任意のApple MLX） | `auto` は CPU を使います。MPS も明示的に選べますが、M4 では CPU より遅く、精度も低い結果でした。Python 3.11 の任意 MLX 環境にも対応し、Setup の TTS Mode から選べます。 |
+| IntelのmacOS | CPU（Python 3.12 / PyTorch 2.2.2） | Python 3.12 と PyTorch 2.2.2 を使用します。短いサンプルで確認します。 |
 | その他CPUのみ | CPU | 遅い生成を想定し、短く始めます。 |
 
-固定版は [torch.js](torch.js)、選択処理は [app/device_utils.py](app/device_utils.py) にあります。付属Docker ComposeはNVIDIA向けで、AMD導入手順ではありません。
+固定版は [python_environment.js](python_environment.js)、選択処理は [app/device_utils.py](app/device_utils.py) にあります。付属Docker ComposeはNVIDIA向けで、AMD導入手順ではありません。
 
 <a id="optional-tools"></a>
 ## 任意のVoice Lab／Preparer
@@ -179,7 +189,7 @@ Windowsは `app\env\Scripts\python.exe`、Dockerはこの4つのPython CLIに `p
 
 ### Docker（NVIDIA GPU）
 
-[Docker](https://docs.docker.com/get-docker/)と[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html)が必要です。
+[Docker](https://docs.docker.com/get-docker/)と[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html)が必要です。GTX 900 または GTX 10 カードを使う場合は、ビルド前に `docker-compose.yml` と同じフォルダーの `.env` ファイルに `ALEXANDRIA_PYTORCH=2.14.1-cuda12.6` と書いてください（RTX 50 ではそのイメージが動作しないため設定しないでください）。コンテナーは非 root ユーザー `alexandria`（UID/GID 1000）でアプリを実行し、ヘルスチェックと起動時の librosa キャッシュ作成を行います。
 
 ```bash
 git clone https://github.com/on22s/Side-Story.git
@@ -187,9 +197,9 @@ cd Side-Story
 docker compose up --build
 ```
 
-`http://localhost:4200` を開きます。TTSは初回取得してDocker volumeに保持します。ユーザーデータはプロジェクトへのbind mountで保持します。標準イメージは基本実行環境のみで、ネイティブVoice Tools／preparer_envは含みません。
+`http://localhost:4200` を開きます。TTSは初回取得して `/alexandria/cache/huggingface` にマウントされたDocker volumeに保持します。ユーザーデータはプロジェクトへのbind mountで保持します。標準イメージは基本実行環境のみで、ネイティブVoice Tools／preparer_envは含みません。
 
-更新前に `data/` 全体を保存し、同じプロジェクトとモデルキャッシュを維持します。変更可能状態は `ALEXANDRIA_DATA_DIR=/alexandria/runtime` と `./data/runtime` に対応します。既存 `data/uploads`、`data/scripts`、`data/designed_voices`、`data/clone_voices`、`data/lora_models`、`data/lora_datasets`、`data/dataset_builder`、`data/output` はruntimeの対応位置にマウントし、ホストデータ移動は不要です。旧コンテナーパス `/alexandria/scripts`、`/alexandria/voicelines`、`/alexandria/app/uploads` はシンボリックリンクです。設定は `ALEXANDRIA_CONFIG_PATH=/alexandria/config/config.json` と `./data/config`。独自docker runでもruntimeとconfig両方を永続化します。
+更新前に `data/` 全体を保存し、同じプロジェクトとモデルキャッシュを維持します。変更可能状態は `ALEXANDRIA_DATA_DIR=/alexandria/runtime` と `./data/runtime` に対応します。既存 `data/uploads`、`data/scripts`、`data/designed_voices`、`data/clone_voices`、`data/lora_models`、`data/lora_datasets`、`data/dataset_builder`、`data/output` はruntimeの対応位置にマウントし、ホストデータ移動は不要です。コンテナーは、`data/` とモデルキャッシュのボリュームの所有者をユーザー `alexandria`（UID/GID 1000）に変更するときだけ root で動作し、その後はこのユーザーでアプリを実行します。`data/` が大きい場合、更新後の最初の起動に時間がかかることがあります。Linux で自分のユーザー ID が 1000 でない場合、ホスト側でこれらのファイルを変更するには `sudo` が必要です。旧コンテナーパス `/alexandria/scripts`、`/alexandria/voicelines`、`/alexandria/app/uploads` はシンボリックリンクです。設定は `ALEXANDRIA_CONFIG_PATH=/alexandria/config/config.json` と `./data/config`。独自docker runでもruntimeとconfig両方を永続化します。
 
 #### ネットワーク
 
@@ -471,7 +481,8 @@ NyaはAA2の研究からも知見を得ています。以下は実験や評価�
 - ローカル音声生成、クローン、Voice Designを支えるQwen3-TTS。Alibaba Qwenチームに感謝します。 [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS)
 - モデル実行とアダプター学習。SpeechBrainは声の検査用の話者埋め込みを提供します。 [PyTorch](https://pytorch.org/) · [Hugging Face Transformers](https://github.com/huggingface/transformers) · [PEFT](https://github.com/huggingface/peft) · [SpeechBrain](https://github.com/speechbrain/speechbrain)
 - アプリ配信と音声処理を支えるFastAPI、pydub、SoundFile、librosa、FFmpeg。Gradioは外部TTSクライアントに使います。 [FastAPI](https://github.com/fastapi/fastapi) · [pydub](https://github.com/jiaaro/pydub) · [SoundFile](https://github.com/bastibe/python-soundfile) · [librosa](https://github.com/librosa/librosa) · [FFmpeg](https://ffmpeg.org/) · [Gradio](https://github.com/gradio-app/gradio)
-- 付属ブラウザーUIの資産。固定版の取得元とライセンスをapp/static/vendorに保持しています。 [Bootstrap](https://github.com/twbs/bootstrap) · [Font Awesome](https://github.com/FortAwesome/Font-Awesome) · [Marked](https://github.com/markedjs/marked) · [DOMPurify](https://github.com/cure53/DOMPurify) · [app/static/vendor](app/static/vendor)
+- 付属ブラウザーUIとピクセルアートの資産。固定版の取得元とライセンスをapp/static/vendorに保持しています。 [Bootstrap](https://github.com/twbs/bootstrap) · [Font Awesome](https://github.com/FortAwesome/Font-Awesome) · [Marked](https://github.com/markedjs/marked) · [DOMPurify](https://github.com/cure53/DOMPurify) · [Pixel Grove](https://github.com/goemon-labs/pixel-grove)（CC0 1.0、goemon-labs） · [app/static/vendor](app/static/vendor)
+- HTML5 EPUB 章解析。 [selectolax](https://github.com/rushter/selectolax)（MIT） · [Lexbor](https://github.com/lexbor/lexbor)（Apache License 2.0）
 - インストールと起動の基盤。 [Pinokio](https://pinokio.computer/)
 - 任意のVoice Toolsを支えるllama.cpp、llama-cpp-python、Whisper、whisper.cpp、Silero VAD、pyannote.audio。ローカルLLM配信、書き起こし、発話検出、任意の話者分離に使い、基本手順とは別の導入・モデル要件があります。 [llama.cpp](https://github.com/ggml-org/llama.cpp) · [llama-cpp-python](https://github.com/abetlen/llama-cpp-python) · [OpenAI Whisper](https://github.com/openai/whisper) · [whisper.cpp](https://github.com/ggml-org/whisper.cpp) · [Silero VAD](https://github.com/snakers4/silero-vad) · [pyannote.audio](https://github.com/pyannote/pyannote-audio)
 

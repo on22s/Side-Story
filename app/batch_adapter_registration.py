@@ -10,6 +10,7 @@ from task_ownership import acquire_task_slot
 
 from adapter_artifacts import validate_adapter_artifacts
 from adapter_publication import is_adapter_checkpoint_recovery_pending
+from link_check import is_link_or_junction
 from lora_evidence import get_file_sha256
 from utils import atomic_json_write
 
@@ -19,8 +20,8 @@ def get_batch_registration_path(models_dir, dataset_id):
         raise ValueError('Invalid pending registration dataset identity')
     directory = os.path.join(models_dir, '.batch-registration')
     path = os.path.join(directory, dataset_id + '.json')
-    if os.path.islink(directory) or os.path.islink(path):
-        raise ValueError('Pending registration evidence must not be a symlink')
+    if is_link_or_junction(directory) or os.path.islink(path):
+        raise ValueError('Pending registration evidence must not be a symlink or junction')
     return path
 
 
@@ -100,7 +101,7 @@ def get_batch_registration_entry(models_dir, dataset_id, source):
     if (not isinstance(loss, (int, float))
             or isinstance(loss, bool) or not math.isfinite(loss)):
         raise ValueError('Completed pending adapter lacks recoverable training evidence')
-    return {'id': record['adapter_id'], 'name': dataset_id, 'dataset_id': dataset_id,
+    recovered = {'id': record['adapter_id'], 'name': dataset_id, 'dataset_id': dataset_id,
             'zip_source': record['zip_source'], 'checkpoint_sha256': weights_sha,
             'sample_count': count, 'best_loss': loss, 'final_loss': metadata.get('final_loss'),
             'epochs_run': metadata.get('epochs'), 'epoch_losses': {},
@@ -108,6 +109,11 @@ def get_batch_registration_entry(models_dir, dataset_id, source):
             'target_loss': record['settings'].get('target_loss'), 'created': record['created'],
             'evaluation_candidates': metadata.get('evaluation_candidates', []),
             'evaluation_candidate_skips': metadata.get('evaluation_candidate_skips', [])}
+    if isinstance(metadata.get('language'), str) and metadata['language'].strip():
+        recovered['language'] = metadata['language'].strip()
+    if isinstance(metadata.get('dataset_language'), str) and metadata['dataset_language'].strip():
+        recovered['dataset_language'] = metadata['dataset_language'].strip()
+    return recovered
 
 
 def save_batch_registration_entry(models_dir, dataset_id, entry):
@@ -158,11 +164,11 @@ def restart_incomplete_batch_registration(models_dir, dataset_id, source, adapte
     """
     record = get_batch_registration_intent(models_dir, dataset_id)
     if record is None or record.get('ownership') != BATCH_OWNERSHIP_PROTOCOL:
-        raise ValueError('Incomplete legacy/unsupported batch intent: stop its original trainer and review its artifacts before manual recovery')
+        raise ValueError('Incomplete legacy or unsupported batch intent: stop its original trainer and review its artifacts before manual recovery')
     if os.path.abspath(source) != record['zip_source'] or get_file_sha256(source) != record['source_sha256']:
         raise ValueError('Pending registration source archive changed; refusing recovery')
     old = os.path.join(models_dir, record['adapter_id'])
-    if os.path.islink(old) or (os.path.lexists(old) and not os.path.isdir(old)):
+    if is_link_or_junction(old) or (os.path.lexists(old) and not os.path.isdir(old)):
         raise ValueError('Unsafe incomplete adapter output')
     if is_adapter_checkpoint_recovery_pending(old):
         raise ValueError('Adapter checkpoint publication recovery is required before retry')
@@ -174,8 +180,8 @@ def restart_incomplete_batch_registration(models_dir, dataset_id, source, adapte
         raise ValueError('Retry must use a fresh adapter identity')
     path = get_batch_registration_path(models_dir, dataset_id)
     history = os.path.join(os.path.dirname(path), 'history')
-    if os.path.islink(history):
-        raise ValueError('Batch intent history must not be a symlink')
+    if is_link_or_junction(history):
+        raise ValueError('Batch intent history must not be a symlink or junction')
     os.makedirs(history, exist_ok=True)
     prior = os.path.join(history, record['adapter_id'] + '.json')
     if os.path.lexists(prior):

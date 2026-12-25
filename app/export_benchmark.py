@@ -30,7 +30,9 @@ def execute_payload(payload):
             expected = fixture["audio_sha256"].get(chunk["audio_path"])
             if not expected:
                 raise ValueError(f"export audio is unverified: {chunk['audio_path']}")
-            source = get_benchmark_file_path(payload["source_root"], chunk["audio_path"])
+            source = get_benchmark_file_path(
+                payload["source_root"], chunk["audio_path"], allow_absolute=True
+            )
             target = get_benchmark_output_path(voicelines, f"sample-{index}.wav")
             shutil.copy2(source, target)
             if get_file_sha256(target) != expected:
@@ -74,7 +76,7 @@ def execute_payload(payload):
                 ["ffprobe", "-v", "error", "-show_chapters", "-show_entries",
                  "format=duration:stream=codec_name:chapter=start_time,end_time,tags",
                  "-of", "json", artifact],
-                capture_output=True, text=True, timeout=30, check=False)
+                capture_output=True, encoding="utf-8", errors="replace", timeout=30, check=False)
             if probe.returncode:
                 raise RuntimeError(probe.stderr.strip() or "ffprobe failed")
             media = json.loads(probe.stdout)

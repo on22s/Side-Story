@@ -1110,9 +1110,13 @@ def _get_retired_publication_rows(rows, planned):
 
 
 def _apply_active_publication_locked(data_dir, replacements, old_script, *,
-                                     before_replace=None, extra_removals=None):
-    """Publish a script and its planned snapshot in one recoverable book transaction."""
-    from audio_take_history import AudioTakeHistory
+                                     before_replace=None, extra_removals=None,
+                                     speaker_mapping=None, same_book=None):
+    """Publish a script and its planned snapshot in one recoverable book transaction.
+
+    `same_book` is for a review of a book without a script binding: it has no
+    `old_script` here, but one unreadable take must not stop it either (#3100)."""
+    from audio_take_history import preserve_retired_takes
     from book_state_transaction import (apply_book_state_locked, get_book_operation_identity,
                                         get_book_operation_token)
     from chunk_status_journal import get_chunk_status_journal_path
@@ -1138,7 +1142,7 @@ def _apply_active_publication_locked(data_dir, replacements, old_script, *,
             losses = _get_unbound_rule_losses(manager)
             try:
                 prior_rows = manager._get_saved_chunks_locked()
-            except (OSError, ValueError, RecursionError):
+            except (FileNotFoundError, ValueError, RecursionError):
                 prior_rows = []
             retired_rows = _get_retired_publication_rows(prior_rows, None)
         else:
@@ -1147,7 +1151,8 @@ def _apply_active_publication_locked(data_dir, replacements, old_script, *,
             planned, losses = get_publication_plan(
                 manager, rows, _validated_script_entries(old_script),
                 _validated_script_entries(replacements['annotated_script.json']),
-                token, json.loads(voices) if voices is not None else None)
+                token, json.loads(voices) if voices is not None else None,
+                speaker_mapping=speaker_mapping)
             retired_rows = _get_retired_publication_rows(rows, planned)
             if planned is not None:
                 replacements = {**replacements, chunks.name: json.dumps(
@@ -1164,21 +1169,9 @@ def _apply_active_publication_locked(data_dir, replacements, old_script, *,
         for name in extra_removals:
             if name not in replacements and name not in removals:
                 removals.append(name)
-    staged_retired = None
-    if retired_rows:
-        staged_retired = AudioTakeHistory(data_dir).stage_retired_takes(
-            retired_rows, token, book_label=book_label, reason='script_publication')
-    try:
+    with preserve_retired_takes(data_dir, retired_rows, token, book_label=book_label, reason='script_publication',
+                                same_book=old_script is not None if same_book is None else same_book):
         apply_book_state_locked(data_dir, replacements, removals, before_replace=before_replace)
-    except BaseException:
-        if staged_retired is not None:
-            staged_retired.abort()
-        raise
-    if staged_retired is not None:
-        try:
-            staged_retired.commit()
-        except (OSError, ValueError):
-            logging.getLogger(__name__).warning('Unable to commit staged retired takes after script publication.')
     return {'pronunciation_rule_losses': losses}
 
 
@@ -1283,7 +1276,9 @@ def publish_controlled_script_edit(data_dir, old_script, new_script, *,
                                                          remap_voice_config, expected_voice_sha256)
             if moved:
                 replacements[voice.name] = voice_committed
-        result = _apply_active_publication_locked(data_dir, replacements, old_script if binding else None)
+        result = _apply_active_publication_locked(
+            data_dir, replacements, old_script if binding else None,
+            speaker_mapping=voice_mapping, same_book=True)
         companions = {'aliases': _committed_identity(alias_capture or registry, alias_committed),
                       'voice': _committed_identity(voice if capture_voice else None, voice_committed)}
         raw_sha, entries_sha = _output_proof_values(new_script)

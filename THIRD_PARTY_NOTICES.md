@@ -251,8 +251,8 @@ Adult women routinely voice boys and young men in Japanese originals - Naruto,
 Edward Elric, Luffy, Ash - because few adult men sound convincingly young and
 child actors bring scheduling and content limits. This matters for a corpus of
 translated light novels: an `_f_` adapter on a teenage boy is CONVENTION, not
-an error. It corrected a conclusion about Subaru, where the real mismatch was
-the `50s` age band rather than the `f` tag.
+an error. It corrected a casting conclusion on a local test book, where the
+real mismatch was the `50s` age band rather than the `f` tag.
 
 ### Voice and perceived sexual orientation
 
@@ -696,6 +696,36 @@ receipts, and process ownership are this project's own design.
 - Elson & McKeown's attribution categories, re-implemented for Chinese word order in `chinese_attribution_frame.py` (#390); no code taken.
 
 ---
+
+## Libraries for the web page
+
+The page loads these files from `app/static/vendor/`. `app/static/vendor/provenance.json` has the address and the hash of each file.
+
+| Library | Version | Licence | Licence text |
+|---|---|---|---|
+| [Bootstrap](https://github.com/twbs/bootstrap) | 5.3.0 | MIT | `app/static/vendor/bootstrap-5.3.0/LICENSE` |
+| [DOMPurify](https://github.com/cure53/DOMPurify) | 3.5.2 | Apache-2.0 or MPL-2.0, used under Apache-2.0 | `app/static/vendor/dompurify-3.5.2/LICENSE` |
+| [Font Awesome Free](https://github.com/FortAwesome/Font-Awesome) | 6.0.0 | CC BY 4.0 for the icons, SIL OFL 1.1 for the fonts, MIT for the code | `app/static/vendor/font-awesome-6.0.0/LICENSE.txt` |
+| [marked](https://github.com/markedjs/marked) | 18.4.4 | MIT | `app/static/vendor/marked-18.4.4/LICENSE` |
+
+---
+
+## Runtime HTML5 parser
+
+| Library | Version | Licence | Source |
+|---|---|---|---|
+| [selectolax](https://github.com/rushter/selectolax) | 1.0.2 | MIT | https://github.com/rushter/selectolax (tag `v1.0.2`) |
+| [Lexbor](https://github.com/lexbor/lexbor) (bundled in `selectolax`) | 3.1.0 | Apache-2.0 | https://github.com/lexbor/lexbor (submodule commit `f4cbbcd9`) |
+
+---
+
+## Pixel art on the page
+
+The animated pictures (#3997, #3998, #4000) are the work of goemon-labs, from [Pixel Grove](https://github.com/goemon-labs/pixel-grove), CC0 1.0. We made the sprite sheets from that art.
+
+- Source: 35 sprites in the 16-bit style (19 page state icons, 8 theme mascots, and 8 long-job scenes) from https://github.com/goemon-labs/pixel-grove, commit `0e554122ea54a2168cdf63745cb6fd98db2e1a40`. `app/static/vendor/provenance.json` names the source file of each sheet.
+- Licence: CC0 1.0 Universal. Vendored unchanged at `app/static/vendor/pixel-grove-0e55412/LICENSE`.
+- Changes: `tools/pixel_art/make_sheets.py` drew each sprite frame by frame and wrote the frames of one loop into a PNG file. The page does not contain the upstream JavaScript.
 
 ## Fonts for the PC-98 themes
 

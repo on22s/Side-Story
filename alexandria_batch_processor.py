@@ -17,15 +17,31 @@ import threading
 import math
 import tempfile
 import hashlib
+import lzma
 import zipfile
+import zlib
+
+# AFTER-PY310: import compression.zstd directly (3.14)
+if sys.version_info >= (3, 14):
+    from compression.zstd import ZstdError as _ZSTD_ERROR
+    _CORRUPT_ZIP_ERRORS = (
+        OSError, zipfile.BadZipFile, RuntimeError, zlib.error, lzma.LZMAError, EOFError, _ZSTD_ERROR
+    )
+else:
+    _CORRUPT_ZIP_ERRORS = (
+        OSError, zipfile.BadZipFile, RuntimeError, zlib.error, lzma.LZMAError, EOFError
+    )
 from datetime import datetime
 from pathlib import Path
 
-from alexandria_run_manifest import sync_run_directory
-from alexandria_zip_publication import ensure_zip_family_readable, ensure_zip_archive_readable, ZipPublicationError
+from alexandria_run_manifest import get_unfinished_work_lines, list_unfinished_work, sync_run_directory
+from alexandria_zip_publication import (ensure_zip_output_ready, ensure_zip_family_readable, ensure_zip_archive_readable,
+                                        ZipPublicationError)
 from gpu_stats import run_rocm_smi_json
 sys.path.append(str(Path(__file__).resolve().parent / "app"))
 from experiments.gpu_guard import acquire_gpu_lock, release_gpu_lock
+from preparer_numeric_settings import DEFAULT_MIN_SNR, OLD_DEFAULT_MIN_SNR, validate_preparer_numeric_settings
+from review_startup import WORKER_STDIO_ENCODING, ensure_stdout_prints_all_text, worker_environment
 from subprocess_ownership import start_owned_subprocess, stop_owned_subprocess
 
 # Setup logging
@@ -37,7 +53,7 @@ logger = logging.getLogger("alexandria_batch")
 logger.setLevel(logging.DEBUG)
 
 # File handler (detailed)
-fh = logging.FileHandler(log_file)
+fh = logging.FileHandler(log_file, encoding="utf-8")
 fh.setLevel(logging.DEBUG)
 file_format = logging.Formatter('[%(asctime)s] [%(levelname)s] [%(name)s:%(lineno)d] %(message)s')
 fh.setFormatter(file_format)
@@ -242,7 +258,7 @@ def get_audio_duration_seconds(path):
         result = subprocess.run(
             ["ffprobe", "-v", "error", "-show_entries", "format=duration",
              "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
-            capture_output=True, text=True, timeout=10, check=True)
+            capture_output=True, encoding="utf-8", errors="replace", timeout=10, check=True)
         duration = float(result.stdout.strip())
         if not math.isfinite(duration) or duration <= 0:
             raise ValueError("invalid container duration")
@@ -281,9 +297,11 @@ def save_batch_receipt(path, data):
 
 def get_output_name(audio_file):
     """Keep dataset names distinct for same-stem audio at different paths."""
+    # Local import keeps build_test_corpus.sh's AST-extracted get_output_name self-contained.
+    from alexandria_run_manifest import bound_zip_output_path
     audio_path = Path(audio_file)
     source_id = hashlib.sha256(os.fsencode(os.path.realpath(audio_path))).hexdigest()[:12]
-    return f"alexandria_dataset_{audio_path.stem}_{source_id}.zip"
+    return bound_zip_output_path(f"alexandria_dataset_{audio_path.stem}_{source_id}.zip")
 
 
 def _get_source_metadata(path):
@@ -320,8 +338,27 @@ def _get_output_volumes_locked(output, snapshot):
     return sorted(str(output.parent / name) for name in snapshot['files'])
 
 
+def get_deleted_volumes_message(output_name, force=False):
+    """Say what happens to a finished dataset whose ZIP volumes were deleted, or return None if they are all there.
+
+    If only some are gone, raise without force: the user may want the file back, and not hours of new work (#3964).
+    The records stay. The Preparer replaces them and the old volumes together with the new set (#1205).
+    """
+    with ensure_zip_family_readable(output_name, skip_missing=True) as snapshot:
+        missing, present = ', '.join(snapshot['missing']), ', '.join(snapshot['files'])
+    if not missing:
+        return None
+    if not present:
+        return f"The finished ZIP is gone, so the dataset is made again: {missing}"
+    if force:
+        return f"--force: the dataset is made again and replaces what is left of the old one. Missing: {missing}"
+    raise ZipPublicationError(
+        f"This dataset is incomplete. Missing: {missing}. Still there: {present}. To keep the dataset, put the missing "
+        "file back. To make it again, use --force, or delete the files that are still there.")
+
+
 def get_volume_state(output_name):
-    with ensure_zip_family_readable(output_name, include_legacy_prefixes=True) as snapshot:
+    with ensure_zip_family_readable(output_name, include_legacy_prefixes=True, skip_missing=True) as snapshot:
         return _get_volume_state_locked(output_name, snapshot)
 
 
@@ -339,6 +376,24 @@ def is_complete_dataset_zip(path):
         return False
 
 
+METADATA_CHECK_CHUNK_BYTES = 4096
+METADATA_CHECK_MAX_BYTES = 64 * 1024
+
+
+def _has_non_empty_metadata(archive):
+    """Stream metadata.jsonl in small chunks and stop at the first non-whitespace byte."""
+    remaining = METADATA_CHECK_MAX_BYTES
+    with archive.open("metadata.jsonl") as stream:
+        while remaining > 0:
+            chunk = stream.read(min(METADATA_CHECK_CHUNK_BYTES, remaining))
+            if not chunk:
+                return False
+            if chunk.strip():
+                return True
+            remaining -= len(chunk)
+    return False
+
+
 def _is_complete_dataset_zip_locked(path):
     try:
         if not os.path.isfile(path) or os.path.getsize(path) == 0:
@@ -349,8 +404,8 @@ def _is_complete_dataset_zip_locked(path):
                     name.startswith(("train/", "val/")) and name.endswith(".wav")
                     for name in names):
                 return False
-            return archive.testzip() is None and bool(archive.read("metadata.jsonl").strip())
-    except (OSError, zipfile.BadZipFile, RuntimeError):
+            return _has_non_empty_metadata(archive) and archive.testzip() is None
+    except _CORRUPT_ZIP_ERRORS:
         return False
 
 
@@ -390,16 +445,50 @@ def ensure_completed_volume_receipt(audio_file, output_name, previous_volumes,
             return volumes
         return []
 
+# A worker is stopped only after this long without any output. A run with progress has no time limit (#3944).
+# The longest silence of a healthy worker is about one hour (guessed for a slow computer). It comes from a step
+# that reports only every few minutes of audio, the start of a large model or the decoding of a day of audio.
+WORKER_SILENCE_LIMIT_SECONDS = 3 * 3600
+WATCHDOG_INTERVAL_SECONDS = 60
+# On a pipe, Python holds back what print() writes, and a model download shows nothing at all until it ends.
+WORKER_PROGRESS_ENVIRONMENT = {"PYTHONUNBUFFERED": "1", "TQDM_POSITION": "-1", "TQDM_MININTERVAL": "30"}
+
+
+class WorkerOutput:
+    """The lines of a worker. pieces and waiting tell the watchdog whether the worker is silent."""
+
+    def __init__(self, stream):
+        self.stream, self.pieces, self.waiting = stream, 0, True
+
+    def _handle(self, line):
+        self.waiting = False  # A terminal can hold print() for hours. Then the worker waits for us.
+        yield line
+        self.waiting = True
+
+    def __iter__(self):
+        line = []
+        while piece := self.stream.read(1):  # Not a whole line: progress bars and dots have no line end.
+            self.pieces += 1
+            if piece == "\n":
+                yield from self._handle("".join(line))
+                line = []
+            else:
+                line.append(piece)
+        if line:
+            yield from self._handle("".join(line))
+
+
 class BatchProcessor:
-    SUPPORTED_FORMATS = {'.wav', '.mp3', '.m4a', '.flac', '.ogg'}
+    SUPPORTED_FORMATS = {'.wav', '.mp3', '.m4a', '.m4b', '.flac', '.ogg'}
 
     def __init__(self, model_path, chunk_size=10.0, language="en", force=False,
                  fallback_model=None, source_folder=None, source_path=None,
                  source_threshold=0.65, keep_unaligned=False, allow_no_source=False,
-                 skip_disk_check=False):
+                 skip_disk_check=False, min_snr=None):
         self.model_path = model_path
         self.fallback_model = fallback_model
         self.chunk_size = chunk_size
+        self.min_snr = min_snr  # None: the Preparer decides, because unfinished work goes on with its own limit.
         self.language = language
         self.force = force  # If True, reprocess even if output exists
         # Source-guided mode is per-file: each audio file looks up a matching
@@ -424,6 +513,7 @@ class BatchProcessor:
         self.audio_durations = {}
         self.output_bytes_per_second = 0
         self.disk_refused = False
+        self.deleted_volumes = {}
 
     def validate_files(self, audio_files):
         """Validate all audio files and skip already-processed ones."""
@@ -470,6 +560,7 @@ class BatchProcessor:
 
                 # Check if output already exists (resume capability)
                 expected_output = get_output_name(audio_file)
+                ensure_zip_output_ready(expected_output)  # A stop can interrupt the exchange of the ZIP files.
                 completed_volumes = get_completed_volumes(
                     audio_file, expected_output, self.get_matched_source(audio_file)) if not self.force else []
                 if completed_volumes:
@@ -483,14 +574,15 @@ class BatchProcessor:
                         "reason": "Already processed (use --force to reprocess)"
                     })
                     continue
-                if (os.path.exists(expected_output + ".complete.json") or
+                if not self.report_deleted_volumes(audio_file, expected_output) and (
+                        os.path.exists(expected_output + ".complete.json") or
                         get_output_volumes(expected_output)) and not self.force:
                     logger.warning(f"  ⚠ Dataset completion record missing or invalid, reprocessing: {expected_output}")
 
                 file_size_mb = audio_path.stat().st_size / (1024 * 1024)
                 logger.info(f"  ✓ {audio_path.name} ({file_size_mb:.1f} MB)")
                 valid_files.append(audio_file)
-            except OSError as error:
+            except (OSError, ZipPublicationError) as error:
                 # One unreadable file must not abort the whole batch.
                 self._record_file_error(audio_file, error)
 
@@ -558,6 +650,8 @@ class BatchProcessor:
                 return True
         except OSError as error:
             logger.error("Cannot probe scratch/output filesystem: %s", error)
+        for line in get_unfinished_work_lines("dataset_temp"):
+            logger.warning(line)
         self.disk_refused = True
         self.results["failed"].append({
             "file": audio_file, "reason": f"Disk space admission refused at {directory}"})
@@ -592,6 +686,14 @@ class BatchProcessor:
             if missing and not self.allow_no_source:
                 raise ValueError("No source match: " + ', '.join(missing) + "; explicitly use --allow-no-source for ASR-only")
         self.source_matches.update({audio: report['source'] for audio, report in reports.items()})
+
+    def report_deleted_volumes(self, audio_file, output_name):
+        """Tell the user once per book. Hours can pass between the check of the list and the start of a book."""
+        message = get_deleted_volumes_message(output_name, self.force)
+        if message and message != self.deleted_volumes.get(audio_file):
+            self.deleted_volumes[audio_file] = message
+            logger.warning(f"  ⚠ {Path(audio_file).name}: {message}")
+        return message is not None
 
     def _record_file_error(self, audio_file, error):
         """Fail only this file; the rest of the batch keeps running."""
@@ -633,9 +735,10 @@ class BatchProcessor:
 
         try:
             output_name = get_output_name(audio_file)
+            self.report_deleted_volumes(audio_file, output_name)
             previous_volumes = get_volume_state(output_name)
             source_identity = get_source_identity(audio_file)
-        except OSError as error:
+        except (OSError, ZipPublicationError) as error:
             self._record_file_error(audio_file, error)
             return
 
@@ -651,10 +754,11 @@ class BatchProcessor:
         ]
         if self.fallback_model:
             cmd.extend(["--fallback-model", self.fallback_model])
-        # Pass --resume unless --force was set; the preparer's source-marker check
-        # ensures we won't accidentally resume into a different file's partial work.
-        if not self.force:
-            cmd.append("--resume")
+        if self.min_snr is not None:
+            cmd.extend(["--min-snr", str(self.min_snr)])
+        # The Preparer goes on with this book's unfinished work, and moves other work aside (#3901).
+        if self.force:
+            cmd.append("--force")
 
         # ── Source-guided mode: per-file source lookup ────────────────────────
         # `--source` takes precedence (single source applied to every file).
@@ -707,7 +811,10 @@ class BatchProcessor:
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,  # Merge stderr into stdout for ordering
-                text=True,
+                # The preparer writes what this reads. ffmpeg, which it starts, writes UTF-8 too.
+                env={**worker_environment(None), **WORKER_PROGRESS_ENVIRONMENT},
+                encoding=WORKER_STDIO_ENCODING,
+                errors="replace",
                 bufsize=1,  # Line-buffered
                 start_new_session=(os.name == "posix"),
                 creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0),
@@ -715,27 +822,29 @@ class BatchProcessor:
             if os.name == "posix":
                 process._alexandria_pgid = process.pid
 
-            # Stream output line by line in real-time. `for line in process.stdout`
-            # blocks on readline, so an inline deadline check can't fire while the
-            # child hangs silently (no output). Use a watchdog thread that kills
-            # the process at the deadline regardless of whether it's emitting.
-            timeout_secs = 3600 * 24  # 24 hour hard cap
-            deadline = time.monotonic() + timeout_secs
+            # Stream output line by line in real-time. The read blocks while the child
+            # is silent, so an inline check can't fire. Use a watchdog thread. It counts
+            # its own waits: on Windows the clock goes on while the computer sleeps.
+            output = WorkerOutput(process.stdout)
             timed_out = threading.Event()
 
             def _watchdog():
-                while not watchdog_stop.is_set() and process.poll() is None:
-                    if time.monotonic() > deadline:
+                seen = silent_secs = 0
+                while not watchdog_stop.wait(WATCHDOG_INTERVAL_SECONDS):
+                    if output.pieces != seen or not output.waiting:
+                        seen, silent_secs = output.pieces, 0
+                        continue
+                    silent_secs += WATCHDOG_INTERVAL_SECONDS
+                    if silent_secs >= WORKER_SILENCE_LIMIT_SECONDS:
                         timed_out.set()
                         stop_worker()
                         return
-                    watchdog_stop.wait(5)
 
             watchdog = threading.Thread(target=_watchdog, daemon=True)
             watchdog.start()
 
-            for line in process.stdout:
-                line = line.rstrip()
+            for line in output:
+                line = line.replace("\x1b[A", "").rstrip()  # A progress bar would move the cursor up.
                 if line:
                     print(line, flush=True)  # Real-time display
                     staged = re.search(r"Volume \d+ staged:.*\(staged_bytes=(\d+)\)", line)
@@ -759,7 +868,7 @@ class BatchProcessor:
 
             process.wait()
             if timed_out.is_set():
-                raise subprocess.TimeoutExpired(cmd, timeout_secs)
+                raise subprocess.TimeoutExpired(cmd, WORKER_SILENCE_LIMIT_SECONDS)
             returncode = process.returncode
 
             logger.info("─" * 70 + " [subprocess output ends]")
@@ -770,9 +879,16 @@ class BatchProcessor:
             if returncode == 0:
                 logger.info(f"✓ SUCCESS: {Path(audio_file).name} processed ({time_str})")
 
-                new_volumes = ensure_completed_volume_receipt(
-                    audio_file, output_name, previous_volumes, source_identity,
-                    text_source_identity, matched_source)
+                try:
+                    new_volumes = ensure_completed_volume_receipt(
+                        audio_file, output_name, previous_volumes, source_identity,
+                        text_source_identity, matched_source)
+                except FileNotFoundError as error:
+                    if not str(error.filename).endswith(".zip"):
+                        raise
+                    raise ZipPublicationError(
+                        f"The dataset is finished, but {error.filename} was moved or deleted before the batch could "
+                        "check it. If you have the file, you don't need to run this book again.") from error
                 if new_volumes:
                     output_bytes = sum(os.path.getsize(path) for path in new_volumes)
                     duration = self.audio_durations.get(audio_file)
@@ -815,12 +931,25 @@ class BatchProcessor:
             self.total_time += elapsed_secs
 
         except subprocess.TimeoutExpired:
-            logger.error(f"✗ TIMEOUT: {Path(audio_file).name} exceeded 24 hours")
+            reason = f"Stopped because it printed nothing for {WORKER_SILENCE_LIMIT_SECONDS // 3600} hours. "
+            # A worker that hangs at once has not moved the work of other books aside, and not looked for its own.
+            work = next((work for work in list_unfinished_work("dataset_temp")
+                         if work.is_from({"audio": source_identity})), None)
+            if work is not None:
+                reason += f"The finished work is kept in {work.path}. "
+                if work.path.name == "dataset_temp":
+                    reason += ("If another book runs after this one, a folder dataset_temp_kept_... beside it has the "
+                               "work. ")
+                reason += "To go on with it, run the same command again, without --force."
+            else:
+                reason += ("It had not finished a step that can be kept, for example the transcription. "
+                           "To try again, run the same command again.")
+            logger.error(f"✗ TIMEOUT: {Path(audio_file).name}: {reason}")
             if process:
                 stop_worker()
             self.results["failed"].append({
                 "file": audio_file,
-                "reason": "Timeout (>24 hours)"
+                "reason": reason
             })
         except KeyboardInterrupt:
             logger.warning(f"⚠ INTERRUPTED: User cancelled processing of {Path(audio_file).name}")
@@ -981,6 +1110,9 @@ class BatchProcessor:
                 logger.info(f"  │  └─ Reason: {item['reason']}")
             logger.info("")
 
+        for line in get_unfinished_work_lines("dataset_temp"):
+            logger.warning(line)
+
         # Save results to JSON
         results_file = f"batch_results_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
         save_batch_receipt(results_file, {
@@ -993,6 +1125,7 @@ class BatchProcessor:
         logger.info("=" * 70)
 
 def main():
+    ensure_stdout_prints_all_text()
     parser = argparse.ArgumentParser(
         description="Alexandria Batch Processor - Process multiple audiobooks sequentially"
     )
@@ -1005,7 +1138,7 @@ def main():
     parser.add_argument(
         "--folder",
         metavar="DIR",
-        help="Folder to scan for audio files (.wav .mp3 .m4a .flac .ogg); "
+        help="Folder to scan for audio files (.wav .mp3 .m4a .m4b .flac .ogg); "
              "combined with any individually listed files"
     )
     parser.add_argument(
@@ -1023,6 +1156,13 @@ def main():
         type=float,
         default=10.0,
         help="Target chunk size in seconds (default: 10.0)"
+    )
+    parser.add_argument(
+        "--min-snr",
+        type=int,
+        help="Minimum signal-to-noise ratio in dB for a chunk to be kept "
+             f"(default: {DEFAULT_MIN_SNR}; unfinished work that began with {OLD_DEFAULT_MIN_SNR}, "
+             "the default before, goes on with it)"
     )
     parser.add_argument(
         "--lang",
@@ -1108,6 +1248,10 @@ def main():
         parser.error("--chunk-size must be a finite positive number")
     if not math.isfinite(args.source_threshold) or not 0 <= args.source_threshold <= 1:
         parser.error("--source-threshold must be a finite number between 0 and 1")
+    try:
+        validate_preparer_numeric_settings({"min_snr": args.min_snr})
+    except ValueError as error:
+        parser.error(str(error))
 
     processor = BatchProcessor(
         model_path=args.model,
@@ -1121,6 +1265,7 @@ def main():
         keep_unaligned=args.keep_unaligned,
         allow_no_source=args.allow_no_source,
         skip_disk_check=args.skip_disk_check,
+        min_snr=args.min_snr,
     )
 
     try:

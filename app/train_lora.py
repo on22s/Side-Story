@@ -26,6 +26,7 @@ import argparse
 import gc
 import hashlib
 import importlib.metadata
+import io
 import json
 import math
 import os
@@ -40,11 +41,12 @@ import time
 from device_utils import (enable_rocm_optimizations, is_oom_failure,
                           normalize_device, resolve_device)
 from dataset_metadata import get_training_metadata, get_training_reference_path, get_training_reference_text
-from review_startup import get_safe_error, get_safe_file_name
+from review_startup import ensure_stdout_prints_all_text, get_safe_error, get_safe_file_name
 from voice_manifest import validate_adapter_training_output
 from utils import is_path_inside
 from adapter_checkpoint_transaction import save_adapter_checkpoint, validate_adapter_checkpoint_generation
 from lora_evidence import get_file_sha256
+from voicelab_language import resolve_dataset_language
 
 # THE ONE PLACE THE TRAINING RATE IS DECIDED. It was four places that
 # disagreed: this CLI, the API request model, the UI input, and
@@ -85,12 +87,14 @@ def get_code_lineage():
     try:
         repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         commit = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"],
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=10)
         if commit.returncode != 0:
             return {"code_commit": None, "code_dirty": None}
         dirty = subprocess.run(
             ["git", "-C", repo, "status", "--porcelain", "--untracked-files=no"],
-            capture_output=True, text=True, timeout=10)
+            capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=10)
         return {"code_commit": commit.stdout.strip() or None,
                 "code_dirty": bool(dirty.stdout.strip())
                 if dirty.returncode == 0 else None}
@@ -137,12 +141,29 @@ _BASE_SUFFIXES = (".safetensors", ".bin", ".json", ".txt", ".model", ".tiktoken"
 
 def resolve_training_base(model_name):
     from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
+    from model_revisions import download_model_snapshot, get_model_revision
 
     folder = Path(model_name)
     if not folder.is_dir():
-        # user-chosen base; the resolved snapshot commit is recorded in training_meta.
-        folder = Path(snapshot_download(  # nosec B615
-            repo_id=model_name, allow_patterns=[f"*{ext}" for ext in _BASE_SUFFIXES]))
+        # user-chosen base; known repos use the pinned revision, and the resolved
+        # snapshot commit is recorded in training_meta.
+        patterns = [f"*{ext}" for ext in _BASE_SUFFIXES]
+        try:
+            folder = Path(download_model_snapshot(model_name, allow_patterns=patterns))
+        except Exception as error:
+            revision = get_model_revision(model_name)
+            if not revision:
+                raise
+            try:
+                # Offline with a download from before the revision was fixed: same weights.
+                folder = Path(snapshot_download(  # nosec B615
+                    repo_id=model_name, allow_patterns=patterns, local_files_only=True))
+            except LocalEntryNotFoundError:
+                folder = None
+            if folder is None or folder.name == revision:  # Nothing, or the download that just stopped.
+                # Such as a full disk: it says more than "not found in the cache".
+                raise error from None
     return folder
 
 
@@ -194,6 +215,9 @@ def get_training_checkpoint_metadata(args, samples, ref_audio_path, ref_sample_t
         **get_code_lineage(),
         **(base_metadata or {}),
     }
+    dataset_lang = getattr(args, "dataset_language", None)
+    if dataset_lang and dataset_lang != args.language:
+        meta["dataset_language"] = dataset_lang
     return meta
 
 
@@ -278,15 +302,17 @@ def save_training_checkpoint(model, output_dir, ref_audio_path, ref_sample_text,
                 'evaluation_candidates':[
                     {key:record[key] for key in ('id', 'epoch', 'loss', 'sha256')}
                     for record in records], 'evaluation_candidate_skips':skipped}
+        # JSON escapes keep both files plain ASCII. The checkpoint check reads them in
+        # the default encoding of its process, which is not UTF-8 on Windows (#3806).
         with open(os.path.join(staging, 'training_meta.json'), 'w', encoding='utf-8') as handle:
-            json.dump(meta, handle, indent=2, ensure_ascii=False, allow_nan=False)
+            json.dump(meta, handle, indent=2, allow_nan=False)
         for record in records:
             shutil.copy2(ref_dest, os.path.join(record['path'], 'ref_sample.wav'))
             candidate_meta = {**meta, 'candidate_id':record['id'], 'candidate_epoch':record['epoch'],
                               'candidate_loss':record['loss'], 'checkpoint_sha256':record['sha256'],
                               'production_checkpoint_sha256':production_hash}
             with open(os.path.join(record['path'], 'training_meta.json'), 'w', encoding='utf-8') as handle:
-                json.dump(candidate_meta, handle, indent=2, ensure_ascii=False, allow_nan=False)
+                json.dump(candidate_meta, handle, indent=2, allow_nan=False)
             validate_adapter_checkpoint_generation(record['path'])
         published = [{**record, 'path':os.path.join(output_dir, 'candidates', record['id'])}
                      for record in records]
@@ -313,8 +339,11 @@ def parse_args():
                         help="Gradient accumulation steps")
     parser.add_argument("--device", type=normalize_device, default="auto",
                         help="Device: auto, cpu, cuda, cuda:N, mps, rocm, or hip")
-    parser.add_argument("--language", default="english",
-                        help="Language for codec prefix token (english, chinese, korean, japanese, etc.)")
+    parser.add_argument("--language", default=None,
+                        help="Language for codec prefix token (english, chinese, korean, japanese, etc.) or auto; "
+                             "default: the dataset's own language")
+    parser.add_argument("--dataset_language", default=None,
+                        help="Recorded narrator language when different from --language (e.g. 'pl' with --language auto)")
     parser.add_argument("--max_audio_seconds", type=float, default=30.0,
                         help="Maximum audio duration in seconds (longer clips are skipped)")
     parser.add_argument("--target_loss", type=float, default=None,
@@ -330,13 +359,35 @@ def parse_args():
 
 # ── Data preparation ────────────────────────────────────────────────────
 
+# librosa 1 reads only what soundfile reads. librosa 0.11 also read M4A and other
+# formats through ffmpeg, so these two functions ask ffmpeg themselves.
 def get_training_audio_duration(path):
     """Inspect duration without allocating PCM, retaining decoder fallbacks."""
     import librosa
-    duration = librosa.get_duration(path=path)
+    import soundfile as sf
+    try:
+        duration = librosa.get_duration(path=path)
+    except sf.SoundFileError:
+        duration = float(subprocess.run([
+            'ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', path,
+        ], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            encoding='utf-8', errors='replace', check=True, timeout=60).stdout)
     if not math.isfinite(duration) or duration <= 0:
         raise ValueError('Training audio duration must be a finite positive number')
     return duration
+
+
+def load_training_audio(path, seconds):
+    """Return the first seconds of one file as mono samples, and their rate."""
+    import librosa
+    import soundfile as sf
+    try:
+        return librosa.load(path, sr=None, mono=True, duration=seconds)
+    except sf.SoundFileError:
+        wav = subprocess.run([
+            'ffmpeg', '-nostdin', '-v', 'error', '-i', path, '-map', '0:a:0', '-t', str(seconds), '-f', 'wav', 'pipe:1',
+        ], stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=300).stdout
+        return librosa.load(io.BytesIO(wav), sr=None, mono=True)
 
 
 def load_dataset(data_dir, hf_model, processor, device, dtype, max_audio_seconds):
@@ -370,6 +421,8 @@ def load_dataset(data_dir, hf_model, processor, device, dtype, max_audio_seconds
     import librosa
     import numpy as np
     import torch
+    import qwen_tts_compat
+    qwen_tts_compat.ensure_qwen_tts_compat()
     from qwen_tts.core.models.modeling_qwen3_tts import mel_spectrogram
 
     if used_split:
@@ -402,7 +455,7 @@ def load_dataset(data_dir, hf_model, processor, device, dtype, max_audio_seconds
     # A bounded detection tail catches inaccurate compressed-file duration
     # metadata without truncating audio and retaining its whole transcript.
     decode_seconds = max_audio_seconds + 1.0
-    ref_audio, ref_rate = librosa.load(ref_audio_path, sr=None, mono=True, duration=decode_seconds)
+    ref_audio, ref_rate = load_training_audio(ref_audio_path, decode_seconds)
     if len(ref_audio) / ref_rate > max_audio_seconds:
         raise ValueError(f'Reference audio duration exceeds {max_audio_seconds}s')
     if ref_rate != 24000:
@@ -447,7 +500,7 @@ def load_dataset(data_dir, hf_model, processor, device, dtype, max_audio_seconds
             continue
 
         # Bound actual decoding as well as admission by native metadata.
-        audio, sr = librosa.load(audio_path, sr=None, mono=True, duration=decode_seconds)
+        audio, sr = load_training_audio(audio_path, decode_seconds)
         duration = len(audio) / sr
         if duration > max_audio_seconds:
             print(f"[DATA] SKIP {i+1}/{len(entries)}: {audio_name} ({duration:.1f}s > {max_audio_seconds}s)", flush=True)
@@ -784,6 +837,18 @@ def apply_training_accumulation_step(parameters, optimizer, configured_steps, su
     optimizer.zero_grad()
 
 
+def get_language_arguments(args, rows):
+    """Return the arguments with the dataset's own language filled in where none was given."""
+    resolution = resolve_dataset_language(rows, override=args.language)
+    if not resolution.is_resolved:
+        print(f"[ERROR] The dataset's language is not known: {resolution.reason} "
+              "Pass --language <name or auto>.", flush=True)
+        sys.exit(1)
+    return argparse.Namespace(**{
+        **vars(args), "language": resolution.training_language,
+        "dataset_language": getattr(args, "dataset_language", None) or resolution.dataset_language})
+
+
 def train(args):
     validate_adapter_training_output(args.output_dir)
     import torch
@@ -815,10 +880,13 @@ def train(args):
           f"lora_alpha={args.lora_alpha}, grad_accum={args.gradient_accumulation_steps}", flush=True)
 
     # Refuse malformed standalone datasets before loading the Base model.
-    get_training_metadata(args.data_dir)
+    rows, _used_split = get_training_metadata(args.data_dir)
+    args = get_language_arguments(args, rows)
 
     # ── Load model ──
     print("[TRAIN] Loading Base model...", flush=True)
+    import qwen_tts_compat
+    qwen_tts_compat.ensure_qwen_tts_compat()
     from qwen_tts import Qwen3TTSModel
 
     base_dir = resolve_training_base(args.model_name)
@@ -1120,6 +1188,7 @@ def train(args):
 
 
 if __name__ == "__main__":
+    ensure_stdout_prints_all_text()
     args = parse_args()
     try:
         train(args)

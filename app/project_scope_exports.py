@@ -14,6 +14,7 @@ from audio_take_history import _ensure_plain_path, _version
 from editor_poll_snapshot import get_snapshot_digest
 from export_file_io import PUBLICATION_JOURNAL, PUBLICATION_SET_JOURNAL
 from project_scope_files import capture_scope_file
+from windows_read_only_file import unlink_read_only_file
 
 LEGACY_EXPORTS = ('cloned_audiobook.mp3', 'audiobook.m4b', 'audacity_export.zip', 'chapter_exports')
 SAVED_BOOK_FILE_REMOVALS = LEGACY_EXPORTS[:-1]
@@ -318,6 +319,9 @@ def write_atomic(root, name, raw, before_replace=None):
 
 
 JOURNAL_PHASES = ('intent', 'committed')
+_EXPORT_RECORD_VERSION = 3  # The newest that this version of the app reads.
+# What code that reads a damaged record can raise: wrong JSON, wrong types, missing or refused files.
+_DAMAGE_ERRORS = (ArithmeticError, AttributeError, LookupError, OSError, RuntimeError, TypeError, ValueError)
 
 
 class ExportSetChanged(ValueError):
@@ -743,6 +747,73 @@ def read_set_journal(root):
             record['version'] != 3 or _get_registered_set_stage(record) is None):
         raise ValueError('Settled export set has no registered staging evidence.')
     return record
+
+
+def _get_export_record_reason(root, name, error):
+    """Why nothing can act on this record: 'folder' | 'newer' | 'damaged'."""
+    if isinstance(error, OSError):
+        return 'folder'
+    try:
+        _proof, raw = capture_scope_file(root, name, limit=MAX_PUBLICATION_JOURNAL_BYTES, include_bytes=True)
+        version = json.loads(raw)['version']
+    except _DAMAGE_ERRORS:
+        return 'damaged'
+    return 'newer' if type(version) is int and version > _EXPORT_RECORD_VERSION else 'damaged'
+
+
+def get_export_record_fault(root, *, recover):
+    """Settle both records of a stopped export, or with recover=False only read them -> the error, or None.
+
+    The app must start whatever the damage is, and say which file it is. A lock
+    that stays taken is raised: that is no damage. A full disk and a file that
+    another program holds are returned as they came: they have a text."""
+    from book_state_transaction import ExportTransactionError, _is_disk_full_error
+    from file_access import get_file_refusal
+    faults = []
+    for name, settle, read in ((PUBLICATION_JOURNAL, recover_publication_journal, read_publication_journal),
+                               (PUBLICATION_SET_JOURNAL, recover_set_journal, read_set_journal)):
+        try:
+            (settle if recover else read)(root)
+        except TimeoutError:
+            raise
+        except _DAMAGE_ERRORS as error:
+            if isinstance(error, OSError) and (_is_disk_full_error(error) or get_file_refusal(error)):
+                return error
+            faults.append((name, _get_export_record_reason(root, name, error), error))
+    if not faults:
+        return None
+    reasons = [reason for _name, reason, _error in faults]
+    fault = ExportTransactionError(
+        '; '.join(f'{name}: {type(error).__name__}: {error}' for name, _reason, error in faults),
+        [name for name, _reason, _error in faults],
+        next(reason for reason in ('damaged', 'newer', 'folder') if reason in reasons))
+    fault.__cause__ = faults[0][2]
+    return fault
+
+
+def get_waiting_export_fault(root):
+    """-> the error for each record that is still there after a try to settle it, or None (#3958).
+
+    One rule for every cause. A try can fail because a file is busy now, or for
+    good because someone changed, moved or closed a file. The app can't tell
+    these apart in every case, so it always says how to go on."""
+    from book_state_transaction import ExportUnsettledError, has_export_record
+    if not has_export_record(root):
+        return None
+    files = [name for name in (PUBLICATION_JOURNAL, PUBLICATION_SET_JOURNAL) if os.path.lexists(Path(root) / name)]
+    return ExportUnsettledError('it is still there after a try to finish or undo the export', files, 'waiting')
+
+
+def _read_valid_export_record(read, root):
+    """-> the record, or None if it is damaged. For a reader: an export counts only if its receipt matches too."""
+    try:
+        return read(root)
+    except _DAMAGE_ERRORS:
+        return None
+
+
+def read_valid_set_journal(root):
+    return _read_valid_export_record(read_set_journal, root)
 
 
 def _get_registered_set_stage(record):
@@ -1180,7 +1251,7 @@ def _remove_publication_backup(root, name, sha256, expected=None, *, allow_hardl
             and not _match_proof(proof, _get_version_after_rename(expected))):
         raise ValueError('Export backup changed outside publication.')
     _require_publication_version(root, name, proof, allow_hardlinks=allow_hardlinks)
-    (root / name).unlink()
+    unlink_read_only_file(root / name)
 
 
 def _confirm_single_export_commit(root, record):
@@ -1224,7 +1295,7 @@ def recover_publication_journal(root):
             # A copy still present was proven before any rollback mutation.
             if plan[2] == 'keep' and plan[1] is not None:
                 _require_publication_version(root, record['backup'], plan[1])
-                backup.unlink()
+                unlink_read_only_file(backup)
             sync_parent_directory(root, target_name)
             sync_parent_directory(root)
             (root / PUBLICATION_JOURNAL).unlink()
@@ -1243,7 +1314,7 @@ def recover_publication_journal(root):
         if new_ledger or target is None or not target.is_file():
             os.replace(backup, target)
         else:
-            backup.unlink(missing_ok=True)
+            unlink_read_only_file(backup, missing_ok=True)
     elif (not record['prior_existed'] and target.is_file()
             and ledger_changed and target_proof is not None
             and target_proof['sha256'] == record['staged_sha256']):
@@ -1290,7 +1361,7 @@ def get_saved_book_rollback_receipts(root, rows, target_versions):
     state, _ = _read_export_fence(root)
     records = read_publication_receipts(root)
     eligible = {}
-    for row, version in zip(rows, target_versions):
+    for row, version in zip(rows, target_versions, strict=True):
         name = row['path']
         if name in SAVED_BOOK_FILE_REMOVALS and row['existed'] and row['new_sha256'] is None:
             receipt = _current_publication(root, root / name, state, records, name,
@@ -1654,11 +1725,11 @@ def get_historical_export_reason(root, path, *, expected_sha256=None, expected_v
     state, inventory = _read_export_fence(root)
     relative = path.relative_to(root).as_posix()
     reason = 'scope' if state.get('_source_scope') is not None else 'book'
-    journal = read_publication_journal(root)
+    journal = _read_valid_export_record(read_publication_journal, root)
     if (journal is not None and journal['target'] == relative
             and (journal['phase'] != 'committed' or journal['version'] == 3)):
         return reason
-    set_journal = read_set_journal(root)
+    set_journal = read_valid_set_journal(root)
     if is_export_set_pending(set_journal):
         if any(member['target'] == relative for member in set_journal['members']):
             # A fenced set (intent or committed-cleanup) is not merely a
@@ -1728,6 +1799,15 @@ def open_current_export_reader(root, path, *, expected=None):
     return stream
 
 
+def raise_damaged_export_record(root):
+    """Beside a damaged record nobody knows which export files are finished, so say that (#3958)."""
+    from book_state_transaction import has_export_record
+    fault = get_export_record_fault(root, recover=False) if has_export_record(root) else None
+    if fault is not None:
+        from voice_storage import raise_book_record_fault
+        raise_book_record_fault(fault)
+
+
 def require_scope_export_current(root, path, *, expected_sha256=None, expected_version=None,
                                  force_stale=False):
     try:
@@ -1738,6 +1818,7 @@ def require_scope_export_current(root, path, *, expected_sha256=None, expected_v
         _raise_export_book_state_error(error)
     if reason is not None:
         from core import AppError
+        raise_damaged_export_record(root)
         if reason == 'book':
             raise AppError(409, 'This export belongs to a previous book; rebuild it before downloading.',
                            key='safety.export.previous_book')

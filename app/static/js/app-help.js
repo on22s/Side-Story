@@ -280,9 +280,9 @@
             'casting-review-notes': {what: 'Notes for the voice being reviewed, such as pronunciation or which character it could suit. Save notes keeps them with the voice.'},
             'design-voice-name': {what: 'Name used to save this designed voice so it can be selected again.'},
             'design-alias-select': {what: 'Link this voice to an existing character alias when saving it. None leaves it without an alias link.'},
-            'prep-batch-mode': {what: 'Prepare several audio files as separate training datasets. Batch mode uses the shared language, confidence, noise and diarization settings.'},
+            'prep-batch-mode': {what: 'Prepare several audio files as separate training datasets. All settings on this page apply to every file, except the source text and the output filename.'},
             'prep-audio-file': {what: 'WAV or MP3 recording to transcribe and split into a voice-training dataset.'},
-            'prep-model': {what: 'Optional primary GGUF model path used for annotation during preparation. Blank uses the configured default.'},
+            'prep-model': {what: 'GGUF model file that annotates the text during preparation. Enter its path. A start without it is refused.'},
             'prep-fallback-model': {what: 'Optional fallback GGUF model path for annotation during preparation.'},
             'prep-source-file': {what: 'Optional EPUB or text file matching the recording, used for source-guided chunking and alignment recovery.'},
             'prep-source-threshold': {what: 'Minimum source-match ratio from 0 to 1. Matching chunks use source spelling; lower-scoring chunks are dropped unless Keep unaligned chunks is enabled.'},
@@ -292,8 +292,9 @@
             'prep-no-auto-anchor': {what: 'Disable automatic selection of a starting anchor in the source text.'},
             'prep-chunk-size': {what: 'Target duration in seconds for audio chunks produced during preparation.'},
             'prep-min-chunk-duration': {what: 'Shortest audio chunk to keep, in seconds. Shorter chunks are discarded.'},
-            'prep-batch-size': {what: 'Number of chunks grouped into an LLM annotation batch during single-file preparation.'},
-            'prep-resume': {what: 'Resume preparation using the existing dataset_temp working files instead of starting the single-file run from scratch.'},
+            'prep-batch-size': {what: 'Number of chunks grouped into an LLM annotation batch.'},
+            'prep-resume': {what: 'Go on with this book\'s unfinished work, and stop if there is none. Without this option, the run also goes on with unfinished work that it finds, and starts from scratch only if there is none. In batch mode, a book without unfinished work starts from scratch.'},
+            'prep-force': {what: 'Delete this book\'s unfinished work and start from scratch. The work of other books stays. Do not use it together with the resume option. In batch mode, this applies to every book in the list.'},
             'prep-enrich-with-llm': {what: 'Run the optional LLM enrichment stage and show its speaker, narration-style and emotion settings.'},
             'prep-allow-cpu-fallback': {what: 'Permit enrichment on the CPU when GPU support is unavailable. CPU enrichment can take substantially longer.'},
             'prep-llm-model-path': {what: 'GGUF model path for the optional enrichment stage.'},
@@ -318,6 +319,7 @@
             'vl-stage-evaluate': {what: 'Generate fixed evaluation probes and report speaker-similarity, silence and clipping warnings.'},
             'vl-stage-profile': {what: 'Build acoustic and LLM descriptions of the voices.'},
             'vl-stage-name': {what: 'Create descriptive voice names and, when enabled below, rename the adapters.'},
+            'vl-language': {what: 'Used only for datasets whose language is not known, for example an older dataset with little text. Every other dataset keeps the language shown under Language of each dataset. To change one dataset, choose its language there.'},
             'vl-device': {what: 'Device requested for pipeline model work: automatic selection, CUDA or CPU.'},
             'vl-target-loss': {what: 'Stop training early when average training loss reaches this target or lower. Loss alone does not establish voice quality.'},
             'vl-max-epochs': {what: 'Maximum number of passes through each voice dataset before training stops.'},
@@ -334,7 +336,7 @@
             'lora-rank': {what: 'Capacity of the LoRA adapter. It also affects adapter size and training memory use.'},
             'lora-alpha': {what: 'Scaling factor applied to LoRA updates relative to the adapter rank.'},
             'lora-grad-accum': {what: 'Number of steps whose gradients are accumulated before a weight update. Effective batch size is batch size multiplied by this value.'},
-            'lora-language': {what: 'Language token used during training. Choose the language of the dataset recordings.'},
+            'lora-language': {what: 'Language the voice is trained in. From the dataset uses the language shown below the list; choose another one only if that is wrong. Auto leaves out the language token and is meant for a language that is not in the list.'},
             'lora-test-adapter': {what: 'Trained adapter to use when generating test audio.'},
             'lora-test-text': {what: 'Words to synthesize for the selected adapter test.'},
             'lora-test-instruct': {what: 'Optional delivery instruction for test audio, such as warm or gentle narration.'},
@@ -359,6 +361,7 @@
 
         const ACTION_HELP = {
             'openScriptWorkspace': 'Open Script to choose a source or review its publication status. No generation starts.',
+            'openUnsupportedPythonNotice': 'Open the notice about the old Python version. Your installed Alexandria keeps working after that day. Only a later update may need a newer Python.',
             'editorWaveformSeek': 'Seek within the selected saved take by clicking or dragging. Left/Right moves five seconds; Home/End moves to the boundaries. This does not regenerate audio.',
             'openBasicWorkflowControl': 'Open the existing Voices or Result controls. This does not copy settings, save changes or start generation.',
             'refreshScriptIngestFacts': 'Read the active source, validated roster and script comparison again. Unknown or stale evidence stays unverified; this starts no model task.',
@@ -896,6 +899,7 @@
             if (handler.includes("'chapter-preset-import'")) { return t('help.item.chapter-preset-import', 'Choose a JSON file containing chapter filename presets to import.', {}, locale); }
             if (handler.includes("'lora-comparison-panel'")) { return t('help.item.lora-comparison-close', 'Close the adapter comparison or listening-review panel.', {}, locale); }
             if (handler.includes("'stale-build-banner'")) { return t('help.item.stale-build-dismiss', 'Dismiss the notice about changed app files without reloading the page.', {}, locale); }
+            if (handler.includes("'unsupported-python-banner'")) { return t('help.item.unsupported-python-dismiss', 'Close the notice about the old Python version. The yellow badge under the build number opens it again.', {}, locale); }
             if (control.hasAttribute('data-config-save-action')) { return t('help.item.config-save-action', 'Save the current app configuration.', {}, locale); }
             if (control.dataset.bsDismiss === 'modal') { return t('help.item.modal-dismiss', 'Close this dialog without confirming its pending action.', {}, locale); }
             if (control.dataset.bsDismiss === 'toast') { return t('help.item.toast-dismiss', 'Dismiss this notification.', {}, locale); }
@@ -905,6 +909,7 @@
             if (control.tagName === 'TEXTAREA' && control.closest('#manual-llm-retained-replies')) { return t('help.item.manual-retained-reply', 'Read-only copy of an earlier model reply, retained so an unsent response is not lost.', {}, locale); }
             if (control.tagName === 'BUTTON' && control.disabled && (control.getAttribute('aria-label') || '').startsWith('Candidate ') && (control.getAttribute('aria-label') || '').endsWith(' is in use')) { return t('help.item.candidate-in-use', 'This saved voice candidate is already assigned to the character.', {}, locale); }
             if (control.tagName === 'A' && control.closest('.toast-body')) { return t('help.item.toast-undo', 'Undo the recently deleted script line while this undo action remains available.', {}, locale); }
+            if (control.tagName === 'A' && (control.getAttribute('href') || '').startsWith('https://github.com/')) { return t('help.item.github-steps', 'Open the page with these steps on GitHub in a new tab. It needs an internet connection and changes nothing in the app.', {}, locale); }
             if (control.tagName === 'A' && (control.getAttribute('href') || '').startsWith('/api/logs/')) { return t('help.item.task-log-download', 'Download the full task log for troubleshooting.', {}, locale); }
             if (control.dataset.bsToggle === 'collapse') {
                 return control.dataset.bsTarget === '#navbarNav' ? t('help.item.navbar-collapse', 'Show or hide the app navigation menu.', {}, locale) : t('help.item.section-collapse', 'Show or hide this section’s additional settings.', {}, locale);

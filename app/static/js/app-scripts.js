@@ -289,7 +289,7 @@
             const previewStatus = document.getElementById('design-status');
             if (previewStatus) { previewStatus.innerHTML = ''; }
             const saveStatus = document.getElementById('design-save-status');
-            if (saveStatus) { saveStatus.textContent = ''; }
+            if (saveStatus) { saveStatus.textContent = ''; if (saveStatus.dataset) { saveStatus.dataset.state = ''; } }
             stopDesignedVoicePlayback();
             const audio = document.getElementById('design-preview-audio');
             audio?.removeAttribute?.('src');
@@ -431,7 +431,7 @@
             const status = document.getElementById('design-save-status');
             window._designSavePending = true;
             if (button) { button.disabled = true; button.innerHTML = t('designer.save.saving', 'Saving…'); }
-            if (status) { status.textContent = t('designer.save.saving-status', 'Saving voice…'); }
+            if (status) { status.textContent = t('designer.save.saving-status', 'Saving voice…'); if (status.dataset) { status.dataset.state = 'saving'; } }
             try {
                 const result = await API.post('/api/voice_design/save', {
                     name,
@@ -470,6 +470,7 @@
             } catch (e) {
                 if (isDesignerGenerationCurrent(generation) && status) {
                     status.textContent = getActionErrorMessage(t('designer.save.error', 'Saving designed voice failed'), e, t('designer.save.error-recovery', 'Your form is retained. Check the voice library for the saved voice before trying again.'));
+                    if (status.dataset) { status.dataset.state = 'failed'; } // css/pixel-art.css reads it
                 }
                 showActionError(t('designer.save.error', 'Saving designed voice failed'), e, t('designer.save.error-recovery-toast', 'Your form is retained. Refresh the voice library and check whether the voice was saved before saving again.'));
             } finally {
@@ -524,7 +525,12 @@
                     formatUiSafetyText('safety.designer.delete', 'Delete designed voice "{name}"? This removes its saved preview from the voice library.', {name}),
                     () => true, async () => {
                         const res = await fetch(`/api/voice_design/${encodeURIComponent(voiceId)}`, {method: 'DELETE'});
-                        if (!res.ok) { const err = await res.json(); showActionError(t('designer.delete.refused', 'Designed voice deletion refused'), {message: err.detail || t('designer.delete.failed', 'Failed to delete.'), status: res.status}, t('designer.delete.refused-recovery', 'Refresh the voice library and check the selected voice before deleting again.')); return; }
+                        if (!res.ok) {
+                            let refused;
+                            try { await API._handleError(res); } catch (err) { refused = err; }
+                            showActionError(t('designer.delete.refused', 'Designed voice deletion refused'), refused, t('designer.delete.refused-recovery', 'Refresh the voice library and check the selected voice before deleting again.'));
+                            return;
+                        }
                         showToast(t('designer.delete.deleted', 'Designed voice deleted. Characters that used it need a new reference.'), 'warning');
                         try {
                             await loadDesignedVoices();
@@ -855,8 +861,9 @@
                 else { formData.append('file', file); }
                 const res = await fetch('/api/clone_voices/upload', { method: 'POST', body: formData });
                 if (!res.ok) {
-                    const err = await res.json();
-                    showActionError(t('safety.clone.import.refused', 'Clone import refused'), {message: err.detail || t('clone.import.failed', 'Import failed'), status: res.status}, t('safety.clone.import.refused-recovery', 'Keep the selected file and import fields. Correct the transcript, source or rights details identified by the validation error before importing again.'));
+                    let refused;
+                    try { await API._handleError(res); } catch (err) { refused = err; }
+                    showActionError(t('safety.clone.import.refused', 'Clone import refused'), refused, t('safety.clone.import.refused-recovery', 'Keep the selected file and import fields. Correct the transcript, source or rights details identified by the validation error before importing again.'));
                     return false;
                 }
                 imported = true;
@@ -992,12 +999,18 @@
                 _cloneCleanupController = new AbortController();
                 const signal = _cloneCleanupController.signal;
                 const res = await fetch('/api/clone_voices/cleanup/prepare', {method: 'POST', body, signal});
+                if (!res.ok) {
+                    let refused;
+                    try { await API._handleError(res); } catch (err) { refused = err; }
+                    if (generation !== _cloneImportGeneration || epoch !== _cloneCleanupEpoch) { return; }
+                    showActionError(t('safety.clone.cleanup.refused', 'Cleanup refused'), refused, t('safety.clone.cleanup.refused-recovery', 'Your file, transcript and current selection are unchanged.'));
+                    return;
+                }
                 const data = await res.json();
                 if (generation !== _cloneImportGeneration || epoch !== _cloneCleanupEpoch) {
                     if (data.cleanup_token) { fetch('/api/clone_voices/cleanup/' + encodeURIComponent(data.cleanup_token), {method: 'DELETE'}).catch(() => {}); }
                     return;
                 }
-                if (!res.ok) { showActionError(t('safety.clone.cleanup.refused', 'Cleanup refused'), {message: data.detail || t('clone.cleanup.prepare-failed', 'Prepare failed'), status: res.status}, t('safety.clone.cleanup.refused-recovery', 'Your file, transcript and current selection are unchanged.')); return; }
                 _cloneCleanup = data;
                 document.getElementById('clone-cleanup-original').src = '/api/clone_voices/cleanup/' + data.cleanup_token + '/audio?which=original';
                 document.getElementById('clone-cleanup-candidate').src = '/api/clone_voices/cleanup/' + data.cleanup_token + '/audio?which=candidate';
@@ -1068,15 +1081,15 @@
                 const res = await fetch('/api/clone_voices/cleanup/accept', {method: 'POST', body});
                 if (!res.ok) {
                     if (res.status >= 500 && res.status !== 503) { throw new Error(t('clone.cleanup.accept-outcome-unknown', 'Server did not confirm the publication outcome.')); }
-                    let detail = t('clone.cleanup.accept-failed', 'Accept failed');
-                    try { detail = (await res.json()).detail || detail; } catch (error) { detail = t('clone.cleanup.accept-no-explanation', 'Accept refused without a readable explanation'); }
+                    let refused;
+                    try { await API._handleError(res); } catch (err) { refused = err; }
                     if (generation === _cloneImportGeneration && epoch === _cloneCleanupEpoch) {
                         const transient = res.status === 409 || res.status === 503;
                         if (!transient) {
                             _resetCloneCleanup();
                             document.getElementById('clone-import-status').textContent = formatUiSafetyText('safety.clone.cleanup.no-longer-ready', 'Candidate is no longer ready. Review the refusal and prepare a fresh preview.');
                         }
-                        showActionError(t('safety.clone.cleanup.accept-refused', 'Cleanup acceptance refused'), {message: detail, status: res.status}, transient
+                        showActionError(t('safety.clone.cleanup.accept-refused', 'Cleanup acceptance refused'), refused, transient
                             ? t('safety.clone.cleanup.accept-refused-retry', 'The preview is kept for retry; your current selection is unchanged.')
                             : t('safety.clone.cleanup.accept-refused-retired', 'The preview has been retired; your current selection is unchanged.'));
                     }
@@ -1146,7 +1159,12 @@
                     formatUiSafetyText('safety.clone.delete', 'Delete clone voice "{name}"? This removes its saved reference from the voice library.', {name}),
                     () => select.value === val && card.isConnected !== false, async () => {
                         const res = await fetch(`/api/clone_voices/${encodeURIComponent(voiceId)}`, { method: 'DELETE' });
-                        if (!res.ok) { const err = await res.json(); showActionError(t('safety.clone.delete.refused', 'Clone voice deletion refused'), {message: err.detail || t('clone.delete.failed', 'Failed to delete'), status: res.status}, t('safety.clone.delete.refused-recovery', 'Refresh the voice library and check the selected clone voice before deleting again.')); return; }
+                        if (!res.ok) {
+                            let refused;
+                            try { await API._handleError(res); } catch (err) { refused = err; }
+                            showActionError(t('safety.clone.delete.refused', 'Clone voice deletion refused'), refused, t('safety.clone.delete.refused-recovery', 'Refresh the voice library and check the selected clone voice before deleting again.'));
+                            return;
+                        }
                         window._cloneVoicesCache = await API.get('/api/clone_voices/list');
                         await loadVoices();
                         showToast(t('clone.delete.deleted', 'Clone voice deleted'), 'success');

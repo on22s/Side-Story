@@ -1,26 +1,31 @@
 from audio_generation_owner import AUDIO_GENERATION_CANCELLED, AudioGenerationCancelled
 from merge_integrity import get_source_integrity, is_source_integrity_admitted
 from pathlib import Path
+from file_access import get_task_failure_text
 from review_startup import get_exception_evidence, get_path_free_text, get_safe_error, get_safe_file_name
 from validation_reporting import get_log_safe_value
 from review_report import get_review_report_info, apply_review_report_explanation
 from completed_review_receipt import get_review_progress_paths
-from book_state_transaction import (ensure_book_state, reuse_book_state,
+from book_state_transaction import (allow_damaged_export_records, ensure_book_state, reuse_book_state,
     get_book_operation_identity, get_book_operation_token, get_book_snapshot, get_book_snapshot_token,
     raise_if_book_journal_invalid)
-from voice_storage import raise_book_fault, translate_book_storage_errors
+from voice_storage import raise_book_fault, raise_book_record_fault, translate_book_storage_errors
 from chunk_status_journal import get_chunk_state_file_version, get_chunk_status_journal_path
 from task_ownership import ensure_startup_recovery
 from windows_subprocess_owner import WindowsOwnerCleanupError
 import asyncio
 import copy
+import errno
+import functools
 import hashlib
 import pronunciation
 import logging
 import json
 import os
+import re
 import soundfile
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -72,7 +77,7 @@ from core import (
     check_global_gpu_lock,
     claim_gpu_task, schedule_claimed_background_task,
     reserve_background_task, register_claimed_background_task, release_gpu_task_claim,
-    process_state, is_task_running, update_claimed_task_state,
+    process_state, is_task_running, set_running_task_flag, update_claimed_task_state,
     project_manager,
 )
 from generation_checkpoint_deltas import load_generation_checkpoint_document
@@ -269,8 +274,8 @@ async def restore_take_snapshot(index: int, request: TakeRestoreRequest, backgro
             except Exception as error:
                 logger.error("Saved take restoration failed: %s", get_exception_evidence(error))
                 state['status'] = 'failed'
-                state['error'] = str(error)
-                state['logs'].append('Restoration refused: ' + get_path_free_text(error))
+                state['error'] = get_task_failure_text(error)
+                state['logs'].append('Restoration refused: ' + state['error'])
             finally:
                 state['running'] = False
 
@@ -331,7 +336,7 @@ def audition_take_snapshot(version: Annotated[str, PathParameter(pattern=r"^[0-9
 async def cancel_word_timing():
     if not process_state['word_timing'].get('running'):
         raise HTTPException(status_code=400, detail='No word-timing task is running.')
-    process_state['word_timing']['cancel'] = True
+    set_running_task_flag(process_state['word_timing'], 'cancel')
     return {'status': 'cancellation requested'}
 
 
@@ -736,7 +741,7 @@ def _get_editor_chunk_views(chunks, book_token):
         view.pop('clone_ignores_delivery', None)
         for field in DELIVERY_VIEW_FIELDS:
             view.pop(field, None)
-        views.append(view)
+        views.append(_get_path_free_row(view))
     return views
 
 
@@ -826,6 +831,7 @@ def _require_export_chunks():
     except (ValueError, OSError, RecursionError) as error:
         # Non-recovering admission refuses a pending book transaction without
         # mutating its staged publication artifacts.
+        raise_book_record_fault(error)
         raise AppError(409, "Saved book state is unreadable. Reload or switch books before continuing; saved progress and audio have been preserved.", key='error.book.chunk_snapshot_unreadable') from error
 
 
@@ -849,6 +855,7 @@ class _ExportReadAdmission:
             self._context = ensure_book_state(DATA_DIR, recover=False)
             return self._context.__enter__()
         except (ValueError, OSError, RecursionError) as error:
+            raise_book_record_fault(error)
             raise AppError(409, "Saved book state is unreadable. Reload or switch books before continuing; saved progress and audio have been preserved.",
                                 key='error.book.chunk_snapshot_unreadable') from error
 
@@ -886,6 +893,7 @@ def _reserve_export_task(background_tasks, task_name, admission, callback):
             return schedule_claimed_background_task(
                 background_tasks, task_name, callback, verify=verify)
     except (ValueError, OSError, RecursionError) as error:
+        raise_book_record_fault(error)
         raise AppError(409, "Saved book state is unreadable. Reload or switch books before continuing; saved progress and audio have been preserved.",
                             key='error.book.chunk_snapshot_unreadable') from error
 
@@ -1183,8 +1191,8 @@ async def get_gap_suggestion_endpoint(index: int,
 async def apply_gap_suggestion_endpoint(index: int, request: GapSuggestionRequest,
         expected_book_token: Annotated[str, Query(min_length=64, max_length=64)],
         expected_uid: Annotated[str, Query(min_length=1, max_length=128)]):
-    return await asyncio.to_thread(_apply_chunk_edit, apply_editor_gap, index,
-        expected_book_token, expected_uid, request.expected_revision)
+    return _get_path_free_row(await asyncio.to_thread(_apply_chunk_edit, apply_editor_gap, index,
+        expected_book_token, expected_uid, request.expected_revision))
 
 
 def apply_chunk_insertion(index, expected_book_token=None, expected_uid=None):
@@ -1235,7 +1243,8 @@ def apply_chunk_restore(request):
         if (receipt is None or time.monotonic() - receipt['created'] > _DELETED_CHUNK_UNDO_TTL_SECONDS
                 or request.undo_token != latest or receipt.get('revision') != revision
                 or receipt['book'] != identity
-                or request.chunk != receipt['chunk'] or request.at_index != receipt['index']):
+                or request.chunk != _get_path_free_row(receipt['chunk'])
+                or request.at_index != receipt['index']):
             raise HTTPException(status_code=409, detail='Undo expired or belongs to another book or deletion; refresh the Editor')
         chunks = project_manager.restore_chunk(receipt['index'], copy.deepcopy(receipt['chunk']))
         if chunks is not None:
@@ -1348,6 +1357,7 @@ async def outlier_check_endpoint(request: OutlierCheckRequest, background_tasks:
     except OutlierCheckError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ValueError as exc:
+        raise_book_record_fault(exc)
         raise HTTPException(status_code=409, detail='Book inputs changed. Refresh Editor before checking outliers.') from exc
     if len(snapshot['chunks']) > MAX_SCAN_CHUNKS:
         raise HTTPException(status_code=422, detail=f'Outlier check supports at most {MAX_SCAN_CHUNKS} saved lines. Use a smaller book.')
@@ -1384,8 +1394,8 @@ async def outlier_check_endpoint(request: OutlierCheckRequest, background_tasks:
             state.update(status='cancelled', error=None)
             state['logs'].append(get_path_free_text(exc))
         except OutlierCheckError as exc:
-            state.update(status='failed', error=str(exc))
-            state['logs'].append(get_path_free_text(exc))
+            state.update(status='failed', error=get_task_failure_text(exc))
+            state['logs'].append(state['error'])
         except Exception as exc:
             logger.error("Outlier check failed: %s", get_exception_evidence(exc))
             state.update(status='failed', error='Outlier check failed; no results saved. Refresh and try again.')
@@ -1423,7 +1433,7 @@ async def update_chunk(index: int, update: ChunkUpdate,
     if not chunk:
         raise HTTPException(status_code=404, detail="Chunk not found")
     logger.info("Chunk %s updated, instruct chars=%s", index, len(chunk.get("instruct") or ""))
-    return chunk
+    return _get_path_free_row(chunk)
 
 @router.post("/api/chunks/{index}/insert")
 async def insert_chunk(index: int,
@@ -1466,7 +1476,7 @@ async def delete_chunk(index: int,
     if result is None:
         raise HTTPException(status_code=400, detail="Cannot delete chunk (invalid index or last remaining chunk)")
     deleted, chunks, token = result
-    return {"status": "ok", "deleted": deleted, "undo_token": token, "total": len(chunks)}
+    return {"status": "ok", "deleted": _get_path_free_row(deleted), "undo_token": token, "total": len(chunks)}
 
 @router.post("/api/chunks/{index}/generate")
 async def generate_chunk_endpoint(index: int, background_tasks: BackgroundTasks,
@@ -1499,14 +1509,14 @@ async def generate_chunk_endpoint(index: int, background_tasks: BackgroundTasks,
                 cancelled = not success and message == AUDIO_GENERATION_CANCELLED
                 _set_audio_task_state(
                     status="cancelled" if cancelled else ("done" if success else "failed"),
-                    error=None if success or cancelled else message)
+                    error=None if success or cancelled else _get_render_error(message))
                 if success:
                     log(f"Generation complete: {get_safe_file_name(message)}")
                 else:
                     log(f"Generation failed: {_get_render_log_reason(message)}")
             except Exception as exc:
                 logger.error("Single-chunk generation error: %s", get_exception_evidence(exc))
-                _set_audio_task_state(status="failed", error=str(exc))
+                _set_audio_task_state(status="failed", error=get_task_failure_text(exc))
                 log(f"Generation failed: {type(exc).__name__}")
             finally:
                 _set_audio_task_state(running=False)
@@ -1727,6 +1737,122 @@ def _abs_config_response(config, key_present, key_status=None):
     return response
 
 
+_abs_config_save_lock = threading.Lock()
+_MAX_ABS_CONFIG_BYTES = 1024 * 1024
+
+
+def _sync_abs_config_dir(directory):
+    if os.name == 'nt':
+        return
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except (OSError, AttributeError):
+        pass
+
+
+def _get_abs_config_snapshot(config_path):
+    """Snapshot regular-file bytes and mode without following symlinks or blocking."""
+    try:
+        info = os.lstat(config_path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(errno.EINVAL, 'Audiobookshelf server config is not a regular file')
+    flags = (os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+             | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0))
+    try:
+        fd = os.open(config_path, flags)
+    except FileNotFoundError:
+        return None
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
+            raise OSError(errno.EINVAL, 'Audiobookshelf server config is not a regular file')
+        if opened.st_size > _MAX_ABS_CONFIG_BYTES:
+            raise OSError(errno.EFBIG, 'Audiobookshelf server config exceeds snapshot limit')
+        handle = os.fdopen(fd, 'rb')
+        fd = None
+        with handle:
+            data = handle.read(_MAX_ABS_CONFIG_BYTES + 1)
+        if len(data) > _MAX_ABS_CONFIG_BYTES:
+            raise OSError(errno.EFBIG, 'Audiobookshelf server config exceeds snapshot limit')
+        return (data, stat.S_IMODE(opened.st_mode))
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _replace_abs_config(temporary, abs_path):
+    """os.replace with the short Windows sharing-violation retry of atomic_json_write."""
+    for attempt in range(5):
+        try:
+            os.replace(temporary, abs_path)
+            return
+        except OSError as error:
+            if attempt == 4 or getattr(error, 'winerror', None) not in (5, 32):
+                raise
+            time.sleep(0.05 * (2 ** attempt))
+
+
+def _get_abs_send_state(delivery):
+    """Copy the live previews and cancel events that save_server_config clears."""
+    with delivery._preview_lock:
+        return dict(delivery._previews), dict(delivery._cancel_events)
+
+
+def _restore_abs_send_state(delivery, send_state, *, config_restored):
+    """A failed save must not take away Cancel or a preview of the unchanged server."""
+    previews, cancel_events = send_state
+    with delivery._preview_lock:
+        for preview_id, event in cancel_events.items():
+            # An upload that ended meanwhile has no progress entry; leave it gone.
+            if preview_id in delivery._upload_progress:
+                delivery._cancel_events.setdefault(preview_id, event)
+        if config_restored:
+            for preview_id, preview in previews.items():
+                if preview_id not in delivery._upload_progress:
+                    delivery._previews.setdefault(preview_id, preview)
+
+
+def _restore_abs_config_bytes(config_path, snapshot):
+    abs_path = os.path.abspath(config_path)
+    directory = os.path.dirname(abs_path) or '.'
+    if snapshot is None:
+        try:
+            os.unlink(abs_path)
+        except FileNotFoundError:
+            return
+        _sync_abs_config_dir(directory)
+        return
+    previous_bytes, previous_mode = snapshot
+    fd, temporary = tempfile.mkstemp(prefix='.publication-', dir=directory)
+    replaced = False
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(previous_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, previous_mode)
+        _replace_abs_config(temporary, abs_path)
+        replaced = True
+        _sync_abs_config_dir(directory)
+    finally:
+        if not replaced:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+            except OSError as cleanup_error:
+                logger.warning(
+                    'Could not remove temporary Audiobookshelf config rollback file: %s',
+                    get_exception_evidence(cleanup_error),
+                )
+
+
 @router.post('/api/abs/config')
 async def save_abs_config(request: AbsConfigRequest):
     return await asyncio.to_thread(_save_abs_config_sync, request)
@@ -1737,12 +1863,58 @@ def _save_abs_config_sync(request):
     stored = None
     if request.api_key is not None and not isinstance(request.api_key, str):
         raise HTTPException(status_code=400, detail='API key must be a string.')
+    raw_key = request.api_key if isinstance(request.api_key, str) and request.api_key.strip() else None
+    config_path = os.path.join(DATA_DIR, delivery.CONFIG_NAME)
     try:
-        raw_key = request.api_key if isinstance(request.api_key, str) else None
-        if raw_key is not None and raw_key.strip():
-            stored = delivery.save_api_key(request.base_url, raw_key)
-        config = delivery.save_server_config(DATA_DIR, request.base_url,
-                                             request.library_id, request.folder_id)
+        if raw_key is not None:
+            delivery._validate_base_url(request.base_url)
+        with _abs_config_save_lock:
+            snapshot = None
+            if raw_key is not None:
+                try:
+                    snapshot = _get_abs_config_snapshot(config_path)
+                except OSError as snapshot_error:
+                    logger.warning(
+                        'Could not snapshot Audiobookshelf server config before key save: %s',
+                        get_exception_evidence(snapshot_error),
+                    )
+                    raise delivery.DeliveryError(
+                        'Could not safely back up the existing Audiobookshelf server settings '
+                        'before saving the API key. Nothing was changed. Save the server once '
+                        'without the API key to replace the settings file, then add the key.',
+                        503,
+                    ) from snapshot_error
+                send_state = _get_abs_send_state(delivery)
+            config = delivery.save_server_config(DATA_DIR, request.base_url,
+                                                 request.library_id, request.folder_id)
+            if raw_key is not None:
+                try:
+                    stored = delivery.save_api_key(config['base_url'], raw_key)
+                except BaseException as error:
+                    config_restored = False
+                    try:
+                        _restore_abs_config_bytes(config_path, snapshot)
+                        config_restored = True
+                    except OSError as rollback_error:
+                        logger.warning(
+                            'Could not restore Audiobookshelf server config after key save failed: %s',
+                            get_exception_evidence(rollback_error),
+                        )
+                        if isinstance(error, delivery.DeliveryError):
+                            recovery_note = (
+                                'New server settings could not be removed; '
+                                'save the server settings again.'
+                                if snapshot is None
+                                else 'Previous server settings could not be restored; '
+                                'save the server settings again.'
+                            )
+                            raise delivery.DeliveryError(
+                                f'{error} {recovery_note}',
+                                error.status,
+                            ) from error
+                    finally:
+                        _restore_abs_send_state(delivery, send_state, config_restored=config_restored)
+                    raise
         key_present, key_status = _read_abs_key_presence(config['base_url'])
     except delivery.DeliveryError as error:
         raise HTTPException(status_code=error.status, detail=str(error)) from error
@@ -1982,15 +2154,16 @@ def _start_merge_audio(background_tasks, request):
                     _set_audio_task_state(status="cancelled",
                                               logs_append="Merge cancelled")
                 else:
-                    _set_audio_task_state(status="failed", error=msg,
-                                              logs_append=f"Merge failed: {get_path_free_text(msg)}")
+                    reason = get_path_free_text(msg)
+                    _set_audio_task_state(status="failed", error=reason,
+                                              logs_append=f"Merge failed: {reason}")
             except Exception as e:
                 record_export_quality_error(quality_attempt, e)
                 cancelled = isinstance(e, (ExportCancelled, AudioGenerationCancelled))
+                reason = None if cancelled else get_task_failure_text(e)
                 _set_audio_task_state(
-                    status="cancelled" if cancelled else "failed",
-                    error=None if cancelled else str(e),
-                    logs_append='Merge cancelled' if cancelled else f"Merge error: {get_safe_error(e)}")
+                    status="cancelled" if cancelled else "failed", error=reason,
+                    logs_append='Merge cancelled' if cancelled else f"Merge error: {reason}")
                 if isinstance(e, WindowsOwnerCleanupError):
                     raise
             finally:
@@ -2036,6 +2209,34 @@ _FIXED_RENDER_REASONS = frozenset({
 })
 
 
+def _get_render_error(message):
+    """-> a render failure for the status: its fixed advice as written, the rest without folders."""
+    message = str(message)
+    if message in _RENDER_ACTIONS:
+        return message
+    for action in _RENDER_ACTIONS:
+        if message.endswith(" " + action):
+            return f"{get_path_free_text(message[:-len(action) - 1])} {action}"
+    return get_path_free_text(message)
+
+
+@functools.lru_cache(maxsize=2 ** 15)  # more than the lines of a long book
+def _get_line_error(error, speaker):
+    """-> the saved failure text of a line, without folders. Each poll asks again for every failed line."""
+    if "/" not in speaker and "\\" not in speaker:
+        return _get_render_error(error)
+    mask = "\ue000"  # "Guard/Soldier" is a name, not a path, unless it stands inside one.
+    masked = re.sub(rf"(?<![\w/\\]){re.escape(speaker)}(?![\w/\\])", mask, error)
+    return _get_render_error(masked).replace(mask, speaker)
+
+
+def _get_path_free_row(row):
+    """-> a line for the browser (#3885). The saved line keeps the whole text of its failure."""
+    if not row.get("error") or not isinstance(row["error"], str):
+        return row
+    return {**row, "error": _get_line_error(row["error"], str(row.get("speaker") or ""))}
+
+
 def _get_render_log_reason(message):
     if message in _FIXED_RENDER_REASONS:
         return message
@@ -2066,13 +2267,13 @@ def _set_audio_task_state(*, logs_append=None, **fields):
 def get_export_task_result(success, message):
     """Adapt the project's success flag and exact cancellation sentinel, not logs."""
     return {"status": "done" if success else ("cancelled" if message == "Export cancelled" else "failed"),
-            "message": str(message)}
+            "message": str(message) if success else get_path_free_text(message)}
 
 
 def get_export_task_error(error):
     if isinstance(error, (ExportCancelled, AudioGenerationCancelled)):
         return {'status': 'cancelled', 'message': 'Export cancelled'}
-    return {'status': 'failed', 'message': str(error)}
+    return {'status': 'failed', 'message': get_task_failure_text(error)}
 
 
 @router.post("/api/export_audacity")
@@ -2101,7 +2302,7 @@ async def export_audacity_endpoint(background_tasks: BackgroundTasks):
         except Exception as e:
             record_export_quality_error(quality_attempt, e)
             process_state["audacity_export"]["result"] = get_export_task_error(e)
-            process_state["audacity_export"]["logs"].append(f"Export error: {get_safe_error(e)}")
+            process_state["audacity_export"]["logs"].append(f"Export error: {get_task_failure_text(e)}")
         finally:
             process_state["audacity_export"]["running"] = False
 
@@ -2211,7 +2412,7 @@ class PublicationSelectionRequest(PublicationCoverSelection):
 
 def _get_publication_review_sync(selection=None):
     try:
-        with ensure_book_state(DATA_DIR, recover=False):
+        with allow_damaged_export_records(), ensure_book_state(DATA_DIR, recover=False):
             review = get_publication_review(DATA_DIR)
             return (get_publication_selection(review, selection.model_dump()) if selection is not None
                     else get_publication_preview(review))
@@ -2320,7 +2521,7 @@ async def merge_m4b_endpoint(request: M4bExportRequest, background_tasks: Backgr
         except Exception as e:
             record_export_quality_error(quality_attempt, e)
             process_state["m4b_export"]["result"] = get_export_task_error(e)
-            process_state["m4b_export"]["logs"].append(f"Export error: {get_safe_error(e)}")
+            process_state["m4b_export"]["logs"].append(f"Export error: {get_task_failure_text(e)}")
             if isinstance(e, WindowsOwnerCleanupError):
                 raise
         finally:
@@ -2436,7 +2637,7 @@ async def export_chapters(request: ChapterExportRequest, background_tasks: Backg
         except Exception as e:
             record_export_quality_error(quality_attempt, e)
             publish(result=get_export_task_error(e))
-            log(f"Export error: {get_safe_error(e)}")
+            log(f"Export error: {get_task_failure_text(e)}")
             if isinstance(e, WindowsOwnerCleanupError):
                 raise
         finally:
@@ -2556,13 +2757,13 @@ async def download_chapters_zip(names: Optional[str] = None):
 
 def _build_chapter_zip_response(names: Optional[str] = None, expected=None):
     """All exported chapters, or the comma-separated `names`, in one zip."""
-    from project_scope_exports import (export_reader_admission, is_export_set_pending, read_prior_export_set_member,
-                                       read_set_journal)
+    from project_scope_exports import (export_reader_admission, is_export_set_pending, raise_damaged_export_record,
+                                       read_prior_export_set_member, read_valid_set_journal)
     with export_reader_admission(DATA_DIR):
         directory = _chapter_export_dir()
         manifest_path = os.path.join(directory, "manifest.json")
         wanted = set(n for n in (names or "").split(",") if n) or None
-        pending_set = read_set_journal(DATA_DIR)
+        pending_set = read_valid_set_journal(DATA_DIR)
         pending_manifest = None
         if is_export_set_pending(pending_set):
             relative_dir = Path(os.path.relpath(directory, DATA_DIR))
@@ -2585,7 +2786,10 @@ def _build_chapter_zip_response(names: Optional[str] = None, expected=None):
             if not isinstance(manifest, dict) or not isinstance(manifest.get('chapters'), list):
                 require_scope_export_current(DATA_DIR, manifest_path)
         members = []
-        for row in get_chapter_export_rows(manifest):
+        rows = get_chapter_export_rows(manifest)
+        if wanted is not None and wanted - {row["file"] for row in rows}:
+            raise_damaged_export_record(DATA_DIR)  # This list can be older than the chapters that were asked for.
+        for row in rows:
             name = row["file"]
             if wanted is not None and name not in wanted:
                 continue
@@ -2600,11 +2804,15 @@ def _build_chapter_zip_response(names: Optional[str] = None, expected=None):
             try:
                 members.append(_exported_chapter_path(name))
             except HTTPException as error:
-                if error.status_code == 409 or (error.status_code == 404
+                if error.status_code == 404:
+                    raise_damaged_export_record(DATA_DIR)
+                if error.status_code in (409, 500) or (error.status_code == 404
                         and wanted is not None):
                     raise
                 continue
         if not members:
+            if os.path.isdir(directory) and any(name.endswith((".mp3", ".wav")) for name in os.listdir(directory)):
+                raise_damaged_export_record(DATA_DIR)
             raise HTTPException(status_code=404, detail="No exported chapters found. Export first.")
         return build_zip_download(
             members,
@@ -2881,7 +3089,7 @@ def _is_current_readalong_generation(task_name, generation):
 def _readalong_task_error(error):
     if isinstance(error, (ExportCancelled, AudioGenerationCancelled)):
         return {'status': 'cancelled', 'message': 'Export cancelled'}
-    return {'status': 'failed', 'message': str(error)}
+    return {'status': 'failed', 'message': get_task_failure_text(error)}
 
 
 def _start_readalong_sidecar(background_tasks, request):
@@ -2935,7 +3143,7 @@ def _start_readalong_sidecar(background_tasks, request):
                     state["result"] = _readalong_task_error(e)
                     state["logs"].append('Read-along sidecar cancelled' if isinstance(
                         e, (ExportCancelled, AudioGenerationCancelled))
-                        else f"Read-along sidecar error: {get_safe_error(e)}")
+                        else f"Read-along sidecar error: {get_task_failure_text(e)}")
                 if isinstance(e, WindowsOwnerCleanupError):
                     raise
             finally:
@@ -3392,7 +3600,7 @@ def _start_readaloud_epub(background_tasks, request):
                         state["result"] = _readalong_task_error(e)
                         state["logs"].append('EPUB read-aloud cancelled' if isinstance(
                             e, (ExportCancelled, AudioGenerationCancelled))
-                            else f"EPUB read-aloud error: {get_safe_error(e)}")
+                            else f"EPUB read-aloud error: {get_task_failure_text(e)}")
                     if isinstance(e, WindowsOwnerCleanupError):
                         raise
                 finally:
@@ -3791,7 +3999,7 @@ async def generate_batch_endpoint(request: BatchGenerateRequest, background_task
                 # Each batch owns its terminal status: a prior cancelled merge
                 # must not linger once this operation succeeds (R6).
                 status = "failed" if failed else ("cancelled" if cancelled else "done")
-                error = results["failed"][0][1] if results["failed"] else None
+                error = _get_render_error(results["failed"][0][1]) if results["failed"] else None
                 _set_audio_task_state(status=status, error=error,
                                           logs_append=msg)
                 if results["failed"]:
@@ -3799,7 +4007,7 @@ async def generate_batch_endpoint(request: BatchGenerateRequest, background_task
                         _set_audio_task_state(logs_append=f"  Chunk {idx} failed: {_get_render_log_reason(err)}")
             except Exception as e:
                 logger.error("Batch generation error: %s", get_exception_evidence(e))
-                _set_audio_task_state(status="failed", error=str(e),
+                _set_audio_task_state(status="failed", error=get_task_failure_text(e),
                                           logs_append=f"Batch generation error: {type(e).__name__}")
             finally:
                 _set_audio_task_state(running=False, cancel=False)
@@ -3861,7 +4069,7 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
                 if cancelled:
                     msg += f", {cancelled} cancelled"
                 status = "failed" if failed else ("cancelled" if cancelled else "done")
-                error = results["failed"][0][1] if results["failed"] else None
+                error = _get_render_error(results["failed"][0][1]) if results["failed"] else None
                 _set_audio_task_state(status=status, error=error,
                                           logs_append=msg)
                 if results["failed"]:
@@ -3869,7 +4077,7 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
                         _set_audio_task_state(logs_append=f"  Chunk {idx} failed: {_get_render_log_reason(err)}")
             except Exception as e:
                 logger.error("Batch generation error: %s", get_exception_evidence(e))
-                _set_audio_task_state(status="failed", error=str(e),
+                _set_audio_task_state(status="failed", error=get_task_failure_text(e),
                                           logs_append=f"Batch generation error: {type(e).__name__}")
             finally:
                 _set_audio_task_state(running=False, cancel=False)
@@ -3886,7 +4094,7 @@ def _apply_audio_cancel():
     """Cancel ongoing audio generation and reset in-progress chunks."""
     def request_owned_cancel():
         if is_task_running("audio", process_state):
-            process_state["audio"]["cancel"] = True
+            set_running_task_flag(process_state["audio"], "cancel")
             process_state["audio"]["logs"].append("[CANCEL] Cancellation requested")
             return {"status": "cancelling"}
         return None
@@ -3934,13 +4142,14 @@ def _apply_audio_cancel():
                 # A foreign server may own the render even when our local
                 # flag is idle. Update only still-generating UIDs, never
                 # replace a full snapshot over newer journal completions.
-                for chunk in project_manager.load_chunks():
-                    if chunk.get("status") == "generating":
-                        updated = project_manager._update_chunk_fields_by_uid(
-                            chunk.get("uid"), expected_chunk=chunk,
-                            required_status="generating", status="pending")
-                        if updated is not None:
-                            reset_count += 1
+                from publication_chunks import get_interrupted_chunk_statuses
+                chunks = project_manager.load_chunks()
+                for index, status in get_interrupted_chunk_statuses(project_manager, chunks).items():
+                    updated = project_manager._update_chunk_fields_by_uid(
+                        chunks[index].get("uid"), expected_chunk=chunks[index],
+                        required_status="generating", status=status)
+                    if updated is not None:
+                        reset_count += 1
     except (ValueError, OSError, RecursionError) as error:
         raise_book_fault(error)
         raise HTTPException(status_code=409, detail="Task admission is busy; retry cancellation") from error
@@ -4034,7 +4243,7 @@ async def explain_report(filename: str, background_tasks: BackgroundTasks):
             state["status"] = "cancelled"
         except Exception as exc:
             state["status"] = "failed"
-            state["error"] = str(exc)
+            state["error"] = get_task_failure_text(exc)
             state["logs"].append(f"Report explanation failed: {type(exc).__name__}")
 
     run_id = schedule_claimed_background_task(background_tasks, "report_explanation", run)
@@ -4052,7 +4261,7 @@ async def cancel_report_explanation(request: ReportExplanationCancelRequest):
     state = process_state["report_explanation"]
     if not state["running"] or state.get("run_id") != request.run_id:
         raise HTTPException(status_code=409, detail="This explanation run is no longer active")
-    state["cancel"] = True
+    set_running_task_flag(state, "cancel")
     return {"status":"cancel_requested"}
 
 

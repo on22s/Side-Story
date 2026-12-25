@@ -1,18 +1,34 @@
+if __name__ == "__main__":
+    # Before the other imports: one of them can fail on an old Python.
+    from python_support import get_unsupported_python_notice
+    if notice := get_unsupported_python_notice():
+        print(notice, flush=True)
+
 import asyncio
+import collections.abc
+import decimal
+import io
 import logging
+import math
 import os
+import sys
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from request_origin import get_request_refusal
 from fastapi.staticfiles import StaticFiles
 from fastapi.exception_handlers import http_exception_handler
+from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import PlainTextResponse
-from review_startup import record_failure
+from review_startup import get_safe_error, record_failure
 from book_placeholder import BookSwitchPlaceholderError
 from adapter_static import AdapterStaticFiles
+from file_access import get_data_folder_warning, get_file_refusal
 
 from core import (
     AppError, handle_app_error,
@@ -25,6 +41,7 @@ from core import (
     EVALUATION_REVIEWS_DIR,
     LORA_MODELS_DIR,
     RUN_HISTORY_DIR,
+    SCRIPTS_DIR,
     STATIC_DIR,
     VOICELINES_DIR,
     project_manager,
@@ -32,10 +49,17 @@ from core import (
 from utils import check_basic_auth
 from run_history import mark_interrupted_runs
 import evaluation_reviews
-from book_state_transaction import ensure_book_state
+from book_state_transaction import (BookExchangeDiverged, BookJournalMigrationRequired,
+                                    BookJournalPublicationUncertain, BookTransactionError,
+                                    ExportTransactionError, JOURNAL, ensure_book_state, ensure_saved_book_state,
+                                    get_book_journal_status)
 from task_ownership import ensure_startup_recovery
 from export_staging import reclaim_export_staging
+from voice_storage import raise_book_fault
 
+# A journal that the next change of the active book cannot finish or undo.
+BOOK_JOURNAL_FAULTS = (BookTransactionError, BookJournalMigrationRequired,
+                       BookJournalPublicationUncertain, BookExchangeDiverged)
 
 # Setup logging
 logging.basicConfig(level=logging.INFO)
@@ -57,14 +81,22 @@ def reset_stuck_chunks():
     if not chunks:
         return 0
 
-    reset_count = 0
-    for chunk in chunks:
-        if chunk.get("status") == "generating":
-            chunk["status"] = "pending"
-            reset_count += 1
+    from publication_chunks import get_interrupted_chunk_statuses
+    pending_count = 0
+    restored_count = 0
+    for index, target in get_interrupted_chunk_statuses(project_manager, chunks).items():
+        chunks[index]["status"] = target
+        if target == "done":
+            restored_count += 1
+        else:
+            pending_count += 1
+    reset_count = pending_count + restored_count
     if reset_count:
         project_manager.save_chunks(chunks)
-        print(f"Startup: reset {reset_count} stuck 'generating' chunk(s) to 'pending'")
+        if pending_count:
+            print(f"Startup: reset {pending_count} stuck 'generating' chunk(s) to 'pending'")
+        if restored_count:
+            print(f"Startup: restored {restored_count} interrupted 'generating' chunk(s) to 'done'")
     return reset_count
 
 
@@ -99,7 +131,7 @@ def _skip_startup_recovery(operation, error):
     """Warn and record a bounded diagnostic for a step that cannot prove state."""
     record_failure('startup_recovery_skipped', error, task='startup',
                    operation=operation, resource=DATA_DIR, level=logging.WARNING)
-    logger.warning('Preserving state; startup step %s was skipped: %s', operation, error)
+    logger.warning('Preserving state; startup step %s was skipped: %s', operation, get_safe_error(error))
 
 
 def _recover_startup_state():
@@ -117,11 +149,32 @@ def _recover_startup_state():
             for error in recovery['errors']:
                 logger.warning('Export staging recovery: %s', error)
             reset_stuck_chunks()
-    except (TimeoutError, BookSwitchPlaceholderError, OSError) as error:
+    except (TimeoutError, BookSwitchPlaceholderError, OSError, *BOOK_JOURNAL_FAULTS) as error:
+        if isinstance(error, ExportTransactionError):
+            logger.warning('%s The reason: %s', error, error.evidence)
+        elif isinstance(error, BOOK_JOURNAL_FAULTS):
+            logger.warning(
+                'Active book journal %s could not be recovered and was preserved untouched; '
+                'changes to the active book are refused until recovery. '
+                'Run "python app/book_state_recovery.py inspect" to inspect it.',
+                JOURNAL,
+            )
         _skip_startup_recovery('book_recovery', error)
+    # A saved book that was interrupted during its replacement has a journal of
+    # its own. The list only reports it, so finish it here (#3836).
+    try:
+        if get_book_journal_status(SCRIPTS_DIR) != 'absent':
+            with ensure_saved_book_state(DATA_DIR, SCRIPTS_DIR):
+                logger.info('Finished an interrupted change of the saved books')
+    except (TimeoutError, OSError, ValueError) as error:
+        _skip_startup_recovery('saved_book_recovery', error)
+    try:
+        finish_interrupted_voice_deletions()
+    except (TimeoutError, OSError, ValueError) as error:
+        _skip_startup_recovery('voice_deletion_recovery', error)
     try:
         interrupted = mark_interrupted_runs(RUN_HISTORY_DIR)
-    except (TimeoutError, OSError, ValueError) as error:
+    except (TimeoutError, OSError, ValueError, RecursionError, KeyError, AttributeError, TypeError) as error:
         _skip_startup_recovery('run_history_recovery', error)
     else:
         if interrupted:
@@ -140,6 +193,9 @@ def _recover_startup_state():
 @asynccontextmanager
 async def lifespan(_app):
     apply_connection_reset_filter(asyncio.get_running_loop())
+    folder_warning = get_data_folder_warning(DATA_DIR)
+    if folder_warning:
+        logger.warning(folder_warning)
     try:
         with ensure_startup_recovery(DATA_DIR) as recovery_allowed:
             if recovery_allowed:
@@ -200,7 +256,29 @@ async def handle_http_failure(request, error):
     return await http_exception_handler(request, error)
 
 
+async def handle_file_failure(request, error):
+    """Give the reason when a route meets a file that is in use, read-only or too deep."""
+    refusal = await asyncio.to_thread(get_file_refusal, error)
+    if refusal is None:
+        raise error
+    failure = AppError(409, refusal.message, key=refusal.key, values=refusal.values)
+    failure.__cause__ = error
+    return await handle_http_failure(request, failure)
+
+
+async def handle_book_fault(request, error):
+    """Say that the book's journal stops the change, wherever a route met it (#3884)."""
+    try:
+        raise_book_fault(error)
+    except AppError as failure:
+        return await handle_http_failure(request, failure)
+    raise error
+
+
 async def handle_request_failure(request, error):
+    # Starlette wraps a failure that has a handler of its own if the response already started.
+    if isinstance(error.__cause__, OSError) and str(error).startswith('Caught handled exception'):
+        error = error.__cause__
     record_failure('http_request_failed', error, task='http', resource=request.url.path,
                    operation=getattr(request.scope.get('route'), 'name', 'unmatched'), status_code=500)
     # This handler is also Starlette's outer ServerErrorMiddleware handler, so
@@ -208,8 +286,208 @@ async def handle_request_failure(request, error):
     return apply_security_headers(PlainTextResponse('Internal Server Error', status_code=500))
 
 
+_MAX_VALIDATION_DETAIL_DEPTH = 32
+_MAX_VALIDATION_BYTES = 65536
+_MAX_VALIDATION_NODES = 20000
+_FALLBACK_SANITIZE_ERRORS = (
+    TypeError,
+    ValueError,
+    UnicodeError,
+    RecursionError,
+    ArithmeticError,
+    AttributeError,
+    LookupError,
+    OSError,
+    RuntimeError,
+)
+
+
+def _sanitize_validation_str(text):
+    plain = text if type(text) is str else str.__str__(text)
+    try:
+        plain.encode("utf-8")
+    except UnicodeEncodeError:
+        return plain.encode("utf-8", "backslashreplace").decode("utf-8")
+    return plain
+
+
+def _safe_stringify(value):
+    try:
+        text = str(value)
+    except _FALLBACK_SANITIZE_ERRORS:
+        return f"<{type(value).__name__}>"
+    return _sanitize_validation_str(text)
+
+
+def _sanitize_validation_int(value):
+    if type(value) is int:
+        plain = value
+    else:
+        try:
+            plain = int(value)
+        except _FALLBACK_SANITIZE_ERRORS:
+            return _safe_stringify(value)
+    max_digits = sys.get_int_max_str_digits() if hasattr(sys, "get_int_max_str_digits") else 4300
+    if max_digits > 0 and plain.bit_length() > int(max_digits * 3.3):
+        try:
+            str(plain)
+        except ValueError:
+            return "<int>"
+    return plain
+
+
+def _sanitize_validation_bytes(raw):
+    plain = raw if type(raw) is bytes else bytes.__getitem__(raw, slice(None, _MAX_VALIDATION_BYTES + 1))
+    if len(plain) > _MAX_VALIDATION_BYTES:
+        return plain[:_MAX_VALIDATION_BYTES].decode("utf-8", "backslashreplace") + "...<truncated>"
+    return plain.decode("utf-8", "backslashreplace")
+
+
+def _sanitize_validation_key(key, depth, seen, budget):
+    if isinstance(key, str):
+        return _sanitize_validation_str(key)
+    sanitized = _sanitize_validation_detail(key, depth, seen, budget)
+    if isinstance(sanitized, str):
+        return sanitized
+    return _safe_stringify(sanitized)
+
+
+def _sanitize_validation_detail(value, _depth=0, _seen=None, _budget=None):
+    """Make Pydantic validation errors strict-JSON, UTF-8, cycle, and recursion safe (#4029, #4077)."""
+    if _budget is None:
+        _budget = [_MAX_VALIDATION_NODES]
+    _budget[0] -= 1
+    if _budget[0] < 0:
+        return "<truncated>"
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return bool(value)
+    if isinstance(value, int):
+        return _sanitize_validation_int(value)
+    if isinstance(value, float):
+        try:
+            plain_float = float(value)
+        except _FALLBACK_SANITIZE_ERRORS:
+            return _safe_stringify(value)
+        if math.isnan(plain_float):
+            return "NaN"
+        if math.isinf(plain_float):
+            return "Infinity" if plain_float > 0 else "-Infinity"
+        return plain_float
+    if isinstance(value, decimal.Decimal):
+        try:
+            if value.is_nan():
+                return "NaN"
+            if value.is_infinite():
+                return "-Infinity" if value.is_signed() else "Infinity"
+            parts = value.as_tuple()
+            exp = parts.exponent
+            if isinstance(exp, int) and 0 <= exp <= 4300 and len(parts.digits) + exp <= 4300:
+                return _sanitize_validation_int(int(value))
+            try:
+                dec_float = float(value)
+            except (OverflowError, ValueError):
+                return "-Infinity" if value.is_signed() else "Infinity"
+            if not math.isfinite(dec_float):
+                return "-Infinity" if value.is_signed() else "Infinity"
+            return dec_float
+        except _FALLBACK_SANITIZE_ERRORS:
+            return _safe_stringify(value)
+    if isinstance(value, str):
+        return _sanitize_validation_str(value)
+    if isinstance(value, bytes):
+        return _sanitize_validation_bytes(value)
+    if isinstance(value, bytearray):
+        raw = bytes(bytearray.__getitem__(value, slice(None, _MAX_VALIDATION_BYTES + 1)))
+        return _sanitize_validation_bytes(raw)
+    if isinstance(value, memoryview):
+        try:
+            raw = bytes(value.cast("B")[:_MAX_VALIDATION_BYTES + 1])
+        except (TypeError, ValueError):
+            return "<memoryview>"
+        return _sanitize_validation_bytes(raw)
+    if isinstance(value, StarletteUploadFile):
+        if _depth >= _MAX_VALIDATION_DETAIL_DEPTH:
+            return "<nested>"
+        try:
+            filename = value.filename
+            content_type = value.content_type
+            size = value.size
+        except _FALLBACK_SANITIZE_ERRORS:
+            return f"<{type(value).__name__}>"
+        return {
+            "filename": _sanitize_validation_detail(filename, _depth + 1, _seen, _budget),
+            "content_type": _sanitize_validation_detail(content_type, _depth + 1, _seen, _budget),
+            "size": _sanitize_validation_detail(size, _depth + 1, _seen, _budget),
+        }
+    if isinstance(value, io.IOBase):
+        return f"<{type(value).__name__}>"
+    if isinstance(value, BaseException):
+        return _safe_stringify(value)
+    if _seen is None:
+        _seen = set()
+    obj_id = id(value)
+    if _depth >= _MAX_VALIDATION_DETAIL_DEPTH or obj_id in _seen:
+        return "<nested>"
+    if isinstance(value, (dict, collections.abc.Mapping)):
+        _seen.add(obj_id)
+        try:
+            result = {}
+            for k, v in value.items():
+                if _budget[0] <= 0:
+                    result["<truncated>"] = "<truncated>"
+                    break
+                result[_sanitize_validation_key(k, _depth + 1, _seen, _budget)] = (
+                    _sanitize_validation_detail(v, _depth + 1, _seen, _budget)
+                )
+            return result
+        except _FALLBACK_SANITIZE_ERRORS:
+            return _safe_stringify(value)
+        finally:
+            _seen.discard(obj_id)
+    if isinstance(value, (list, tuple, set, frozenset)):
+        _seen.add(obj_id)
+        try:
+            items = []
+            for item in value:
+                if _budget[0] <= 0:
+                    items.append("<truncated>")
+                    break
+                items.append(_sanitize_validation_detail(item, _depth + 1, _seen, _budget))
+            return items
+        except _FALLBACK_SANITIZE_ERRORS:
+            return _safe_stringify(value)
+        finally:
+            _seen.discard(obj_id)
+    _seen.add(obj_id)
+    try:
+        try:
+            encoded = jsonable_encoder(value)
+        except _FALLBACK_SANITIZE_ERRORS:
+            return _safe_stringify(value)
+        if encoded is value:
+            return _safe_stringify(value)
+        return _sanitize_validation_detail(encoded, _depth + 1, _seen, _budget)
+    finally:
+        _seen.discard(obj_id)
+
+
+async def handle_validation_failure(_request, error):
+    """Return HTTP 422 even when bad input contains NaN, Infinity, lone surrogates, unserializable objects, or deep nesting."""
+    detail = _sanitize_validation_detail(error.errors())
+    if isinstance(detail, list) and detail and detail[-1] == "<truncated>":
+        # Clients read every entry as an error object.
+        detail[-1] = {"type": "truncated", "loc": [], "msg": "More errors were left out", "input": None}
+    return JSONResponse(status_code=422, content={"detail": detail})
+
+
+app.add_exception_handler(RequestValidationError, handle_validation_failure)
 app.add_exception_handler(AppError, handle_http_failure)
 app.add_exception_handler(StarletteHTTPException, handle_http_failure)
+app.add_exception_handler(OSError, handle_file_failure)
+for fault in BOOK_JOURNAL_FAULTS:
+    app.add_exception_handler(fault, handle_book_fault)
 app.add_exception_handler(Exception, handle_request_failure)
 app.add_middleware(TaskClaimMiddleware)
 
@@ -345,7 +623,7 @@ from routers.casting import router as casting_router
 
 app.include_router(casting_router)
 
-from routers.voice_design import router as voice_design_router
+from routers.voice_design import finish_interrupted_voice_deletions, router as voice_design_router
 
 app.include_router(voice_design_router)
 
@@ -372,6 +650,30 @@ app.include_router(benchmark_router)
 from routers.translated_edition import router as translated_edition_router
 
 app.include_router(translated_edition_router)
+
+
+def _normalize_binary_upload_schemas(node):
+    """Add OpenAPI format=binary for UploadFile schemas on FastAPI < 0.165.1."""
+    if isinstance(node, dict):
+        if node.get("contentMediaType") == "application/octet-stream" and "format" not in node:
+            node["format"] = "binary"
+        for value in node.values():
+            _normalize_binary_upload_schemas(value)
+    elif isinstance(node, list):
+        for item in node:
+            _normalize_binary_upload_schemas(item)
+
+
+_default_openapi = app.openapi
+
+
+def _openapi_with_binary_upload_format():
+    schema = _default_openapi()
+    _normalize_binary_upload_schemas(schema.get("components", {}).get("schemas"))
+    return schema
+
+
+app.openapi = _openapi_with_binary_upload_format
 
 
 if __name__ == "__main__":

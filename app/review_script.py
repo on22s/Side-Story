@@ -29,11 +29,13 @@ import difflib
 import copy
 import subprocess
 import argparse
+import tempfile
 import threading
 import unicodedata
 from dataclasses import fields, replace
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from config_settings import (load_app_config, get_review_labels_only, validate_review_batch_size,
                              get_llm_retry_delay_settings)
 from llm_provider import (make_llm_client, make_run_client, get_run_model_binding,
@@ -60,11 +62,13 @@ from literal_policy import (get_literal_policy, get_literal_policy_identity,
                             get_scope_coverage_intervals, is_scope_cut_proof, get_scope_identity,
                             is_literal_marker_lineage, SCRIPT_POLICY_KEY)
 from literal_fidelity import audit_literal_words, iter_literal_words
+from lora_evidence import get_tts_model_settings
 from lmstudio_settings import (ensure_ideal_settings, get_active_llm_config,
                                get_current_status, get_effective_max_tokens)
 from lmstudio_settings import get_failover_llm_config
 from generation_checkpoint_deltas import GenerationCheckpointDeltas, load_generation_checkpoint_document
 from generation_checkpoint_shards import remove_generation_shard_checkpoint, get_generation_checkpoint_artifacts
+from voice_config_store import _MAX_VOICE_CONFIG_DEPTH, _json_nesting_exceeds, is_voice_config_depth_exceeded
 from utils import file_lock, atomic_json_write, safe_load_json, run_rocm_smi_json, get_runtime_data_dir, get_app_config_path
 from speaker_identity import (get_case_folded,
                               get_normalized_speaker_label,
@@ -90,6 +94,39 @@ VRAM_WARN_THRESHOLD = 0.90  # pause once VRAM usage crosses this fraction
 VRAM_MAX_WAIT = 180         # seconds to wait for headroom before giving up
 VRAM_POLL_INTERVAL = 15     # seconds between checks while waiting
 MAX_REVIEW_SCRIPT_BYTES = 512 * 1024**2
+MAX_REVIEW_JSON_DEPTH = 100
+# A checkpoint holds the script rows one level deeper than the script itself.
+MAX_REVIEW_CHECKPOINT_DEPTH = MAX_REVIEW_JSON_DEPTH + 1
+
+
+def _loads_bounded_json(raw, *, limit=MAX_REVIEW_JSON_DEPTH):
+    """Decode JSON and reject container nesting deeper than `limit`."""
+    try:
+        parsed = json.loads(raw)
+    except RecursionError as error:
+        raise ValueError(
+            f"JSON nesting exceeds maximum supported depth ({limit})"
+        ) from error
+    if _json_nesting_exceeds(parsed, limit):
+        raise ValueError(
+            f"JSON nesting exceeds maximum supported depth ({limit})"
+        )
+    return parsed
+
+
+def _load_bounded_checkpoint_document(path, *, limit=MAX_REVIEW_CHECKPOINT_DEPTH):
+    """Load a checkpoint document and reject container nesting deeper than `limit`."""
+    try:
+        data = load_generation_checkpoint_document(path)
+    except RecursionError as error:
+        raise ValueError(
+            f"JSON nesting exceeds maximum supported depth ({limit})"
+        ) from error
+    if _json_nesting_exceeds(data, limit):
+        raise ValueError(
+            f"JSON nesting exceeds maximum supported depth ({limit})"
+        )
+    return data
 
 
 def _read_review_script_bytes(path):
@@ -254,7 +291,7 @@ def get_verified_checkpoint(output_path, execution_sha256, input_sha256, output_
     if not os.path.exists(path):
         return None
     try:
-        data = load_generation_checkpoint_document(path)
+        data = _load_bounded_checkpoint_document(path)
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict):
@@ -615,12 +652,12 @@ def get_coherent_output_snapshot(output_path, expected_sha256=None):
     try:
         with open(output_path, 'rb') as stream:
             raw = stream.read()
-        published = json.loads(raw.decode('utf-8'))
-    except (OSError, ValueError, TypeError, UnicodeError):
+        published = _loads_bounded_json(raw.decode('utf-8'))
+        if not isinstance(published, list) or not published:
+            return None
+        digest = get_review_entries_fingerprint(published)
+    except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
         return None
-    if not isinstance(published, list) or not published:
-        return None
-    digest = get_review_entries_fingerprint(published)
     if expected_sha256 is not None and digest != expected_sha256:
         return None
     return digest, len(published), raw
@@ -649,7 +686,7 @@ def get_reusable_review_completion(input_path, output_path, input_sha256, output
         # Canonical replay: an indexed delta checkpoint stores its current state
         # in shards, so a raw read of the header cannot authenticate a run.
         try:
-            return load_generation_checkpoint_document(checkpoint_path)
+            return _load_bounded_checkpoint_document(checkpoint_path)
         except (OSError, ValueError, TypeError):
             return None
 
@@ -1098,7 +1135,7 @@ def load_checkpoint(output_path, total_batches, batch_size, context_window, entr
     if not os.path.exists(path):
         return None
     try:
-        data = load_generation_checkpoint_document(path)
+        data = _load_bounded_checkpoint_document(path)
     except (ValueError, OSError):
         return None
     if not isinstance(data, dict):
@@ -1136,7 +1173,7 @@ def load_checkpoint(output_path, total_batches, batch_size, context_window, entr
     if published is None:
         try:
             with open(output_path, encoding='utf-8') as stream:
-                published = json.load(stream)
+                published = _loads_bounded_json(stream.read())
         except (OSError, ValueError, TypeError):
             published = None
     lengths_are_cursor = entries_sha256 != data.get("source_sha256")
@@ -1462,10 +1499,10 @@ SPEAKER_DEDUPE_SYSTEM_PROMPT = (
     "- Only merge labels you are confident are the same individual. When in doubt, keep them separate.\n"
     "- NEVER merge distinct characters just because their names are similar.\n"
     "- NEVER merge a label that denotes MULTIPLE characters speaking together "
-    "(e.g. 'RAM AND REM', 'THE TWINS', 'EMILIA/PUCK (DUAL)', 'CROWD', 'CHORUS') into a single "
+    "(e.g. 'LIO AND LEA', 'THE TWINS', 'NELORA/TIBBO (DUAL)', 'CROWD', 'CHORUS') into a single "
     "character. Leave any such combined/group label exactly as-is.\n"
     "- Disguises, nicknames, internal monologue, and alternate forms of ONE character DO merge "
-    "(e.g. 'SUBARU (INTERNAL)'->'SUBARU', a nickname->the real name).\n"
+    "(e.g. 'VUNARO (INTERNAL)'->'VUNARO', a nickname->the real name).\n"
     "- Keep NARRATOR as its own label; never merge it into a character.\n"
     "- Prefer the clearest proper name as the canonical (usually the most common full name).\n"
     "- If an EXISTING CANONICAL NAMES list is provided, reuse those exact canonical names "
@@ -1491,14 +1528,53 @@ def _collect_speaker_samples(entries, max_per_speaker=4):
     return samples
 
 
+def _fsync_directory(directory):
+    """Best-effort durability sync on a POSIX parent directory."""
+    if os.name == "nt":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        dir_fd = os.open(directory, flags)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+
+
 def _atomic_write_bytes(path, payload):
     """Write exact bytes atomically beside the destination."""
-    temporary = f"{path}.tmp-{os.getpid()}"
-    with open(temporary, 'wb') as stream:
-        stream.write(payload)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, path)
+    target = os.fspath(path)
+    directory = os.path.dirname(target) or "."
+    fd, temporary = tempfile.mkstemp(prefix=".tmp-", suffix=".tmp", dir=directory)
+    stream = None
+    replaced = False
+    try:
+        stream = os.fdopen(fd, "wb")
+        with stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, target)
+        replaced = True
+    finally:
+        if stream is None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if not replaced:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+    _fsync_directory(directory)
 
 
 def publish_standalone_review(script_path, output_path, output_entries, companions, *,
@@ -1674,8 +1750,8 @@ def dedupe_speakers(client, model_name, entries, registry_path=None,
         if not registry_path or not os.path.exists(registry_path):
             return {}
         try:
-            with open(registry_path, "r", encoding="utf-8") as f:
-                current = json.load(f)
+            with open(registry_path, "r", encoding="utf-8-sig") as f:
+                current = _loads_bounded_json(f.read())
             get_validated_alias_graph(current)
             return current
         except (ValueError, OSError) as e:
@@ -1794,7 +1870,12 @@ def dedupe_speakers(client, model_name, entries, registry_path=None,
                                              limit=4 * 1024**2, include_bytes=True)
                 # Tie the decisions above to the exact bytes that will be
                 # compared again under the publication lock.
-                captured = json.loads(raw) if raw is not None else {}
+                try:
+                    captured = _loads_bounded_json(raw.decode('utf-8-sig')) if raw is not None else {}
+                except (ValueError, UnicodeError) as e:
+                    raise ValueError(
+                        f"Invalid alias registry at {get_safe_file_name(registry_path)}: {e}"
+                    ) from e
                 if captured != current_registry:
                     raise ValueError('Alias registry changed during review')
                 registry_staging.update(path=os.path.abspath(registry_path), before=raw,
@@ -1853,65 +1934,251 @@ def dedupe_speakers(client, model_name, entries, registry_path=None,
     return DedupeResult(clean_map, renamed, changes, alias_identity, alias_bytes, alias_expected)
 
 
-def _remapped_voice_config(cfg, mapping, *, keep_sources=()):
+# What makes a card's voice. A join takes all of it from one card: a mixture would be a voice that nobody chose.
+_CARD_STATES = ("character_style", "default_style", "style_timeline", "versions", "narrator_strategy")
+_CARD_VOICE_FIELDS = frozenset((
+    "type", "voice", "seed", "ref_audio", "ref_text", "description", "adapter_id", "adapter_path",
+    "adapter_generation_sha256", "members", "version_timeline", "active_version", "active_candidate",
+    "alias_of", "alias", "ready", "voice_status", *_CARD_STATES))
+
+
+# The first voice of AVAILABLE_VOICES in app-core.js. A browser shows it for a character without a card.
+_PAGE_DEFAULT_VOICE = "Aiden"
+
+
+# What a card keeps of the voice that a preset replaced. The page never writes these for a character without a card.
+_REPLACED_VOICE_FIELDS = ("ref_audio", "adapter_id", "adapter_path", "members")
+
+
+def _has_own_voice(name, card):
+    """Whether somebody chose the voice on the card of `name`, or linked it to another one.
+
+    One edit on the Voices page saves the first voice of its list with seed -1 for every character without
+    a card, its button for stable seeds gives each of them the seed of its name, and a card can hold only a
+    note or a state. Nobody chose those voices. Any other preset was picked. So was the first one if it
+    replaced another kind of voice, or came with a cast: only a cast or a suggestion writes `voice_gender`."""
+    from tts import get_voice_alias, voice_category
+    from utils import character_voice_seed
+    if not isinstance(card, dict):
+        return False
+    if get_voice_alias(card) or voice_category(card) != "custom" or card.get("version_timeline"):
+        return True
+    if "voice" not in card:
+        return False
+    return (card["voice"] not in (None, "", _PAGE_DEFAULT_VOICE)
+            or str(card.get("seed")) not in ("None", "", "-1", str(character_voice_seed(name)))
+            or any(card.get(field) for field in (*_CARD_STATES, *_REPLACED_VOICE_FIELDS)) or "voice_gender" in card
+            or bool(card.get("ready")) or card.get("voice_status") in ("assigned", "reviewed", "approved"))
+
+
+def _is_voice_finished(card):
+    """Whether the recording, the adapter, the description or the group of the kind of voice that was picked is there."""
+    from tts import voice_category
+    needed = {"clone": ("ref_audio", "ref_text"), "lora": ("adapter_path",), "design": ("description",), "ensemble": ("members",)}
+    return all(card.get(field) for field in needed.get(voice_category(card), ()))
+
+
+def _is_voice_missing(card, is_usable):
+    """Whether generation refuses every line of this card, because the voice that was picked is not there yet.
+
+    The local model speaks a design voice without a description, and a voice change can bring a finished voice."""
+    from tts import active_version_id, get_voice_alias, get_voice_change_lines, get_voice_config_for_version, voice_category
+    try:
+        used = [get_voice_config_for_version(card, active_version_id(card, line)) for line in get_voice_change_lines({"": card})]
+    except ValueError:  # a damaged voice change, which generation reports
+        used = [card]
+    return not (any(get_voice_alias(voice) or _is_voice_finished(voice) for voice in (card, *used))
+                or any(voice_category(voice) == "design" and (is_usable is None or is_usable(voice)) for voice in used))
+
+
+def _is_voice_usable(card, config, busy_folders=None):
+    """Whether the TTS mode of the settings speaks this kind of voice, and its files are still there.
+
+    `busy_folders` collects the folders whose adapter list another program holds: one wait for each of them."""
+    from lora_evidence import GENERATION_FILES
+    from tts import _resolve_asset_path, voice_category
+    from tts_capabilities import get_tts_backend_capabilities
+    from voice_manifest import get_adapter_asset_snapshot, get_resolved_adapter_path
+    kind, folder, busy = voice_category(card), None, set() if busy_folders is None else busy_folders
+    try:
+        if kind not in get_tts_backend_capabilities(get_tts_model_settings(config)["mode"])["voice_categories"]:
+            return False
+        path = {"clone": card.get("ref_audio"), "lora": card.get("adapter_path")}.get(kind)
+        if not path:
+            return True
+        path = path if os.path.isabs(path) else _resolve_asset_path(path)
+        if kind == "clone" and os.path.isfile(path):
+            return os.path.getsize(path) > 0
+        if kind == "lora" and os.path.basename(path).startswith("builtin_"):  # downloaded when a line needs it
+            return True
+        folder = os.path.dirname(path if kind == "lora" else os.path.dirname(path))
+        if folder in busy:
+            return True
+        if kind == "clone":  # a recording in the folder of a renamed adapter is found by the reader of the renderer
+            return bool(get_adapter_asset_snapshot(path)[1])
+        adapter = get_resolved_adapter_path(path)
+        return all(os.path.isfile(os.path.join(adapter, name)) for name in GENERATION_FILES)
+    except TimeoutError:  # another program holds the adapter list, so nothing is known against this voice
+        busy.add(folder)
+        return True
+    except (AttributeError, OSError, TypeError, ValueError):  # damaged settings must not stop the review
+        return False
+
+
+def _remapped_voice_config(cfg, mapping, *, keep_sources=(), is_usable=None):
     """Return (remapped_config, moved) without touching `cfg`.
 
-    Chained maps (A->B, B->C) are resolved to their final root before any key
-    is touched, so the result does not depend on the insertion order of
-    `mapping`. A cycle fails loud instead of looping or picking a root.
+    Joining Al into Alice leaves one card, Alice. Who speaks with it:
+    1. the joined card that Alice was linked to;
+    2. Alice herself, if somebody chose a voice for her and a line can use it;
+    3. the first joined card with a chosen voice;
+    4. nobody was chosen: Alice's card, filled up from the joined cards.
+    That voice is taken whole. Notes that only a joined card has are added, and so are the voices that
+    were saved to choose from and the lines that use a whisper or shout recording. Links and groups that named Al now name Alice. A link that
+    leads to no voice stays as it is, so generation still refuses the line and says why.
 
-    Rule 17: the caller owns `cfg`. The working copy is deep so merging one
-    variant into an existing root cannot mutate a nested dict the caller still
-    holds. The caller publishes the returned config; this function never
-    writes back into the argument.
+    `is_usable` tells about a card what the cards cannot tell: whether the files and the TTS mode allow it.
+    A cycle in `mapping` fails loud. Rule 17: the caller owns `cfg`, and the result shares nothing with it.
     """
-    def resolve_root(variant):
-        path = []
-        seen = {}
-        current = variant
-        while mapping.get(current) not in (None, current):
-            if current in seen:
-                cycle = path[seen[current]:] + [current]
-                raise ValueError("Voice-config alias cycle: " + " -> ".join(cycle))
-            seen[current] = len(path)
-            path.append(current)
-            current = mapping[current]
-        return current
+    from speaker_identity import get_joined_names
+    from tts import (VERSION_OVERLAY_EXCLUDED, get_chunk_render_voice_selection, get_ensemble_member_names, get_voice_alias,
+                     get_voice_change_lines, resolve_flat_ensemble_members, voice_category)
+    from voice_candidates import get_refused_fields
 
-    # Resolve every variant first so no rename can observe a half-applied map.
-    resolved_roots = {variant: resolve_root(variant) for variant in mapping}
-    preserved = set(keep_sources or ())
+    if is_voice_config_depth_exceeded(cfg):
+        raise ValueError("Voice configuration nesting exceeds maximum supported depth")
+    joined = {name: root for name, root in get_joined_names(mapping).items() if name in cfg}
+    gone = {name: root for name, root in joined.items() if name not in (keep_sources or ())}
 
-    result = copy.deepcopy(cfg)
-    moved = 0
-    for variant, root in resolved_roots.items():
-        if variant not in cfg or variant == root:
-            continue
-        changed = False
-        variant_cfg = copy.deepcopy(result[variant]) if variant in preserved else result[variant]
-        if root not in result:
-            result[root] = variant_cfg
-            changed = True
+    def get_linked_card(card, root):
+        """The last card on the link path of `card` that is joined into `root`. None: no such card, or a loop."""
+        found, seen = None, set()
+        while (name := get_voice_alias(card)) is not None:
+            if name in seen:
+                return None
+            seen.add(name)
+            card = cfg.get(name)
+            if gone.get(name) == root:
+                found = card
+        return found if isinstance(found, dict) and found else None
+
+    def speaks_through(card, root):
+        """Whether the voice of `card` leads back to the characters that are joined into `root`."""
+        names, seen, cards = set(), set(), [card]
+        while cards:
+            card = cards.pop()
+            alias = get_voice_alias(card)
+            names.update([alias] if alias else get_ensemble_member_names(card) if voice_category(card) == "ensemble" else [])
+            cards.extend(cfg.get(name) for name in names - seen)
+            seen |= names
+        return any(joined.get(name, name) == root for name in names)
+
+    def can_speak(name):
+        """Whether generation can use the voice of `name` on every line. One that it refuses must not replace a voice that works.
+
+        The renderer itself says which cards it reads, so links, groups and voice changes count at every depth."""
+        if get_refused_fields(cfg[name]) or not isinstance(cfg[name].get("character_style") or "", str):
+            return False
+        voices = {}
+        try:
+            for line in get_voice_change_lines(cfg):
+                speaker, cards, _ = get_chunk_render_voice_selection(cfg, name, {}, line)
+                members = resolve_flat_ensemble_members(cards, cards[speaker]) if voice_category(cards.get(speaker)) == "ensemble" else []
+                for voice in (cards.get(speaker) or {}, *(cards[member] for member in members)):
+                    voices[repr([voice.get(field) for field in ("type", "ref_audio", "ref_text", "adapter_path", "description")])] = voice
+                    if not voice:
+                        return False
+        except (AttributeError, TypeError, ValueError):  # a damaged card, links that form a loop, or a member without a voice
+            return False
+        return all(_is_voice_finished(voice) and (is_usable is None or is_usable(voice)) for voice in voices.values())
+
+    def get_joined_card(root):
+        own, names = cfg.get(root), [name for name in joined if joined[name] == root]
+        cards = [cfg[name] for name in names if isinstance(cfg[name], dict)]
+        if not isinstance(own, dict) or not own:
+            own = None
+        voice = linked = get_linked_card(own, root)
+        chosen = linked is not None or _has_own_voice(root, own)
+        if not chosen or linked is None and _is_voice_missing(own, is_usable):
+            # A name that stays in the script is still a character of its own. It only fills an empty place.
+            voice = next((cfg[name] for name in names if (name in gone or own is None) and _has_own_voice(name, cfg[name])
+                          and can_speak(name) and not speaks_through(cfg[name], root)), None)
+        if voice is None and own is None:
+            if not cards:
+                return cfg[root] if root in cfg else cfg[names[0]]
+            own = cards[0]
+        if voice is None:
+            result = dict(own)
         else:
-            existing = result[root]
-            if isinstance(existing, dict) and isinstance(variant_cfg, dict):
-                for key, value in variant_cfg.items():
-                    if key not in existing:
-                        existing[key] = value
-                        changed = True
-            elif isinstance(variant_cfg, dict):
-                result[root] = variant_cfg
-                changed = True
-        if variant not in preserved:
-            result.pop(variant, None)
-            changed = True
-        if changed:
-            moved += 1
-    return result, moved
+            result = {key: value for key, value in (own or {}).items() if key not in _CARD_VOICE_FIELDS}
+            result.update((key, value) for key, value in voice.items() if key in _CARD_VOICE_FIELDS)
+            if own is not None and linked is None:  # states that were set before a voice was
+                result.update((key, own[key]) for key in _CARD_STATES if own.get(key) and not result.get(key))
+        for name, card in ((name, cfg[name]) for name in names if isinstance(cfg[name], dict)):
+            only_notes = chosen or voice is not None or _has_own_voice(name, card)
+            for key, value in card.items():
+                if not (only_notes and key in _CARD_VOICE_FIELDS):
+                    result.setdefault(key, value)
+        if voice_category(result) != "design" and not result.get("description"):  # then nothing speaks from it: a note
+            result.update([("description", card["description"]) for card in (own, *cards)
+                           if card is not None and card.get("description")][:1])
+        # The speaking card comes last, so its recording, its choice for a line and its saved voice win.
+        sources = [*{id(card): card for card in (voice, own, *cards) if card is not None}.values()][::-1]
+        clips, lines, saved = ([card[key] for card in sources if key in card] for key in ("delivery_clips", "delivery_lines", "candidates"))
+        if len(clips) > 1 and all(isinstance(part, dict) for part in clips):
+            result["delivery_clips"] = {name: clip for part in clips for name, clip in part.items()}
+        if len(lines) > 1 and all(isinstance(part, list) for part in lines):
+            result["delivery_lines"] = [line for part in lines for line in part]
+        if len(saved) > 1 and all(isinstance(part, list) for part in saved):
+            result["candidates"] = list({repr(item.get("candidate_id") if isinstance(item, dict) else item): item
+                                         for part in saved for item in part}.values())
+        return result
+
+    def get_renamed_card(card, owner):
+        """The card with the new names in its link and its group. Alice speaks once in a group that had her and Al."""
+        renamed, new_names = dict(card), {name: root for name, root in gone.items() if root != owner}
+        alias, members = get_voice_alias(card), get_ensemble_member_names(card)
+        if alias in new_names:
+            renamed.pop("alias", None)
+            renamed["alias_of"] = new_names[alias]
+        if not new_names.keys().isdisjoint(members):
+            renamed["members"] = []
+            for name in members:
+                if name not in new_names:
+                    renamed["members"].append(name)
+                elif new_names[name] not in [*members, *renamed["members"]]:
+                    renamed["members"].append(new_names[name])
+        return renamed
+
+    def get_renamed_state(state, owner):
+        linked = get_linked_card(state, owner)
+        if linked is not None:  # the state spoke as a joined name, and that voice has no card of its own now
+            state = {**{key: value for key, value in state.items() if key not in _CARD_VOICE_FIELDS},
+                     "type": "custom", "voice": "Ryan", "seed": -1, "character_style": "", "default_style": "",
+                     "adapter_generation_sha256": None,  # nothing of the voice under the state may stay
+                     **{key: value for key, value in linked.items()
+                        if key in _CARD_VOICE_FIELDS and key not in VERSION_OVERLAY_EXCLUDED}}
+        return get_renamed_card(state, owner)
+
+    result = {name: card for name, card in cfg.items() if name not in gone}
+    for root in dict.fromkeys(joined.values()):
+        result[root] = get_joined_card(root)
+    for name, card in result.items() if gone else ():
+        if isinstance(card, dict):
+            result[name] = card = get_renamed_card(card, name)
+            if isinstance(card.get("versions"), dict):
+                card["versions"] = {version: get_renamed_state(state, name) if isinstance(state, dict) else state
+                                    for version, state in card["versions"].items()}
+    moved = len(gone) + sum(root not in cfg or result[root] != cfg[root]
+                            for name, root in joined.items() if name not in gone)
+    try:
+        return copy.deepcopy(result), moved
+    except RecursionError as error:
+        raise ValueError("Voice configuration nesting exceeds maximum supported depth") from error
 
 
 def _remap_voice_config(voice_config_path, mapping, *, return_identity=False, strict=False,
-                        expected_sha256=None, stage_only=False, keep_sources=()):
+                        expected_sha256=None, stage_only=False, keep_sources=(), is_usable=None):
     """Rename voice keys; optionally stage bytes for a shared commit."""
     import hashlib
     def result(moved, identity=None, staged=None):
@@ -1936,14 +2203,26 @@ def _remap_voice_config(voice_config_path, mapping, *, return_identity=False, st
                         f"Review stopped: the required voice config {get_safe_file_name(voice_config_path)} "
                         "disappeared before remapping. The old script was kept; retry.")
                 with open(voice_config_path, 'rb') as stream:
-                    cfg = json.loads(stream.read())
+                    raw = stream.read()
+                try:
+                    cfg = _loads_bounded_json(raw, limit=_MAX_VOICE_CONFIG_DEPTH)
+                except (ValueError, UnicodeError) as error:
+                    raise ValueError(
+                        f"Invalid voice configuration at {get_safe_file_name(voice_config_path)}: "
+                        f"{get_safe_error(error)}"
+                    ) from error
                 if not isinstance(cfg, dict):
                     raise ValueError(f"Invalid voice configuration at {get_safe_file_name(voice_config_path)}")
             else:
-                cfg = safe_load_json(voice_config_path)
+                try:
+                    cfg = safe_load_json(voice_config_path)
+                except RecursionError:
+                    cfg = None
+                if cfg is not None and (not isinstance(cfg, dict) or is_voice_config_depth_exceeded(cfg)):
+                    cfg = None
             if cfg is None:
                 return result(0, get_review_sidecar_identity(voice_config_path))
-            cfg, moved = _remapped_voice_config(cfg, mapping, keep_sources=keep_sources)
+            cfg, moved = _remapped_voice_config(cfg, mapping, keep_sources=keep_sources, is_usable=is_usable)
             staged = cfg if moved else None
             staged_payload = (json.dumps(cfg, ensure_ascii=False, indent=2,
                                  allow_nan=False).encode('utf-8') if moved else None)
@@ -2663,7 +2942,7 @@ def get_review_source_order_templates(rows, source_rows, source_limit=None):
 def get_review_rows_in_templates_order(rows, templates):
     """Apply ordered source templates to rows without changing their values."""
     return [get_review_row_in_source_key_order(template, row)
-            for template, row in zip(templates, rows)]
+            for template, row in zip(templates, rows, strict=True)]
 
 
 def get_review_rows_bound_to_source_order(rows, source_rows, source_limit=None):
@@ -2714,7 +2993,7 @@ def ensure_reused_review_output_key_order(input_path, output_path, source_entrie
             raise ValueError('The completed review receipt changed during reuse.')
         if os.path.exists(checkpoint_path):
             try:
-                checkpoint = load_generation_checkpoint_document(checkpoint_path)
+                checkpoint = _load_bounded_checkpoint_document(checkpoint_path)
             except (OSError, ValueError, TypeError) as error:
                 raise ValueError(
                     'A review checkpoint changed during completion reuse.') from error
@@ -2729,7 +3008,7 @@ def ensure_reused_review_output_key_order(input_path, output_path, source_entrie
         if output_bytes != observed_output_bytes:
             raise ValueError('The reviewed output changed after it was observed for reuse.')
         try:
-            published = json.loads(output_bytes.decode('utf-8'))
+            published = _loads_bounded_json(output_bytes.decode('utf-8'))
         except (ValueError, UnicodeError) as error:
             raise ValueError('The reviewed output is unreadable during reuse.') from error
         if not isinstance(published, list) or not published:
@@ -2997,7 +3276,7 @@ def get_review_bracket_role_bound_entry(entry, original_entries, explicit_annota
 def get_review_labelled_entries(batch_entries, ordered):
     """Apply index labels and the same speaker-annotation policy as full review."""
     bound, warnings = [], []
-    for number, (original, labels) in enumerate(zip(batch_entries, ordered), 1):
+    for number, (original, labels) in enumerate(zip(batch_entries, ordered, strict=True), 1):
         entry = {**copy.deepcopy(original), 'speaker': labels['speaker'],
                  'instruct': labels['instruct']}
         raw_annotations = get_review_annotations(labels)
@@ -4208,7 +4487,12 @@ def main():
         sys.exit(1)
 
     original_script_bytes = _read_review_script_bytes(script_path)
-    entries = json.loads(original_script_bytes.decode('utf-8'))
+    try:
+        entries = _loads_bounded_json(original_script_bytes.decode('utf-8'))
+    except ValueError as error:
+        # A ValueError, not sys.exit: the UI shows the first line of an
+        # exception, but only an exit code for SystemExit.
+        raise ValueError(f"Invalid script JSON: {get_safe_error(error)}") from error
     if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
         print("Error: script JSON must contain a list of entry objects.")
         sys.exit(1)
@@ -4233,6 +4517,7 @@ def main():
     config = load_app_config(config_path)
     startup_event('config_loaded', entries=len(entries))
 
+    is_voice_usable = partial(_is_voice_usable, config=config, busy_folders=set())
     llm_config = get_active_llm_config(config)
     bind_run_context(config=config, llm=llm_config)
     base_url = llm_config.get("base_url", "http://localhost:11434/v1")
@@ -4975,7 +5260,7 @@ def main():
                     args.remap_voice_config, dedupe_map, return_identity=True, strict=True,
                     expected_sha256=(companions.get('voice') or {}).get('sha256')
                     if isinstance(companions, dict) else None, stage_only=True,
-                    keep_sources=preserved_voice_sources)
+                    keep_sources=preserved_voice_sources, is_usable=is_voice_usable)
                 if voice_identity is not None:
                     companions['voice'] = voice_identity
                 if moved:
@@ -5040,10 +5325,7 @@ def main():
         if any(is_bracket_system_row(entry) for entry in all_corrected)
         else ()
     )
-    voice_remapper = (
-        (lambda cfg, mapping: _remapped_voice_config(cfg, mapping, keep_sources=preserved_voice_sources))
-        if preserved_voice_sources else _remapped_voice_config
-    )
+    voice_remapper = partial(_remapped_voice_config, keep_sources=preserved_voice_sources, is_usable=is_voice_usable)
     if publication_withheld:
         pass
     elif active_review:

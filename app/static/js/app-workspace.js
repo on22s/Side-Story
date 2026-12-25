@@ -271,7 +271,8 @@ async function showCollectionOverview() {
         return rows;
     } catch (error) {
         if (request !== collectionOverviewRequest) { return null; }
-        feedback.textContent = t('safety.home.collection.unreadable', 'Collection overview could not be read: {detail}. No book was switched.', {detail: error.message || t('home.workspace.collection.request-failed', 'request failed')});
+        const detail = error && (error.messageKey || error.message) ? describeApiError(error) : '';
+        feedback.textContent = t('safety.home.collection.unreadable', 'Collection overview could not be read: {detail}. No book was switched.', {detail: detail || t('home.workspace.collection.request-failed', 'request failed')});
         return null;
     } finally {
         if (collectionOverviewPending === pending) {
@@ -378,6 +379,7 @@ async function refreshBookWorkspace() {
     const data = book.value;
     if (!isWorkspaceSnapshotValid(data)) {
         document.getElementById('workspace-feedback').textContent = t('safety.home.status.incomplete', 'Book status was incomplete. Continue is unavailable; refresh before proceeding.');
+        await showBookRecoveryHint(request);
         return null;
     }
     workspaceBookSnapshot = data;
@@ -385,8 +387,34 @@ async function refreshBookWorkspace() {
         collectionOverviewLimit = data.collection_overview_limit;
     }
     renderBookWorkspace(data);
-    document.getElementById('workspace-feedback').textContent = t('home.workspace.status.updated', 'Book status updated at {time}.', {time: new Date().toLocaleTimeString(getIntlUiLocale())});
+    const feedback = document.getElementById('workspace-feedback');
+    if (!renderExportRecordHint(feedback, data.export_record)) {
+        feedback.textContent = t('home.workspace.status.updated', 'Book status updated at {time}.', {time: new Date().toLocaleTimeString(getIntlUiLocale())});
+    }
     return data;
+}
+
+function getExportRecordFiles(record) {
+    return record && Array.isArray(record.files) && record.files.length
+        && record.files.every(name => typeof name === 'string') ? record.files.join(', ') : null;
+}
+
+// The book opens, but its last export was stopped and the app can't settle the
+// record of it (#3958). Say which file it is and what to do. -> whether it was shown.
+function renderExportRecordHint(target, record) {
+    const files = getExportRecordFiles(record);
+    if (!files) { return false; }
+    const values = {files};
+    if (record.reason === 'newer') {
+        renderUiSafety(target, 'safety.home.export_record.newer', 'You can read and listen, but the book and its exports can\'t be changed yet. A newer version of Alexandria was stopped while it made an export, and this version can\'t read its record of that export ({files}). Nothing was deleted. Click Update in Pinokio (or run git pull in the Alexandria folder), then start Alexandria again. If that doesn\'t help, docs/guides/BOOK_SWITCH_RECOVERY.md in the Alexandria folder says what to do.', values);
+    } else if (record.reason === 'folder') {
+        renderUiSafety(target, 'safety.home.export_record.folder', 'You can read and listen, but the book and its exports can\'t be changed yet. Alexandria can\'t read its record of a stopped export ({files}). Nothing was changed. Close other programs that use the Alexandria folder, such as a backup, sync or antivirus program, then start Alexandria again. If that doesn\'t help, docs/guides/BOOK_SWITCH_RECOVERY.md in the Alexandria folder says what to do.', values);
+    } else if (record.reason === 'waiting') {
+        renderUiSafety(target, 'safety.home.export_record.waiting', 'You can read, listen and edit lines, but Alexandria was stopped while it made an export, and it can\'t finish or undo that export yet ({files}). Until then, you can\'t make a new export, and Alexandria may refuse to open another book. Nothing was deleted. Close other programs that use the Alexandria folder, such as a backup, sync or antivirus program, then start Alexandria again. If this message is still here then, follow the steps in docs/guides/BOOK_SWITCH_RECOVERY.md in the Alexandria folder.', values);
+    } else {
+        renderUiSafety(target, 'safety.home.export_record.damaged', 'You can read and listen, but the book and its exports can\'t be changed yet. Alexandria was stopped while it made an export, and it can\'t finish or undo that export from its own record ({files}). Nothing was deleted. Close Alexandria and copy the whole Alexandria folder to a safe place (in Pinokio: Files, then Open in File Explorer). Then move {files} out of the Alexandria folder, start Alexandria again and make the export again. Every step is in docs/guides/BOOK_SWITCH_RECOVERY.md in the Alexandria folder.', values);
+    }
+    return true;
 }
 
 function getBookRecoveryText(summary) {
@@ -394,7 +422,7 @@ function getBookRecoveryText(summary) {
     const commands = Array.isArray(summary.commands) ? summary.commands.filter(item => item
         && typeof item.purpose === 'string' && typeof item.command === 'string') : [];
     const steps = commands.map(item => `${item.purpose}: ${item.command}`).join(' — ');
-    return {status: summary.status, steps};
+    return {status: summary.status, reason: summary.reason, steps};
 }
 
 // When the book cannot be read, ask why: an interrupted save names the
@@ -406,8 +434,14 @@ async function showBookRecoveryHint(request) {
     try { summary = await API.get('/api/book/recovery'); } catch (error) { return; }
     if (request !== workspaceBookRequest) { return; }
     const recovery = getBookRecoveryText(summary);
-    if (!recovery) { return; }
     const target = document.getElementById('workspace-feedback');
+    if (!recovery) {
+        const files = getExportRecordFiles(summary && summary.export_record);
+        if (files) {
+            renderUiSafety(target, 'safety.home.export_record.book_unreadable', 'Alexandria can\'t read the open book. It was also stopped while it made an export, and it can\'t finish or undo that export yet ({files}). Until then, it may refuse to open another book. Nothing was deleted. Close other programs that use the Alexandria folder, such as a backup, sync or antivirus program, then start Alexandria again. If this message is still here then, follow the steps in docs/guides/BOOK_SWITCH_RECOVERY.md in the Alexandria folder. Then try to open another book.', {files});
+        }
+        return;
+    }
     if (recovery.status === 'manual_resolution' && recovery.steps) {
         renderUiSafety(target, 'safety.home.recovery.manual.steps', 'The Start Over journal could not be verified. Keep the journal and backups for manual recovery. In a terminal in the Alexandria folder — {steps}', {steps: recovery.steps});
     } else if (recovery.status === 'manual_resolution') {
@@ -420,10 +454,12 @@ async function showBookRecoveryHint(request) {
         renderUiSafety(target, 'safety.home.recovery.migration.steps', 'An interrupted save from an older version of the app needs a one-time check before the book can open. Nothing was deleted. In a terminal in the Alexandria folder — {steps}', {steps: recovery.steps});
     } else if (recovery.status === 'migration_required') {
         renderUiSafety(target, 'safety.home.recovery.migration', 'An interrupted save from an older version of the app needs a one-time check before the book can open. Nothing was deleted.');
-    } else if (recovery.steps) {
-        renderUiSafety(target, 'safety.home.recovery.unreadable.steps', "The book's recovery state could not be read, so the book cannot open yet. Nothing was changed. In a terminal in the Alexandria folder — {steps}", {steps: recovery.steps});
+    } else if (recovery.reason === 'newer') {
+        renderUiSafety(target, 'safety.home.recovery.unreadable.newer', 'The book can\'t open yet. A newer version of Alexandria was stopped while it changed the book, and this version can\'t finish that change. Nothing was deleted. Click Update in Pinokio (or run git pull in the Alexandria folder), then start Alexandria again. If that doesn\'t help, docs/guides/BOOK_SWITCH_RECOVERY.md in the Alexandria folder says what to do.');
+    } else if (recovery.reason === 'folder') {
+        renderUiSafety(target, 'safety.home.recovery.unreadable.folder', 'The book can\'t open yet. Alexandria can\'t read its data folder, or the file .active_book_transaction.json in it. Nothing was changed. Close other programs that use the folder, such as a backup, sync or antivirus program, then start Alexandria again. If that doesn\'t help, docs/guides/BOOK_SWITCH_RECOVERY.md in the Alexandria folder says what to do.');
     } else {
-        renderUiSafety(target, 'safety.home.recovery.unreadable', "The book's recovery state could not be read, so the book cannot open yet. Nothing was changed.");
+        renderUiSafety(target, 'safety.home.recovery.unreadable', 'The book can\'t open yet. Alexandria was stopped while it changed the book, and its own record of that change (.active_book_transaction.json) is damaged. Nothing was deleted. Alexandria can\'t repair this by itself, and no book opens or changes until it is solved. Close Alexandria, copy the whole Alexandria folder to a safe place and delete nothing (in Pinokio: Files, then Open in File Explorer). Then ask for help at https://github.com/on22s/Side-Story/issues/new/choose . Every step is in docs/guides/BOOK_SWITCH_RECOVERY.md in the Alexandria folder.');
     }
 }
 
@@ -521,11 +557,11 @@ async function refreshWorkspaceMonitor() {
     workspaceMonitorPending = true;
     const epoch = workspaceMonitorEpoch;
     try {
-        const registry = await API.get('/api/status');
+        const registry = await API.get('/api/status', {timeoutMs: 10000});
         if (!registry || typeof registry !== 'object' || Array.isArray(registry)
                 || !Object.values(registry).every(state => state && typeof state.running === 'boolean')) { throw new Error('Invalid task registry'); }
         const names = Object.entries(registry).filter(([, state]) => state?.running || state?.ownership_unconfirmed).map(([name]) => name);
-        const results = await Promise.allSettled(names.map(name => API.get(`/api/status/${encodeURIComponent(name)}`)));
+        const results = await Promise.allSettled(names.map(name => API.get(`/api/status/${encodeURIComponent(name)}`, {timeoutMs: 10000})));
         if (!isWorkspaceVisible() || epoch !== workspaceMonitorEpoch) { return; }
         for (const [name, view] of workspaceTaskViews) {
             if (!names.includes(name)) { view.card.remove(); workspaceTaskViews.delete(name); }

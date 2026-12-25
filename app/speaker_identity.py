@@ -89,6 +89,7 @@ import functools
 import re
 import unicodedata
 from difflib import SequenceMatcher
+from itertools import groupby
 
 from english_noun_heads import HUMAN_ROLE_NOUNS
 from silent_word_characters import remove_silent_word_characters
@@ -309,7 +310,7 @@ def stabilize_speaker_identities(entries, established_speakers=None):
     # Every spelling AS WRITTEN, before canonicalization rewrites it. The
     # first loop collapses variants onto whichever arrived first, so by the
     # time it finishes the better-formed spelling may have vanished - which is
-    # exactly how `RUDEUS` disappeared behind `R UDEUS`.
+    # exactly how `ROWAN` disappeared behind `R OWAN`.
     seen = []
     reported_fold_keys = set()
     for index, entry in enumerate(repaired, 1):
@@ -371,11 +372,11 @@ def stabilize_speaker_identities(entries, established_speakers=None):
                             "before": original, "after": canonical})
 
     # FIRST SEEN IS NOT BEST FORMED. Two spellings of one name collapse to
-    # whichever arrived first, and on seriesa18 that was `R UDEUS` - the model
-    # emitted the split form 86 times and `RUDEUS` 16, the split one came
+    # whichever arrived first, and on seriesa18 that was `R OWAN` - the model
+    # emitted the split form 86 times and `ROWAN` 16, the split one came
     # first, and all 102 lines took its spelling. 137 more in seriesa23. Those
     # lines match no voice assignment, because nothing in the cast is called
-    # "R UDEUS".
+    # "R OWAN".
     #
     # Among spellings that are already the SAME identity (_identity_key ignores
     # spacing and punctuation), prefer the one with the fewest gaps: a name
@@ -407,13 +408,13 @@ def stabilize_speaker_identities(entries, established_speakers=None):
                             "before": current, "after": chosen})
     # A SPLIT NAME WITH NO SURVIVING ALTERNATIVE. Preferring the better
     # spelling only helps while both are present. In a finished script they are
-    # not: generation collapsed `RUDEUS` onto `R UDEUS` line by line, so the
+    # not: generation collapsed `ROWAN` onto `R OWAN` line by line, so the
     # saved artifact holds 67 of the broken form and none of the good one.
     #
     # For that case the book itself is the evidence. If a speaker looks like a
     # name broken after its first letter, and the joined form actually occurs
     # in the prose of these entries, the joined form is the name - seriesa18's
-    # text says "Rudeus" 123 times and "R udeus" never. Without that corroboration
+    # text says "Rowan" 123 times and "R owan" never. Without that corroboration
     # nothing is joined: "J SMITH" is a person, not a typo, and guessing would
     # invent a character.
     prose = get_case_folded(remove_silent_word_characters(" ".join(
@@ -771,6 +772,19 @@ def get_main_speaker_identity_key(value):
     return _main_identity_key(value)
 
 
+@functools.lru_cache(maxsize=4096)
+def get_person_key(name):
+    """The words of a name without case and accents, and the text between them unchanged.
+
+    `get_speaker_identity_key` alone also drops spaces and punctuation, so it reads
+    ANNA BELL and ANN ABELL as one name. An empty key names nobody.
+    """
+    runs = groupby(get_normalized_speaker_label(name),
+                   lambda char: char.isalnum() or unicodedata.category(char)[0] in "MC")
+    return tuple(get_speaker_identity_key("".join(run)) if is_word else "".join(run)
+                 for is_word, run in runs)
+
+
 def _get_speaker_resolution_indexes(labels):
     """Build the two ordered indexes behind the one resolution order.
 
@@ -1061,7 +1075,7 @@ def is_group_mention(name):
 
 def is_group_speaker_label(name):
     """True if a speaker label denotes multiple characters speaking together
-    (e.g. 'RAM AND REM', 'EMILIA/PUCK (DUAL)', 'TWINS', 'CROWD'). Such labels must
+    (e.g. 'ALICE AND BOB', 'MARA/COLE (DUAL)', 'TWINS', 'CROWD'). Such labels must
     never be merged into a single character — that would collapse two voices into one.
     A label that mentions a group but clearly names one person is not a group (#3576)."""
     n = (name or "").upper()
@@ -1155,6 +1169,23 @@ def get_saveable_alias_graph(value):
         if not is_speaker_merge_allowed(variant, canonical):
             raise ValueError(f"protected speaker mapping '{variant}' -> '{canonical}' cannot be saved")
     return mapping
+
+
+def get_joined_names(mapping):
+    """-> {joined name: the name it ends up with}. A chain A -> B -> C gives A and B the name C.
+
+    For names that are spelled exactly as in the script and on the voice cards. A cycle is refused,
+    so the answer never depends on the order of `mapping`."""
+    joined = {}
+    for name in mapping:
+        path = [name]
+        while mapping.get(path[-1]) not in (None, path[-1]):
+            path.append(mapping[path[-1]])
+            if path[-1] in path[:-1]:
+                raise ValueError("Voice-config alias cycle: " + " -> ".join(path[path.index(path[-1]):]))
+        if len(path) > 1:
+            joined[name] = path[-1]
+    return joined
 
 
 def get_resolved_speaker_merge_map(mapping):
