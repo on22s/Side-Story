@@ -1,86 +1,70 @@
-// Lean runtime install. Native Voice Lab / Preparer builds are opt-in.
+// Lean runtime install. Native Voice Lab / Preparer builds are opt-in via
+// install-voice-tools.js; if preparer_env already exists (or a previous move
+// was interrupted), Update migrates it alongside app/env so both share one
+// PyTorch download and stay on the same Python version.
+const path = require("path")
+const { get_environment_steps } = require("./python_environment.js")
+
+const childInstallers = ["torch.js", "llama_cpp.js"].map(name => path.join(__dirname, name))
+const encodedChildren = JSON.stringify(childInstallers).replace(/\{/g, "\\u007b").replace(/\}/g, "\\u007d")
+
 module.exports = {
-  "requires": {
-    "bundle": "ai"
+  requires: {
+    bundle: "ai"
   },
-  "run": [
+  // Stop ends the shells of this script only. Without this, a download in a child
+  // script goes on, and it writes to the folder of the next installation. Filter
+  // to running children because Pinokio 8.4.1 also runs on.stop on normal completion.
+  on: {
+    stop: {
+      method: "script.stop",
+      params: { uri: `{{${encodedChildren}.filter(uri => kernel.running(uri))}}` }
+    }
+  },
+  run: [
     {
-      "when": "{{!exists('app/env')}}",
-      "method": "shell.run",
-      "params": {
-        "path": "app",
-        "message": "uv venv --python 3.10 env"
+      method: "shell.run",
+      params: {
+        message: "uv cache clean"
+      }
+    },
+    ...get_environment_steps("app", { alwaysBuildLlama: false }),
+    {
+      // An mlx_env built from Pinokio's default Python 3.10 can never install
+      // transformers 5.x; rebuild it rather than retrying inside it.
+      when: "{{platform === 'darwin' && arch === 'arm64' && exists('mlx_env') && !exists('mlx_env/bin/python3.11')}}",
+      method: "fs.rm",
+      params: {
+        path: "mlx_env"
       }
     },
     {
-      "method": "script.start",
-      "params": {
-        "uri": "torch.js",
-        "params": {
-          "path": "app",
-          "venv": "env",
-          "flashattention": true
-        }
-      }
-    },
-    {
-      "method": "shell.run",
-      "params": {
-        "venv": "env",
-        "path": "app",
-        "message": "python -c \"import importlib.metadata as m, pathlib; wanted={'torch','torchvision','torchaudio','pytorch-triton','pytorch-triton-rocm','triton-rocm'}; rows=[f'{d.metadata[\\\"Name\\\"]}=={d.version}' for d in m.distributions() if d.metadata[\\\"Name\\\"].lower() in wanted]; pathlib.Path('torch-constraints.txt').write_text('\\n'.join(rows)+'\\n')\""
-      }
-    },
-    {
-      "method": "shell.run",
-      "params": {
-        "venv": "env",
-        "path": "app",
-        "env": {
-          "UV_CONSTRAINT": "torch-constraints.txt",
-          "PIP_CONSTRAINT": "torch-constraints.txt"
-        },
-        "message": [
-          "uv pip uninstall google-genai",
-          "uv pip install -r requirements.txt",
-          "uv pip install qwen-tts==0.1.1"
-        ]
-      }
-    },
-    {
-      // librosa saves its compiled functions at their first use, and two processes
-      // that do this together can leave files that crash every later voice
-      // analysis. So one process does it here, before anything else uses the
-      // environment. A rerun checks the files and makes broken ones again.
-      "method": "shell.run",
-      "params": {
-        "venv": "app/env",
-        "message": "python tools/prepare_librosa_cache.py"
-      }
-    },
-    {
-      "when": "{{platform === 'darwin' && arch === 'arm64' && exists('mlx_env') && !exists('mlx_env/bin/python3.11')}}",
-      "method": "fs.rm",
-      "params": {
-        "path": "mlx_env"
-      }
-    },
-    {
-      "when": "{{platform === 'darwin' && arch === 'arm64'}}",
-      "method": "shell.run",
-      "params": {
-        "venv": "mlx_env",
-        "venv_python": "3.11",
-        "message": [
+      // Optional Apple MLX TTS: its own env, because mlx-audio needs its own
+      // transformers version (5.21, Python >= 3.11). The models are fetched at
+      // their pinned revisions so the first render does not stall on a large download.
+      when: "{{platform === 'darwin' && arch === 'arm64'}}",
+      method: "shell.run",
+      params: {
+        venv: "mlx_env",
+        venv_python: "3.11",
+        // One command: Pinokio runs each entry of a list, even after a failure.
+        message: [
           "uv pip install -r requirements-mlx.txt",
-          "python -c \"from huggingface_hub import snapshot_download as s; [s('Qwen/Qwen3-TTS-12Hz-1.7B-' + f) for f in ('CustomVoice', 'Base', 'VoiceDesign')]\""
-        ]
+          "python -c \"import sys; sys.path.insert(0, 'app'); from model_revisions import download_model_snapshot as s; [s('Qwen/Qwen3-TTS-12Hz-1.7B-' + f) for f in ('CustomVoice', 'Base', 'VoiceDesign')]\""
+        ].join(" && ")
       }
     },
+    // Migrate an existing preparer_env after app/env and mlx_env are complete.
+    // Fresh installs without Voice Tools skip these steps completely.
+    ...get_environment_steps("preparer", {
+      when: "exists('preparer_env') || exists('.preparer_env-previous')",
+      python: "{{local.python}}",
+      alwaysBuildLlama: false
+    }),
     {
-      "method": "notify",
-      "params": {
-        "html": "Installation Complete! Click 'Start' to launch. Optional Voice Lab / Preparer dependencies are available separately under 'Install Voice Tools'."
+      method: "notify",
+      params: {
+        html: "Installation Complete! Click 'Start' to launch. Optional Voice Lab / Preparer dependencies are available separately under 'Install Voice Tools (Optional)'."
       }
     }
   ]

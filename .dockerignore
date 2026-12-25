@@ -1,11 +1,31 @@
 app/env/
+app/.env
+app/.env.*
+app/.env-next/
+app/.env-previous/
+.env
+.env.*
+app/tests/
+app/scripts/
+.python/
+preparer_env/
+.preparer_env-next/
+.preparer_env-previous/
 app/uploads/
 app/config.json
 app/flash-attention/
 app/output_audio*/
 __pycache__/
+**/__pycache__/
 *.pyc
+**/*.pyc
+**/*.pyo
+**/.pytest_cache/
 logs/
+dataset_temp/
+dataset_temp_kept_*/
+app/dataset_temp/
+app/dataset_temp_kept_*/
 node_modules/
 *.m4b
 *.mp3
@@ -32,7 +52,11 @@ ENVIRONMENT
 !review_prompts.txt
 alexandria_colab.ipynb
 install.js
+install-voice-tools.js
+llama_cpp.js
+python_environment.js
 start.js
+start_llm.js
 reset.js
 update.js
 pinokio.js
@@ -42,7 +66,6 @@ icon.png
 lora.md
 
 # Keep cloud images lean and free of local environments/data
-preparer_env/
 models/
 whisper.cpp/
 data/

@@ -1,6 +1,12 @@
 services:
   alexandria:
-    build: .
+    build:
+      context: .
+      args:
+        # A GTX 900 or GTX 10 needs 2.14.1-cuda12.6 (see README.md).
+        ALEXANDRIA_PYTORCH: ${ALEXANDRIA_PYTORCH:-2.10.0-cuda12.8}
+    init: true
+    restart: unless-stopped
     ports:
       # Keep the unauthenticated default local to this host.
       - "127.0.0.1:4200:4200"
@@ -9,7 +15,7 @@ services:
       - ALEXANDRIA_CONFIG_PATH=/alexandria/config/config.json
     volumes:
       # Model weights download on first use.
-      - hf_cache:/root/.cache/huggingface
+      - hf_cache:/alexandria/cache/huggingface
       # Persist every mutable artifact, including state and voice libraries.
       - ./data/runtime:/alexandria/runtime
       # Preserve existing host data paths; no copying/moving is required.

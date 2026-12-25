@@ -14,6 +14,7 @@ mlx_env/
 /cache/
 state.json
 voice_config.json
+voice_config.json.bak-*
 character_aliases.reasons.json
 voices.json
 annotated_script.json
@@ -74,6 +75,10 @@ builtin_lora/builtin_*/
 
 # Dataset builder working directory
 dataset_builder/
+
+# Preparer scratch directory
+dataset_temp/
+dataset_temp_kept_*/
 
 # Preparer output (generated dataset ZIPs)
 preparer_output/

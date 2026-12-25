@@ -1,3 +1,20 @@
+const fs = require('fs')
+const path = require('path')
+const { execFile } = require('child_process')
+const { promisify } = require('util')
+
+const runFile = promisify(execFile)
+const APP_ENV_READY_TOKEN = "ALEXANDRIA_APP_ENV_OK"
+const APP_ENV_PROBE = [
+  "import fastapi, importlib.util, sys, uvicorn",
+  "required = ('fastapi', 'uvicorn', 'starlette', 'pydantic', 'aiofiles', 'requests', 'openai', 'numpy', 'soundfile', 'pydub', 'rapidfuzz', 'h11', 'httpcore2', 'httpx2')",
+  "specs = [importlib.util.find_spec(name) for name in required]",
+  "if all(spec is not None and spec.loader is not None and spec.origin not in (None, 'namespace') for spec in specs):",
+  `    print(${JSON.stringify(APP_ENV_READY_TOKEN)})`,
+  "else:",
+  "    sys.exit(1)"
+].join("\n")
+
 module.exports = {
   version: "5.0",
   title: "Alexandria",
@@ -16,6 +33,16 @@ module.exports = {
 
     // Check file existence states
     let installed = info.exists("app/env")
+    const usableFile = (candidate, executable = false) => {
+      if (!info.exists(candidate)) return false
+      try {
+        const file = path.resolve(__dirname, candidate)
+        const stat = fs.statSync(file)
+        if (!stat.isFile() || stat.size === 0) return false
+        if (executable) fs.accessSync(file, fs.constants.X_OK)
+        return true
+      } catch (_) { return false }
+    }
 
     // Handle running states first
     if (running.install) {
@@ -111,12 +138,61 @@ module.exports = {
     }
 
     // STATE: INSTALLED
-    return [{
-      default: true,
+    // An update that stops while it builds a new environment leaves app/env as it was.
+    // After any interrupted install, keep Start default only when app/env can still start the app.
+    const canStartApp = async () => {
+      if (!usableFile("app/app.py")) {
+        return false
+      }
+      const envPython = process.platform === "win32" ? "app/env/Scripts/python.exe" : "app/env/bin/python"
+      if (!usableFile(envPython, true)) {
+        return false
+      }
+      try {
+        const { stdout } = await runFile(
+          path.resolve(__dirname, envPython),
+          ["-I", "-B", "-c", APP_ENV_PROBE],
+          { cwd: path.resolve(__dirname, "app"), timeout: 10000, killSignal: "SIGKILL", maxBuffer: 1024 * 1024, windowsHide: true }
+        )
+        return (stdout || "").split(/\r?\n/).some(line => line.trim() === APP_ENV_READY_TOKEN)
+      } catch (_) {
+        return false
+      }
+    }
+    const moving = info.exists("app/.env-next")
+    const preparing = info.exists(".preparer_env-next")
+    const ready = moving || await canStartApp()
+    const start = {
+      default: ready,
       icon: "fa-solid fa-power-off",
       text: "Start",
       href: "start.js"
-    }, {
+    }
+    const items = []
+    if (ready) {
+      items.push(start)
+      if (moving) {
+        items.push({
+          icon: "fa-solid fa-triangle-exclamation",
+          text: "Finish the Python update",
+          href: "install.js"
+        })
+      } else if (preparing) {
+        items.push({
+          icon: "fa-solid fa-triangle-exclamation",
+          text: "Finish installing the Preparer",
+          href: (info.exists("preparer_env") || info.exists(".preparer_env-previous")) ? "install.js" : "install-voice-tools.js"
+        })
+      }
+    } else {
+      items.push({
+        default: true,
+        icon: "fa-solid fa-triangle-exclamation",
+        text: "Finish installation",
+        href: "install.js"
+      }, start)
+    }
+    return [...items, {
       icon: "fa-solid fa-brain",
       text: "Start LLM: Gemma 4 (Voice Tools)",
       href: "start_llm.js",
