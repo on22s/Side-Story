@@ -8,7 +8,7 @@
 
 **[安装](#安装) · [快速入门](#快速入门) · [可选声音工具](#可选-voice-lab--preparer-依赖) · [常见问题](#常见问题) · [完整中文指南](https://github.com/on22s/Side-Story/wiki/Home-zh-CN)**
 
-[English](README.md) | 中文 | [日本語](README_JA.md)
+[English](README.md) | 中文 | [Español](README_ES.md) | [日本語](README_JA.md)
 
 ## 主要功能
 
@@ -31,7 +31,18 @@
 
 常规安装包含有声书应用和 Qwen3-TTS 运行环境。TTS 权重在首次使用时下载；LLM 权重需另行准备。**Install Voice Tools (Optional)** 用于 Preparer / Voice Lab 的原生处理阶段及随附的本地 LLM 启动器，基本有声书流程不需要安装它。
 
-全新安装会以 CPython 3.10 创建 `app/env`，先安装适合当前平台的 PyTorch，再安装其他依赖。已有环境会保留。处理整本书前，请先阅读[系统要求](#系统要求)和[首次启动](#首次启动)。
+用 Pinokio 安装的应用使用 Python 3.14（Intel 芯片的 Mac 使用 3.12）。Python 3.10 和 3.11 已不再测试，也不再受支持。应用仍能用它们启动，并会显示提示。你目前安装的版本今后仍能启动。只有 2027年2月28日 之后发布的版本才可能需要 Python 3.12 或更高版本。如果你的安装用的是更旧的 Python，下一次 **Update** 会把它换成新的：
+
+- 安装器在旧环境旁边创建新环境，检查通过后再交换两者。检查会启动应用，并在你的 GPU 上做一次计算。如果更新中断或检查失败，应用继续使用旧环境。照常启动应用，或再点一次 **Update**。
+- 如果你此前安装了 **Install Voice Tools (Optional)**，**Update** 会在 `app/env` 中保留 `llama_cpp`，并在更换应用后用同样的方式迁移 `preparer_env`。旧的 Preparer 环境保留在 `.preparer_env-previous`，直到下一次更新。安装旧版本应用前，请一并将 `.preparer_env-previous` 恢复为 `preparer_env`。
+- 这次更新最多下载 5 GB；在使用 AMD 显卡的 Linux 上最多下载 8 GB。所需的可用磁盘空间比 `app/env` 和 `preparer_env` 占用的总和多 20%。空间不够时，更新会保留当前的 Python，并告诉你需要多少空间。
+- 你的书、声音和设置不在这个环境里，不受影响。
+- 旧环境保留在 `app/.env-previous`，直到下一次更新。要换回旧环境，先停止应用，删除 `app/env`，再把 `app/.env-previous` 改名为 `app/env`。安装旧版本应用之前，请先换回旧环境，因为旧版本无法在 Python 3.14 上安装。换回之后，下一次 **Update** 会再次把应用升级到更新的 Python。要继续使用旧 Python 30 天，请先创建一个名为 `app/.env-wait` 的空文件。
+- 如果旧环境能使用 GPU 或 `llama_cpp`，而新环境不能，应用会保留旧环境并在 30 天后重试。如果旧环境使用 Python 3.10 或 3.11，同一次更新会先用 Python 3.12 和旧版 PyTorch 再试一次，这可能会重新下载 PyTorch。失败的全新安装也会再用 Python 3.12 重试一次。
+- 你自己装在 `app/env` 里的软件包不会出现在新环境里，更新后请重新安装。
+- 新的 Python 在应用的 `.python` 文件夹里，请不要删除这个文件夹。
+
+如果你在 Windows 上没有用 Pinokio 安装，请看[换到 Python 3.14 的命令](README.md#windows-without-pinokio-move-to-python-314)（英文）。`git pull` 之后，应用仍能用 Python 3.10 和 3.11 启动，但这两个版本已不再测试，也不再受支持。2027年2月28日 之后发布的版本可能需要 Python 3.12 或更高版本。以后每次 `git pull` 之后，请停止应用，再运行[同一节末尾的更新命令](README.md#windows-without-pinokio-move-to-python-314)（英文）。处理整本书前，请先阅读[系统要求](#系统要求)和[首次启动](#首次启动)。
 
 ## 快速入门
 
@@ -66,14 +77,13 @@
 
 ## 新增功能
 
-自上次移植以来新增的用户可见功能：
+本次更新新增的用户可见变更：
 
-- **PC-98 Light 与 PC-98 Dark 主题**：在顶部导航栏的 **Theme** 按钮中可切换到 **PC-98 Light** 或 **PC-98 Dark**，使用内置 16 点阵字体的 16 色复古桌面风格；默认主题仍为 **Light**。
-- **外部服务器 Voice Design 试听**：在 **Setup** 中点击 **Check saved server** 时，现在会检测外部 TTS 服务器是否提供 Voice Design 接口。服务器支持时，可直接在 **Voices** 角色卡片的 **Design** 控件中通过外部服务器试听设计的声音。
-- **外部克隆声音的逐行演绎指令**：在外部服务器模式下，**Setup** 中的 **Check saved server** 会检测各已保存服务器是否支持克隆声音的逐行演绎指令。支持时会自动发送，**Voices** 中的克隆卡片也会显示已保存服务器的支持状态（内置本地克隆声音仍会忽略逐行演绎指令）。
-- **Editor 审校队列管理**：在 **Editor** 中可以清除因删行残留的演绎参考片段分配，并在脚本修改后通过 **Dismiss pronunciation warnings** 确认并清除丢失的发音规则提醒。
-- **保留历史退场音频与更持久的音频回执**：替换脚本或书籍原文时，旧的音频片段会保留在恢复包中，不再直接丢弃。音频回执现在只记录会影响成音的代码，后续无关更新不会让已保存的音频片段失去一键恢复能力。
-- **更安全的阵容应用、声音保存与冲突检查**：应用系列阵容会保留本书已有的所有声音并汇总改动内容。保存 **Voices** 时，只要声音实际未变化就会保留已完成音频，仅在声音被替换时重置对应行。若仅大小写或重音不同的同一角色拼写分配了两个不同声音，音频与角色声音生成会直接报错并列出两个拼写。
+- **Python 3.14 运行环境与 Python 3.10/3.11 提示**：Pinokio 安装与更新会在旧环境旁创建 Python 3.14 环境（Intel Mac 为 3.12），检查通过后再切换，不影响书籍、声音和设置。已安装 Voice Tools 的用户会自动保留 `llama_cpp` 并迁移 `preparer_env`。最低支持版本调整为 Python 3.12；仍在 Python 3.10/3.11 上运行的应用可以继续启动，并提示 2027年2月28日 之后发布的新版本才可能需要 Python 3.12 及以上版本。启动器在停止或崩溃后也能安全恢复，并在显示 **Start** 之前检查应用环境是否可用。
+- **Transformers 5、内置安全更新与非 root Docker**：Python 3.11 及以上环境升级到 Transformers 5.27.1（附 `qwen-tts` 兼容层）、Pillow 13.0.0、DOMPurify 3.5.2、Marked 18.4.4 和 `llama-cpp-python` 0.3.38，移除未使用的 `gradio` 与 `orjson`（以 `--no-deps` 安装 `qwen-tts==0.1.1`）。Docker 镜像改为非 root 用户 `alexandria` 运行，新增健康检查、启动时 librosa 缓存预热及可配置的 `ALEXANDRIA_PYTORCH` 构建参数。
+- **界面工艺更新**：新增动态像素吉祥物与匹配主题的长任务像素场景、适配全部八套主题的七种 Hybrid Craft 进度条、细腻的交互反馈，以及更稳健的前端轮询与多语言界面处理。
+- **EPUB HTML5 解析与更丰富的引号和朗读规则**：通过隔离的 `selectolax` HTML5 助手解析不规范的 `text/html` EPUB 章节，按每本书自身的引号风格解析对话，支持长篇英式对白、中日韩直引号闭合、脚本生成中的 CJK 跳过选项，并改进标牌、场景分隔、小数、斜体和破折号的朗读效果。
+- **Voice Lab、Preparer、阵容与恢复改进**：Voice Lab 的训练、测试与试听自动匹配数据集语言；脚本审校合并同一角色的不同拼写时保留已完成音频；分段构建阵容时结合原文段落提问，并在单条阵容或已保存书籍损坏时正常恢复；在 `docs/guides/` 中提供切书恢复指南，并加固快照、外部 TTS URL、Windows 文件访问和 Linux AMD 构建。
 
 <details>
 <summary>更多功能</summary>
@@ -102,14 +112,14 @@
 
 | 平台 | 本地 TTS 路径 | 注意事项 |
 | --- | --- | --- |
-| NVIDIA / Windows 或 Linux | PyTorch 2.7 / CUDA 12.8 | 需要兼容的显卡与驱动；可选 attention wheel 是否可用取决于 Python 和平台 |
-| AMD / Linux | PyTorch 2.10 / ROCm 7.0 | 核对显卡及宿主机 ROCm/驱动兼容性；安装器标注的测试目标是 RX 9070 XT / RDNA4，并非所有 AMD 显卡 |
+| NVIDIA / Windows 或 Linux | PyTorch 2.14.1 / CUDA 12.6（RTX 50 使用 CUDA 13.0） | 需要兼容的显卡与驱动；失败时会回退尝试 Python 3.12 / PyTorch 2.7.0 / CUDA 12.8 |
+| AMD / Linux | PyTorch 2.14.1 / ROCm 7.2 | 核对显卡及宿主机 ROCm/驱动兼容性；安装器标注的测试目标是 RX 9070 XT / RDNA4，并非所有 AMD 显卡 |
 | AMD / Windows | CPU | 此安装器不提供 Windows 下的 AMD GPU 加速 |
-| Apple Silicon / macOS | 可用时选择 MPS，否则 CPU | PyTorch 报告 MPS 可用时，`auto` 会选用它；不保证端到端性能与兼容性 |
-| Intel / macOS | CPU 回退 | 安装器使用较旧的 PyTorch 固定版本，请先用短文本验证 |
+| Apple Silicon / macOS | CPU（或可选 Apple MLX） | `auto` 使用 CPU。可以手动选择 MPS，但在 M4 上它更慢，准确度也更低；安装器同时提供 Python 3.11 的可选 MLX 环境，可在 Setup 的 TTS Mode 中选择 |
+| Intel / macOS | CPU 回退（Python 3.12 / PyTorch 2.2.2） | 安装器使用 Python 3.12 与 PyTorch 2.2.2，请先用短文本验证 |
 | 其他纯 CPU 环境 | CPU | 生成较慢，请从小样本开始 |
 
-准确版本见 [torch.js](torch.js)，运行时设备选择见 [app/device_utils.py](app/device_utils.py)。随附的 Docker Compose 面向 NVIDIA GPU，不能直接作为 AMD 部署方案。
+准确版本见 [python_environment.js](python_environment.js)，运行时设备选择见 [app/device_utils.py](app/device_utils.py)。随附的 Docker Compose 面向 NVIDIA GPU，不能直接作为 AMD 部署方案。
 
 ## 首次启动
 
@@ -200,7 +210,7 @@ cd Side-Story
 docker compose up --build
 ```
 
-需要 [Docker](https://docs.docker.com/get-docker/) 和 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html)。Web UI 地址为 `http://localhost:4200`。TTS 模型首次使用时下载并缓存到 Docker 卷，用户数据通过绑定挂载保存在项目目录。
+需要 [Docker](https://docs.docker.com/get-docker/) 和 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html)。如使用 GTX 900 或 GTX 10 显卡，构建前请在 `docker-compose.yml` 同目录的 `.env` 文件中写入 `ALEXANDRIA_PYTORCH=2.14.1-cuda12.6`（RTX 50 请勿使用该设置，该镜像不支持 RTX 50）。容器以非 root 用户 `alexandria`（UID/GID 1000）运行，内置健康检查并在启动时预热 librosa 缓存。Web UI 地址为 `http://localhost:4200`。TTS 模型首次使用时下载并缓存到挂载于 `/alexandria/cache/huggingface` 的 Docker 卷，用户数据通过绑定挂载保存在项目目录。
 
 升级前备份 `data/`，保留原项目目录及模型缓存卷。新状态使用 `ALEXANDRIA_DATA_DIR=/alexandria/runtime`，挂载自 `./data/runtime`。原有 `data/uploads`、`data/scripts`、`data/designed_voices`、`data/clone_voices`、`data/lora_models`、`data/lora_datasets`、`data/dataset_builder` 和 `data/output` 仍挂载到对应运行时目录，无需移动宿主机数据。更多路径兼容细节见[英文 Docker 说明](README.md#docker-data-and-upgrades)。
 
@@ -399,7 +409,8 @@ Side Story 也受益于 AA2 背后的研究。以下致谢涵盖实验和评估�
 - **阿里巴巴 Qwen 团队**的 [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS)，为本地语音生成、声音克隆和声音设计提供支持。
 - [PyTorch](https://pytorch.org/)、[Hugging Face Transformers](https://github.com/huggingface/transformers) 和 [PEFT](https://github.com/huggingface/peft)，为模型运行和适配器训练提供支持；[SpeechBrain](https://github.com/speechbrain/speechbrain)，为声音检查提供说话人嵌入。
 - [FastAPI](https://github.com/fastapi/fastapi) 及 Python 音频生态中的 [pydub](https://github.com/jiaaro/pydub)、[SoundFile](https://github.com/bastibe/python-soundfile)、[librosa](https://github.com/librosa/librosa) 和 [FFmpeg](https://ffmpeg.org/)，支持应用服务和音频处理；[Gradio](https://github.com/gradio-app/gradio)，支持外部 TTS 客户端。
-- [Bootstrap](https://github.com/twbs/bootstrap)、[Font Awesome](https://github.com/FortAwesome/Font-Awesome)、[Marked](https://github.com/markedjs/marked) 和 [DOMPurify](https://github.com/cure53/DOMPurify)，提供随应用打包的浏览器界面资源。其固定版本的源文件和许可证文件保留在 [app/static/vendor](app/static/vendor) 中。
+- [Bootstrap](https://github.com/twbs/bootstrap)、[Font Awesome](https://github.com/FortAwesome/Font-Awesome)、[Marked](https://github.com/markedjs/marked)、[DOMPurify](https://github.com/cure53/DOMPurify) 以及 goemon-labs 的 [Pixel Grove](https://github.com/goemon-labs/pixel-grove)（CC0 1.0），提供随应用打包的浏览器界面与像素艺术资源。其固定版本的源文件和许可证文件保留在 [app/static/vendor](app/static/vendor) 中。
+- [selectolax](https://github.com/rushter/selectolax)（MIT）及内置的 [Lexbor](https://github.com/lexbor/lexbor)（Apache License 2.0），用于 HTML5 EPUB 章节解析。
 - [Pinokio](https://pinokio.computer/)，提供安装和启动平台。
 - 对于**可选的 Voice Tools**：感谢 [llama.cpp](https://github.com/ggml-org/llama.cpp)、[llama-cpp-python](https://github.com/abetlen/llama-cpp-python)、[OpenAI Whisper](https://github.com/openai/whisper)、[whisper.cpp](https://github.com/ggml-org/whisper.cpp)、[Silero VAD](https://github.com/snakers4/silero-vad) 和 [pyannote.audio](https://github.com/pyannote/pyannote-audio) 团队。这些工具支持本地 LLM 服务、语音转写、语音检测和可选的说话人分段识别；其安装及模型要求独立于核心工作流。
 

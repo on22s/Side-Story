@@ -8,7 +8,7 @@ Turn a book into a multi-voice audiobook. Alexandria combines AI script annotati
 
 **[Install](#installation) · [Make your first audiobook](#quick-start) · [Optional voice tools](#optional-voice-lab--preparer-dependencies) · [Troubleshooting](#troubleshooting) · [Full user guide](https://github.com/on22s/Side-Story/wiki)**
 
-English | [中文](README_CN.md) | [日本語](README_JA.md)
+English | [中文](README_CN.md) | [Español](README_ES.md) | [日本語](README_JA.md)
 
 ## At a glance
 
@@ -31,7 +31,18 @@ Start with the five numbered tabs: **Setup → Script → Voices → Editor → 
 
 The normal install includes the audiobook app and Qwen3-TTS runtime. TTS weights download on first use; LLM weights are separate. **Install Voice Tools (Optional)** is needed for native Preparer/Voice Lab stages and the bundled local LLM launchers, not for the basic audiobook workflow.
 
-The launcher creates `app/env` with CPython 3.10 on a fresh install and installs platform-specific PyTorch before the remaining dependencies. Existing environments are retained. See [hardware and first-run guidance](#requirements) before starting a large book.
+Pinokio installations use Python 3.14, or 3.12 on a Mac with an Intel chip. Python 3.10 and 3.11 are no longer tested or supported. The app still starts with them and shows a notice. The version that you have now keeps starting. Only a version released after February 28, 2027 may need Python 3.12 or newer. If your installation has an older Python, the next **Update** moves it:
+
+- The installer builds a new environment beside the old one, checks it, and then swaps the two. The check starts the app and calculates on your GPU. If the update stops or the check fails, the app keeps the old environment. Start the app as usual, or run **Update** again.
+- If you previously installed **Install Voice Tools (Optional)**, **Update** keeps `llama_cpp` in `app/env` and moves `preparer_env` in the same way after the app. The old Preparer environment stays in `.preparer_env-previous` until the next update. Before you install an older version of the app, restore `.preparer_env-previous` to `preparer_env` too.
+- The move downloads up to 5 GB, or up to 8 GB on Linux with an AMD card. It needs 20% more free disk space than `app/env` and `preparer_env` use together. Without that space, the update keeps your current Python and says how much space it needs.
+- Your books, voices, and settings are not part of the environment, so the move does not touch them.
+- The old environment stays in `app/.env-previous` until the next update. To go back to it, stop the app, delete `app/env`, and rename `app/.env-previous` to `app/env`. Go back to it before you install an older version of the app, because older versions cannot install on Python 3.14. The next **Update** moves the app to the newer Python again. To stay on the old Python for 30 days, create an empty file named `app/.env-wait` first.
+- If the new environment cannot use your GPU or `llama_cpp` and the old one can, the app keeps the old one and waits 30 days before trying again. If the old environment uses Python 3.10 or 3.11, the same update first tries once more with Python 3.12 and an older PyTorch. This can download PyTorch again. A new installation that fails also tries once more with Python 3.12.
+- Packages that you installed in `app/env` yourself are not in the new environment. Install them again after the move.
+- The new Python is in the `.python` folder of the app. Do not delete that folder.
+
+See [hardware and first-run guidance](#requirements) before starting a large book. For a manual installation without Pinokio, see [Windows without Pinokio: move to Python 3.14](#windows-without-pinokio-move-to-python-314).
 
 ## Quick Start
 
@@ -66,14 +77,13 @@ Remote LLMs receive annotation text; external TTS receives synthesis inputs. Use
 
 ## What's new
 
-These user-visible features were added since the previous port:
+These user-visible changes were added in this update:
 
-- **PC-98 Light and PC-98 Dark themes:** Choose **PC-98 Light** or **PC-98 Dark** from the **Theme** button in the top navigation bar for a 16-color retro desktop look with bundled 16-dot bitmap fonts. **Light** remains the default theme.
-- **External Voice Design previews:** In **Setup**, **Check saved server** now detects whether an external TTS server exposes a Voice Design endpoint. When supported, you can preview designed voices through that server directly from a character card's **Design** controls in **Voices**.
-- **Per-line delivery instructions for external clone voices:** In External Server mode, **Check saved server** in **Setup** detects whether each saved server accepts per-line delivery instructions for clone voices. Side-Story sends them automatically when the server supports them, and clone cards in **Voices** show whether your saved servers accept them. Local built-in clone voices still ignore per-line delivery instructions.
-- **Editor review queue controls:** In **Editor**, you can clear orphaned delivery-clip assignments from missing lines and clear lost pronunciation-rule alerts after script edits with **Dismiss pronunciation warnings**.
-- **Preserved retired takes and durable take receipts:** Replacing a script or book source now keeps retired audio takes in recovery bundles instead of dropping them. Saved take receipts now track only audio-affecting code so future unrelated updates keep saved takes restorable.
-- **Safer cast apply, voice saves, and collision checks:** Applying a cast keeps every saved voice in the book and summarizes what changed. Saving **Voices** keeps finished audio when a voice sounds the same and resets lines only when a voice is replaced. Audio and persona runs stop with an error naming both spellings if case- or accent-folded variants of one character have two different saved voices.
+- **Python 3.14 environments and Python 3.10/3.11 notice.** Pinokio installs and updates build a Python 3.14 environment (3.12 on Intel Macs) beside the old one, check it, and swap it in without losing books, voices, or settings. Existing Voice Tools users keep `llama_cpp` and migrate `preparer_env` automatically. Python 3.12 is now the oldest supported version, and installations on Python 3.10 or 3.11 keep starting with a notice naming February 28, 2027 as the last day before a future release may require Python 3.12 or newer. Launchers also recover cleanly after a Stop or crash and check app readiness before showing **Start**.
+- **Transformers 5, bundled security updates, and non-root Docker.** Python 3.11 and newer environments move to Transformers 5.27.1 (with compatibility shims for `qwen-tts`), Pillow 13.0.0, DOMPurify 3.5.2, Marked 18.4.4, and `llama-cpp-python` 0.3.38. Unused `gradio` and `orjson` are removed (`qwen-tts==0.1.1` installs with `--no-deps`). The Docker image now runs as non-root user `alexandria`, adds a health check and startup librosa cache preparation, and accepts an `ALEXANDRIA_PYTORCH` build argument.
+- **Craft interface refresh.** Adds animated pixel mascots and theme-matched long-job pixel scenes, seven Hybrid Craft progress bars across all eight themes, tactile micro-interactions, and safer frontend polling and translations.
+- **EPUB HTML5 chapters and richer quotation and speech rules.** Reads untidy `text/html` EPUB chapters through an isolated `selectolax` HTML5 helper, reads each book in its own quotation mark style, supports long British speeches, CJK and Korean straight closing quotes, and CJK Skip in script generation, and improves spoken signs, scene breaks, decimals, italics, and inline dashes.
+- **Voice Lab, Preparer, cast, and recovery improvements.** Matches Voice Lab training, testing, and previews to each dataset's language, keeps finished audio when script review merges spellings of one character, asks passage-backed questions during multi-part cast building, recovers around a single damaged cast entry or saved book, adds book-switch recovery guides under `docs/guides/`, and hardens book snapshots, external TTS URLs, Windows file access, and Linux AMD builds.
 
 <details>
 <summary>Detailed features</summary>
@@ -139,14 +149,14 @@ These are the installer paths, not a guarantee for every GPU or driver:
 
 | Platform | Local TTS path | What to check |
 |----------|----------------|---------------|
-| NVIDIA on Windows/Linux | PyTorch 2.7 / CUDA 12.8 | A CUDA-compatible GPU and driver; optional attention wheels depend on Python/platform compatibility |
-| AMD on Linux | PyTorch 2.10 / ROCm 7.0 | Your GPU and host ROCm/driver compatibility; the installer identifies RX 9070 XT / RDNA4 as its tested target, not all AMD cards |
+| NVIDIA on Windows/Linux | PyTorch 2.14.1 / CUDA 12.6 (CUDA 13.0 on RTX 50) | A CUDA-compatible GPU and driver; falls back to Python 3.12 / PyTorch 2.7.0 / CUDA 12.8 if needed |
+| AMD on Linux | PyTorch 2.14.1 / ROCm 7.2 | Your GPU and host ROCm/driver compatibility; the installer identifies RX 9070 XT / RDNA4 as its tested target, not all AMD cards |
 | AMD on Windows | CPU | This installer does not provide AMD GPU acceleration on Windows |
-| macOS (Apple Silicon) | CPU, or optional Apple MLX | `auto` uses CPU. MPS can be selected explicitly, but on an M4 it was slower and less accurate. Install also sets up an optional MLX environment; choose it under TTS mode in Setup |
-| macOS (Intel) | CPU fallback | The installer uses an older PyTorch pin; validate your environment with a short sample |
+| macOS (Apple Silicon) | CPU, or optional Apple MLX | `auto` uses CPU. MPS can be selected explicitly, but on an M4 it was slower and less accurate. Install also sets up an optional MLX environment (Python 3.11); choose it under TTS mode in Setup |
+| macOS (Intel) | CPU fallback (Python 3.12 / PyTorch 2.2.2) | The installer uses Python 3.12 and PyTorch 2.2.2; validate your environment with a short sample |
 | Other CPU-only setups | CPU | Expect slower generation; start with a short sample |
 
-The exact pins live in [torch.js](torch.js), and runtime selection in [app/device_utils.py](app/device_utils.py). Docker’s supplied Compose configuration targets NVIDIA GPUs; it is not an AMD deployment recipe.
+The exact pins live in [python_environment.js](python_environment.js), and runtime selection in [app/device_utils.py](app/device_utils.py). Docker's supplied Compose configuration targets NVIDIA GPUs; it is not an AMD deployment recipe.
 
 ## Other installs and optional tools
 
@@ -212,7 +222,7 @@ cd Side-Story
 docker compose up --build
 ```
 
-Requires [Docker](https://docs.docker.com/get-docker/) with the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html). The web UI is available at `http://localhost:4200`. TTS models download on first use and are cached in a Docker volume. User data persists via bind mounts to the project directory. The default image installs the audiobook runtime; it does not build the optional native Voice Tools or create `preparer_env`.
+Requires [Docker](https://docs.docker.com/get-docker/) with the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html). For a GTX 900 or GTX 10 card, write `ALEXANDRIA_PYTORCH=2.14.1-cuda12.6` in a `.env` file beside `docker-compose.yml` before you build. Do not use that setting for an RTX 50, because that image does not support it. The container runs as non-root user `alexandria` (UID/GID 1000) with a health check and startup librosa cache preparation. The web UI is available at `http://localhost:4200`. TTS models download on first use and are cached in a Docker volume mounted at `/alexandria/cache/huggingface`. User data persists via bind mounts to the project directory. The default image installs the audiobook runtime; it does not build the optional native Voice Tools or create `preparer_env`.
 
 #### Docker data and upgrades
 
@@ -228,6 +238,50 @@ Requires [Docker](https://docs.docker.com/get-docker/) with the [NVIDIA Containe
 Compose publishes only `127.0.0.1:4200`; the container binds `0.0.0.0` for Docker forwarding. Authentication is off by default. Before exposing the host port, using a tunnel, or adding a reverse proxy, set `ALEXANDRIA_AUTH_PASSWORD` in the container environment (and optionally `ALEXANDRIA_AUTH_USERNAME`, default `alexandria`). Use HTTPS for access beyond a trusted local network.
 
 For a domain, set `ALEXANDRIA_ALLOWED_HOSTS` to the hostname. For browser API access from a separate web origin, include that exact origin in `CORS_ORIGINS` (comma-separated). This list feeds both CORS and the request-origin gate; `ALEXANDRIA_ALLOWED_ORIGINS` extends only the gate and does not by itself enable cross-origin browser API access. Host/origin checks do not replace authentication. Never bake credentials into the image or commit them to Compose.
+
+### Windows without Pinokio: move to Python 3.14
+
+This section is for an installation that you made yourself with `python -m venv`. Nothing moves it for you. Python 3.10 and 3.11 still start the app after `git pull`, but they are no longer tested or supported. A version released after February 28, 2027 may need Python 3.12 or newer. On Linux or a Mac, make the new environment in the same way. The table in `python_environment.js` has the PyTorch versions for each kind of computer.
+
+1. Install Python 3.14 from [python.org](https://www.python.org/downloads/windows/). Do not use 3.14.1, because torchvision does not support it.
+2. Stop the app.
+3. Open a Command Prompt in the `app` folder and make the new environment. The old one stays in `.env-previous`.
+
+   ```bat
+   ren env .env-previous
+   py -3.14 -m venv env
+   env\Scripts\python -m pip install torch==2.14.1 torchvision==0.29.1 torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/cu126
+   env\Scripts\python -m pip install -r requirements.txt
+   env\Scripts\python -m pip install --no-deps qwen-tts==0.1.1
+   env\Scripts\python ..\tools\prepare_librosa_cache.py
+   ```
+
+   `cu126` is for NVIDIA cards from the GTX 900 to the RTX 40. For an RTX 50, use `cu130`.
+4. Check that PyTorch can calculate on your card. This command must print the name of the card and `8.0`:
+
+   ```bat
+   env\Scripts\python -c "import torch; print(torch.cuda.get_device_name(0), torch.ones(8, device='cuda').sum().item())"
+   ```
+
+5. Start the app with `env\Scripts\python app.py`. If it works, you can delete `.env-previous`.
+
+To go back at any time, stop the app and run these commands in the `app` folder:
+
+```bat
+rmdir /s /q env
+ren .env-previous env
+```
+
+To update the packages after a later `git pull`, stop the app and run these commands in the `app` folder. They work with every Python that starts the app:
+
+```bat
+env\Scripts\python -m pip uninstall -y gradio orjson
+env\Scripts\python -m pip install --force-reinstall selectolax==1.0.2
+env\Scripts\python -m pip install -r requirements.txt
+env\Scripts\python -m pip install --no-deps qwen-tts==0.1.1
+```
+
+Always install `qwen-tts` with `--no-deps`. Without it, `pip` also installs `gradio`, which the app does not use, and an older Pillow with known security problems. `pip` can report that `qwen-tts` requires `gradio`, which is not installed. You can ignore that message.
 
 ## First launch
 
@@ -671,7 +725,8 @@ Thanks to the maintainers and contributors behind these projects:
 - The **Alibaba Qwen team** for [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS), which powers local speech generation, voice cloning, and voice design.
 - [PyTorch](https://pytorch.org/), [Hugging Face Transformers](https://github.com/huggingface/transformers), and [PEFT](https://github.com/huggingface/peft) for the model runtime and adapter training; [SpeechBrain](https://github.com/speechbrain/speechbrain) for speaker embeddings used by voice checks.
 - [FastAPI](https://github.com/fastapi/fastapi) and the Python audio ecosystem, including [pydub](https://github.com/jiaaro/pydub), [SoundFile](https://github.com/bastibe/python-soundfile), [librosa](https://github.com/librosa/librosa), and [FFmpeg](https://ffmpeg.org/), for serving the app and working with audio; [Gradio](https://github.com/gradio-app/gradio) for the external TTS client.
-- [Bootstrap](https://github.com/twbs/bootstrap), [Font Awesome](https://github.com/FortAwesome/Font-Awesome), [Marked](https://github.com/markedjs/marked), and [DOMPurify](https://github.com/cure53/DOMPurify) for the bundled browser interface assets. Their pinned sources and license files are retained under [app/static/vendor](app/static/vendor).
+- [Bootstrap](https://github.com/twbs/bootstrap), [Font Awesome](https://github.com/FortAwesome/Font-Awesome), [Marked](https://github.com/markedjs/marked), [DOMPurify](https://github.com/cure53/DOMPurify), and [Pixel Grove](https://github.com/goemon-labs/pixel-grove) by goemon-labs (CC0 1.0) for the bundled browser interface and pixel-art assets. Their pinned sources and license files are retained under [app/static/vendor](app/static/vendor).
+- [selectolax](https://github.com/rushter/selectolax) (MIT) with bundled [Lexbor](https://github.com/lexbor/lexbor) (Apache License 2.0) for HTML5 EPUB chapter parsing.
 - [Pinokio](https://pinokio.computer/) for the installation and launcher platform.
 - For the **optional Voice Tools**: the [llama.cpp](https://github.com/ggml-org/llama.cpp), [llama-cpp-python](https://github.com/abetlen/llama-cpp-python), [OpenAI Whisper](https://github.com/openai/whisper), [whisper.cpp](https://github.com/ggml-org/whisper.cpp), [Silero VAD](https://github.com/snakers4/silero-vad), and [pyannote.audio](https://github.com/pyannote/pyannote-audio) teams. These support local LLM serving, transcription, speech detection, and optional speaker diarization; their installation and model requirements are separate from the core workflow.
 
